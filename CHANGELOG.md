@@ -26,6 +26,22 @@ breaking changes bump the minor version.
   the 8 MiB cap fails the table check at level 20.
 
 ### Changed
+- **Safe decoder speedup (4-stream lockstep Huffman + fixed-size FSE sequence loop):**
+  - Replaced sequential 1-stream-at-a-time Huffman decoding and 128-byte batch
+    copying in `src/decoding/literals_section_decoder.rs` with 4-stream
+    interleaved lockstep decoding (4 symbols/refill × 4 streams = 16
+    literals/iteration using left-aligned `u64` containers writing directly into
+    4 disjoint `&mut [u8]` quarters) plus a left-aligned 4-symbols/refill
+    1-stream fast path.
+  - Replaced hardware division in `FSETable::build_decoding_table` with a
+    `leading_zeros` bitshift formula, padded sequence decode tables to fixed
+    512/256-entry arrays in `fused_decode_execute_fast_inner`, pre-validated
+    offset bounds, and added safe fixed-width 8/16-byte short literal/match/RLE
+    copies.
+  - Measured 1.44×–1.74× faster full-image 1-thread decode on dense filtered
+    12 MP RGB rasters (`screen-4000` 24.50 → 17.03 ms, `map-4000` 58.64 →
+    33.73 ms, `photo-4000` 74.10 → 44.67 ms on `r5900xt`, `lib` 274/274 +
+    integration tests + `--no-default-features` + Clippy clean).
 - Bumped `archmage` and `magetypes` dependency requirements to `0.9.33` and refreshed `Cargo.lock` and `fuzz/Cargo.lock`.
 - Bumped `zenbench` dev-dependency requirement to `0.1.11` and refreshed `Cargo.lock` and `fuzz/Cargo.lock` within compatible bounds (`arbitrary` 1.5.0, `rand` 0.10.4, `ruzstd` 0.9.1, `zstd` 0.13.5, `zerocopy` 0.8.64, `zenbench` 0.1.11, and `fastrand` 2.5.0 in `fuzz/`).
 - Removed `macos-26-intel` from the CI matrix (`.github/workflows/ci.yml`) and switched `decoding::sequence_section_decoder::test_ll_default`'s print loop to `iter().enumerate()` to satisfy Rust 1.100 `clippy --all-targets -- -D warnings`.
