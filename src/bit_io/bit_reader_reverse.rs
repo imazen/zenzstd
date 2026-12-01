@@ -206,10 +206,24 @@ impl<'s> BitReaderReversed<'s> {
 
     /// Returns true if `refill_unconditional` can use its fast path (8-byte load).
     /// This is false near the end of the source where the slow path would fire.
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn can_refill_fast(&self) -> bool {
         let bytes_consumed = self.bits_consumed as usize / 8;
         self.index >= bytes_consumed && (self.index - bytes_consumed) + 8 <= self.source.len()
+    }
+
+    /// Return the current unread bits left-aligned at bit 63.
+    /// Caller must guarantee `bits_consumed < 64` (e.g. after `refill_unconditional`).
+    #[inline(always)]
+    pub fn left_aligned(&self) -> u64 {
+        self.bit_container << (self.bits_consumed & 63)
+    }
+
+    /// True if the reader has not read past the end of the source slice.
+    #[inline(always)]
+    pub fn has_no_overread(&self) -> bool {
+        self.extra_bits == 0
     }
 
     /// Peek at the next `n` bits and advance, WITHOUT checking whether enough

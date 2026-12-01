@@ -12,8 +12,10 @@ pub(crate) const MAX_MAX_NUM_BITS: u8 = 11;
 /// The table is padded to this constant size so the mask is known at compile time,
 /// enabling LLVM to fold the `& mask` into addressing and elide bounds checks.
 const TABLE_SIZE: usize = 1 << MAX_MAX_NUM_BITS;
+#[allow(dead_code)]
 const TABLE_MASK: usize = TABLE_SIZE - 1;
 
+#[allow(dead_code)]
 pub struct HuffmanDecoder<'table> {
     /// Fixed-size reference to the decode table. Converting from Vec to
     /// `&[Entry; TABLE_SIZE]` once at construction proves to LLVM that
@@ -29,6 +31,7 @@ pub struct HuffmanDecoder<'table> {
     max_num_bits: u8,
 }
 
+#[allow(dead_code)]
 impl<'t> HuffmanDecoder<'t> {
     /// Create a new decoder with the provided table.
     ///
@@ -125,6 +128,15 @@ impl HuffmanTable {
             rank_indexes: Vec::with_capacity(11),
             fse_table: FSETable::new(255),
         }
+    }
+
+    /// Return the fixed-size `TABLE_SIZE` (2048-entry) decode table slice.
+    #[inline(always)]
+    pub(crate) fn table_entries(&self) -> &[Entry; TABLE_SIZE] {
+        self.decode
+            .as_slice()
+            .try_into()
+            .expect("decode table must be TABLE_SIZE entries")
     }
 
     /// Completely empty the table then repopulate as a replica
@@ -441,9 +453,9 @@ impl Default for HuffmanTable {
 #[derive(Copy, Clone, Debug)]
 pub struct Entry {
     /// The byte that the prefix code replaces during encoding.
-    symbol: u8,
+    pub(crate) symbol: u8,
     /// The number of bits the prefix code occupies.
-    num_bits: u8,
+    pub(crate) num_bits: u8,
 }
 
 /// Assert that the provided value is greater than zero, and returns the

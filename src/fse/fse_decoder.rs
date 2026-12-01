@@ -235,22 +235,23 @@ impl FSETable {
             }
         }
 
-        // baselines and num_bits can only be calculated when all symbols have been spread
+        // baselines and num_bits can only be calculated when all symbols have been spread.
+        // Initialize symbol_next[s] = prob[s] so each occurrence yields
+        // nb = accuracy_log - floor(log2(next_state)), baseline = (next_state << nb) - table_size.
         self.symbol_counter.clear();
-        self.symbol_counter
-            .resize(self.symbol_probabilities.len(), 0);
-        for idx in 0..negative_idx {
-            let entry = &mut self.decode[idx];
-            let symbol = entry.symbol;
-            let prob = self.symbol_probabilities[symbol as usize];
-
-            let symbol_count = self.symbol_counter[symbol as usize];
-            let (bl, nb) = calc_baseline_and_numbits(table_size as u32, prob as u32, symbol_count);
-
-            //println!("symbol: {:2}, table: {}, prob: {:3}, count: {:3}, bl: {:3}, nb: {:2}", symbol, table_size, prob, symbol_count, bl, nb);
-
-            assert!(nb <= self.accuracy_log);
-            self.symbol_counter[symbol as usize] += 1;
+        self.symbol_counter.reserve(self.symbol_probabilities.len());
+        for &p in &self.symbol_probabilities {
+            self.symbol_counter.push(if p > 0 { p as u32 } else { 0 });
+        }
+        let table_size_u32 = table_size as u32;
+        let acc_log = self.accuracy_log;
+        for entry in &mut self.decode[..negative_idx] {
+            let symbol = entry.symbol as usize;
+            let next_state = self.symbol_counter[symbol];
+            self.symbol_counter[symbol] = next_state + 1;
+            let high_bit = (u32::BITS - 1) - next_state.leading_zeros();
+            let nb = acc_log - high_bit as u8;
+            let bl = (next_state << nb) - table_size_u32;
 
             entry.base_line = bl;
             entry.num_bits = nb;
@@ -403,6 +404,7 @@ pub struct SeqEntry {
 /// second lookup through LL_CODE_TABLE or ML_CODE_TABLE.
 ///
 /// The table mask is precomputed to avoid a length load on every state update.
+#[allow(dead_code)]
 pub struct SeqFSEDecoder<'table> {
     pub state: usize,
     table: &'table [SeqEntry],
@@ -410,6 +412,7 @@ pub struct SeqFSEDecoder<'table> {
     mask: usize,
 }
 
+#[allow(dead_code)]
 impl<'t> SeqFSEDecoder<'t> {
     #[inline(always)]
     pub fn new(table: &'t [SeqEntry]) -> SeqFSEDecoder<'t> {
@@ -466,7 +469,8 @@ pub fn build_seq_table(
     fse_table: &FSETable,
     code_table: &[(u32, u8)],
 ) -> alloc::vec::Vec<SeqEntry> {
-    let mut seq = alloc::vec::Vec::with_capacity(fse_table.decode.len());
+    let cap = fse_table.decode.len().max(512);
+    let mut seq = alloc::vec::Vec::with_capacity(cap);
     for entry in &fse_table.decode {
         let (base_value, extra_bits) = if (entry.symbol as usize) < code_table.len() {
             code_table[entry.symbol as usize]
@@ -480,49 +484,40 @@ pub fn build_seq_table(
             state_bits: entry.num_bits,
         });
     }
+    seq.resize(
+        cap,
+        SeqEntry {
+            base_value: 0,
+            extra_bits: 0,
+            next_state: 0,
+            state_bits: 0,
+        },
+    );
     seq
 }
 
 /// Build a pre-resolved SeqEntry table for offset codes.
 /// Offset codes have base_value = (1 << code) and extra_bits = code.
 pub fn build_seq_table_offset(fse_table: &FSETable) -> alloc::vec::Vec<SeqEntry> {
-    let mut seq = alloc::vec::Vec::with_capacity(fse_table.decode.len());
+    let cap = fse_table.decode.len().max(256);
+    let mut seq = alloc::vec::Vec::with_capacity(cap);
     for entry in &fse_table.decode {
         let code = entry.symbol;
         seq.push(SeqEntry {
-            base_value: 1u32 << code,
+            base_value: 1u32.wrapping_shl(u32::from(code)),
             extra_bits: code,
             next_state: entry.base_line as u16,
             state_bits: entry.num_bits,
         });
     }
+    seq.resize(
+        cap,
+        SeqEntry {
+            base_value: 1,
+            extra_bits: 0,
+            next_state: 0,
+            state_bits: 0,
+        },
+    );
     seq
-}
-
-fn calc_baseline_and_numbits(
-    num_states_total: u32,
-    num_states_symbol: u32,
-    state_number: u32,
-) -> (u32, u8) {
-    if num_states_symbol == 0 {
-        return (0, 0);
-    }
-    let num_state_slices = if 1 << (highest_bit_set(num_states_symbol) - 1) == num_states_symbol {
-        num_states_symbol
-    } else {
-        1 << (highest_bit_set(num_states_symbol))
-    }; //always power of two
-
-    let num_double_width_state_slices = num_state_slices - num_states_symbol; //leftovers to the power of two need to be distributed
-    let num_single_width_state_slices = num_states_symbol - num_double_width_state_slices; //these will not receive a double width slice of states
-    let slice_width = num_states_total / num_state_slices; //size of a single width slice of states
-    let num_bits = highest_bit_set(slice_width) - 1; //number of bits needed to read for one slice
-
-    if state_number < num_double_width_state_slices {
-        let baseline = num_single_width_state_slices * slice_width + state_number * slice_width * 2;
-        (baseline, num_bits as u8 + 1)
-    } else {
-        let index_shifted = state_number - num_double_width_state_slices;
-        ((index_shifted * slice_width), num_bits as u8)
-    }
 }
