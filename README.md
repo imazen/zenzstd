@@ -73,36 +73,40 @@ For incremental decoding, [`decoding::StreamingDecoder`](https://docs.rs/zenzstd
 | `Default` | 3 | stable (used when no level is given) |
 | `Better` | 7 | stable |
 | `Best` | 11 | stable |
-| `Level(1..=15)` | 1-15 | stable — round-trip fuzzed; output verified decodable by the reference C `zstd` library |
-| `Level(16..=22)` | 16-22 | experimental — see note below |
+| `Level(1..=22)` | 1-22 | stable — round-trip fuzzed across all 9 libzstd strategies (`Fast` through `BtUltra2`); output verified decodable by C `libzstd` |
 
-**Levels 16-22 are experimental.** The optimal-parse match finder (BtOpt/BtUltra) has a known, data-dependent corruption bug at these levels, so they are excluded from round-trip fuzzing and not yet recommended for production. Use levels 1-15 today; level 3 is the default. The **decoder** handles valid Zstandard streams at all levels (verified against C `zstd` output for levels 1-22).
+The encoder and decoder handle all standard Zstandard levels (1-22), verified bidirectionally against reference C `libzstd` (including optimal-parse levels 16-22).
 
-## Decompression safety
+## Decompression safety & cancellation
 
 `stream::decode_all` and `stream::copy_decode` apply a 1 GiB output-size cap by default — a few KB of crafted RLE blocks can otherwise expand to terabytes. For other policies:
 
 - `decode_all_with_max(reader, Some(bytes))` / `copy_decode_with_max(...)` — custom cap.
 - `decode_all_unbounded(reader)` / `copy_decode_unbounded(...)` — no cap (trusted input only).
 - On `StreamingDecoder`, `set_max_output_size(Some(bytes))`.
+- Cooperative cancellation via [`enough::Stop`](https://crates.io/crates/enough): install a token with `FrameDecoder::set_stop` / `with_stop` or `StreamingDecoder::set_stop` (polled once per Zstandard block).
+
+## Dictionaries (`no_std + alloc`)
+
+`zenzstd::dict::train_from_samples` trains standard RFC 8878 formatted Zstandard dictionaries in pure `#![forbid(unsafe_code)]`, `#![no_std] + alloc` Rust (interoperable both directions with C `libzstd`). Compress with `encoding::compress_to_vec_with_dict` / `EncoderDictionary::from_formatted` and decompress with `decoding::decode_with_dict` / `FrameDecoder::add_dict_bytes`.
 
 ## Features
 
 | Feature | Default | Description |
 |---------|:-------:|-------------|
 | `std` | yes | `std::io` traits, `StreamingEncoder`/`StreamingDecoder`, and the `stream` module |
-| `hash` | yes | XXH64 content checksums in frames |
-| `simd` | yes | AVX2/BMI2 acceleration via [archmage](https://crates.io/crates/archmage) / [magetypes](https://crates.io/crates/magetypes) (`#[autoversion]` on hot loops) |
-| `dict_builder` | no | Dictionary training from sample data (pulls in `fastrand`; implies `std`) |
+| `hash` | yes | Compatibility no-op; RFC 8878 XXH64 checksums are always compiled (zero deps) |
+| `simd` | yes | Runtime-dispatched AVX2/AVX-512/NEON/WASM128 acceleration via [archmage](https://crates.io/crates/archmage) / [magetypes](https://crates.io/crates/magetypes) |
+| `dict_builder` | no | Legacy ruzstd dictionary trainer (`dictionary` module; pulls in `fastrand`; implies `std`). Prefer the zero-dep `no_std` `dict` module. |
 | `unsafe-decompress` | no | Unchecked indexing in decode hot paths |
 | `unsafe-compress` | no | Unchecked indexing in encode hot paths (reserved) |
 | `fuzz_exports` | no | Exposes FSE/Huffman internals for fuzz targets |
 
-For `no_std`, disable default features and re-enable what you need:
+For `no_std`, disable default features (optionally re-enabling `simd`):
 
 ```toml
 [dependencies]
-zenzstd = { version = "0.1.0", default-features = false, features = ["hash"] }
+zenzstd = { version = "0.1.0", default-features = false, features = ["simd"] }
 ```
 
 ## Safety
@@ -124,7 +128,7 @@ At levels 1-15 the encoder is competitive with the reference library on compress
 
 ## Fuzzing
 
-Six `cargo-fuzz` targets cover decode, round-trip, streaming, dictionary, FSE, and Huffman paths (round-trip fuzzing is restricted to levels 0-15 while 16-22 are experimental):
+Six `cargo-fuzz` targets cover decode, round-trip (levels 0-22), streaming, dictionary, FSE, and Huffman paths:
 
 ```bash
 cargo +nightly fuzz run fuzz_decode

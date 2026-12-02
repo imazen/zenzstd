@@ -71,8 +71,9 @@ enough = { version = "0.4.5", default-features = false, features = ["alloc"] }
 archmage = { version = "0.9.33", features = ["testable_dispatch"] }
 criterion = { version = "0.8.2", features = ["html_reports"] }
 rand = "0.10.1"
-zstd = { version = "0.13.3", features = ["zdict_builder"] }
-ruzstd = "0.9.0"
+zstd = { version = "0.14.5", features = ["zdict_builder"] }
+ruzstd = "0.9.1"
+mzstd = "0.2.17"
 zenbench = "0.1.11"
 # Used by tests/fuzz_regression.rs to decode fuzz crash seeds with the same
 # `arbitrary` parsing the fuzz targets use. Keep in sync with fuzz/Cargo.toml.
@@ -86,6 +87,11 @@ harness = false
 [[bench]]
 name = "compress_compare"
 path = "benches/compress_compare.rs"
+harness = false
+
+[[bench]]
+name = "peer_compare"
+path = "benches/peer_compare.rs"
 harness = false
 
 [[bench]]

@@ -104,8 +104,7 @@ pub enum GetBitsError {
     },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for GetBitsError {}
+impl core::error::Error for GetBitsError {}
 
 impl core::fmt::Display for GetBitsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

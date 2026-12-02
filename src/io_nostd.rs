@@ -88,6 +88,8 @@ impl core::fmt::Display for Error {
     }
 }
 
+impl core::error::Error for Error {}
+
 impl From<ErrorKind> for Error {
     fn from(value: ErrorKind) -> Self {
         Self::from(value)
