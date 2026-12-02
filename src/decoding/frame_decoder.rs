@@ -75,6 +75,15 @@ const MAXIMUM_ALLOWED_WINDOW_SIZE: u64 = 1024 * 1024 * 128;
 pub struct FrameDecoder {
     state: Option<FrameDecoderState>,
     dicts: BTreeMap<u32, Dictionary>,
+    stop: Option<alloc::sync::Arc<dyn enough::Stop>>,
+}
+
+#[inline(always)]
+fn check_stop(stop: Option<&dyn enough::Stop>) -> Result<(), FrameDecoderError> {
+    if let Some(live) = stop.and_then(|s| s.live()) {
+        live.check().map_err(FrameDecoderError::Cancelled)?;
+    }
+    Ok(())
 }
 
 struct FrameDecoderState {
@@ -259,7 +268,32 @@ impl FrameDecoder {
         FrameDecoder {
             state: None,
             dicts: BTreeMap::new(),
+            stop: None,
         }
+    }
+
+    /// Install a cooperative cancellation token.
+    ///
+    /// The token is polled once per block inside [`FrameDecoder::decode_blocks`],
+    /// [`FrameDecoder::decode_from_to`], and [`FrameDecoder::decode_all`] (and
+    /// [`FrameDecoder::decode_all_to_vec`]); a triggered token aborts decoding
+    /// with [`FrameDecoderError::Cancelled`]. Callers driving decoding through
+    /// [`StreamingDecoder`](crate::decoding::StreamingDecoder) get the same
+    /// behaviour via
+    /// [`StreamingDecoder::set_stop`](crate::decoding::StreamingDecoder::set_stop).
+    pub fn set_stop(&mut self, stop: alloc::sync::Arc<dyn enough::Stop>) {
+        self.stop = Some(stop);
+    }
+
+    /// Builder-style variant of [`FrameDecoder::set_stop`].
+    pub fn with_stop(mut self, stop: alloc::sync::Arc<dyn enough::Stop>) -> Self {
+        self.set_stop(stop);
+        self
+    }
+
+    /// Remove any installed cooperative cancellation token.
+    pub fn clear_stop(&mut self) -> Option<alloc::sync::Arc<dyn enough::Stop>> {
+        self.stop.take()
     }
 
     /// init() will allocate all needed buffers if it is the first time this decoder is used
@@ -403,9 +437,11 @@ impl FrameDecoder {
 
         let mut block_dec = decoding::block_decoder::new();
 
+        let stop = self.stop.as_deref();
         let buffer_size_before = state.decoder_scratch.buffer.len();
         let block_counter_before = state.block_counter;
         loop {
+            check_stop(stop)?;
             vprintln!("################");
             vprintln!("Next Block: {}", state.block_counter);
             vprintln!("################");
@@ -563,7 +599,9 @@ impl FrameDecoder {
                     return Ok((4, 0));
                 }
 
+                let stop = self.stop.as_deref();
                 loop {
+                    check_stop(stop)?;
                     //check if there are enough bytes for the next header
                     if mt_source.len() < 3 {
                         break;
@@ -646,6 +684,7 @@ impl FrameDecoder {
 
         let mut total_bytes_written = 0usize;
         while !input.is_empty() {
+            check_stop(self.stop.as_deref())?;
             let (frame_header, header_size, window_size) =
                 match read_header_within_window_limit(&mut input) {
                     Ok(v) => v,
@@ -688,10 +727,12 @@ impl FrameDecoder {
                 &[]
             };
 
+            let stop = self.stop.as_deref();
             let mut frame_pos = 0usize;
             let mut frame_total_out = 0u64;
 
             loop {
+                check_stop(stop)?;
                 if input.len() < 3 {
                     return Err(err::FailedToReadBlockHeader(
                         BlockHeaderReadError::ReadError(crate::io::Error::from(

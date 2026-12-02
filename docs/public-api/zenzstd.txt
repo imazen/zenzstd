@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenzstd.txt 468 lines (supported surface) | zenzstd.features.txt 127 added (features: dict_builder,fuzz_exports,hash,simd,std,unsafe-compress,unsafe-decompress) | zenzstd.internal.txt 16 lines (16 hidden + 0 excluded-feature)
+# files: zenzstd.txt 475 lines (supported surface) | zenzstd.features.txt 127 added (features: dict_builder,fuzz_exports,hash,simd,std,unsafe-compress,unsafe-decompress) | zenzstd.internal.txt 16 lines (16 hidden + 0 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
@@ -15,24 +15,24 @@
 #   pub types (struct/enum/trait/alias)        41
 #   pub consts/statics                          3
 #   free functions                             19
-#   inherent methods                          123
+#   inherent methods                          128
 #   struct fields                              91
-#   enum variants                             130
+#   enum variants                             131
 #   re-exports                                  8
 #   trait roster entries (type × trait)       135
-#   auto-trait-complete types                  30
-#   auto-trait exceptions                       8
+#   auto-trait-complete types                  29
+#   auto-trait exceptions                       9
 #
 # per-module pub lines:
 #   (root)                            7
-#   decoding                        248
+#   decoding                        254
 #   dict                             26
 #   encoding                        125
 #   io                                4
 #   io_std                            4
 #   stream                           11
 
-## items (425 lines)
+## items (431 lines)
 
 pub mod zenzstd
 pub mod decoding
@@ -141,6 +141,7 @@ pub decoding::errors::FSETableError::ProbabilityCounterMismatch::symbol_probabil
 pub decoding::errors::FSETableError::TooManySymbols
 pub decoding::errors::FSETableError::TooManySymbols::got: usize
 #[non_exhaustive] pub enum decoding::errors::FrameDecoderError
+pub decoding::errors::FrameDecoderError::Cancelled(enough::reason::StopReason)
 pub decoding::errors::FrameDecoderError::DictNotProvided
 pub decoding::errors::FrameDecoderError::DictNotProvided::dict_id: u32
 pub decoding::errors::FrameDecoderError::DictionaryDecodeError(decoding::errors::DictionaryDecodeError)
@@ -245,6 +246,7 @@ pub fn decoding::FrameDecoder::add_dict_bytes(&mut self, &[u8]) -> core::result:
 pub fn decoding::FrameDecoder::blocks_decoded(&self) -> usize
 pub fn decoding::FrameDecoder::bytes_read_from_source(&self) -> u64
 pub fn decoding::FrameDecoder::can_collect(&self) -> usize
+pub fn decoding::FrameDecoder::clear_stop(&mut self) -> core::option::Option<alloc::sync::Arc<dyn enough::Stop>>
 pub fn decoding::FrameDecoder::collect(&mut self) -> core::option::Option<alloc::vec::Vec<u8>>
 pub fn decoding::FrameDecoder::collect_to_writer(&mut self, impl std::io::Write) -> core::result::Result<usize, std::io::error::Error>
 pub fn decoding::FrameDecoder::content_size(&self) -> u64
@@ -259,6 +261,8 @@ pub fn decoding::FrameDecoder::init(&mut self, impl std::io::Read) -> core::resu
 pub fn decoding::FrameDecoder::is_finished(&self) -> bool
 pub fn decoding::FrameDecoder::new() -> decoding::FrameDecoder
 pub fn decoding::FrameDecoder::reset(&mut self, impl std::io::Read) -> core::result::Result<(), decoding::errors::FrameDecoderError>
+pub fn decoding::FrameDecoder::set_stop(&mut self, alloc::sync::Arc<dyn enough::Stop>)
+pub fn decoding::FrameDecoder::with_stop(self, alloc::sync::Arc<dyn enough::Stop>) -> Self
 pub struct decoding::StreamingDecoder<READ: std::io::Read, DEC: core::borrow::BorrowMut<decoding::FrameDecoder>>
 pub decoding::StreamingDecoder::decoder: DEC
 pub fn decoding::StreamingDecoder<READ, DEC>::get_mut(&mut self) -> &mut READ
@@ -268,6 +272,7 @@ pub fn decoding::StreamingDecoder<READ, DEC>::into_inner(self) -> READ where REA
 pub fn decoding::StreamingDecoder<READ, DEC>::into_parts(self) -> (READ, DEC) where READ: core::marker::Sized
 pub fn decoding::StreamingDecoder<READ, DEC>::max_output_size(&self) -> core::option::Option<usize>
 pub fn decoding::StreamingDecoder<READ, DEC>::set_max_output_size(&mut self, core::option::Option<usize>)
+pub fn decoding::StreamingDecoder<READ, DEC>::set_stop(&mut self, alloc::sync::Arc<dyn enough::Stop>)
 pub fn decoding::StreamingDecoder<READ, DEC>::new_with_decoder(READ, DEC) -> core::result::Result<decoding::StreamingDecoder<READ, DEC>, decoding::errors::FrameDecoderError>
 pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new(READ) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
 pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new_with_dict(READ, decoding::Dictionary) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
@@ -439,6 +444,7 @@ pub fn decoding::StreamingDecoder<READ, DEC>::into_inner(self) -> READ where REA
 pub fn decoding::StreamingDecoder<READ, DEC>::into_parts(self) -> (READ, DEC) where READ: core::marker::Sized
 pub fn decoding::StreamingDecoder<READ, DEC>::max_output_size(&self) -> core::option::Option<usize>
 pub fn decoding::StreamingDecoder<READ, DEC>::set_max_output_size(&mut self, core::option::Option<usize>)
+pub fn decoding::StreamingDecoder<READ, DEC>::set_stop(&mut self, alloc::sync::Arc<dyn enough::Stop>)
 pub fn decoding::StreamingDecoder<READ, DEC>::new_with_decoder(READ, DEC) -> core::result::Result<decoding::StreamingDecoder<READ, DEC>, decoding::errors::FrameDecoderError>
 pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new(READ) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
 pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new_with_dict(READ, decoding::Dictionary) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
@@ -499,7 +505,8 @@ encoding::zstd_match::SequenceOut: Clone, Copy, Debug, Eq, PartialEq
 
 ## auto traits
 
-30 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+29 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+decoding::FrameDecoder: !RefUnwindSafe !UnwindSafe
 decoding::StreamingDecoder<READ, DEC>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
 decoding::errors::BlockHeaderReadError: !RefUnwindSafe !UnwindSafe
 decoding::errors::DecodeBlockContentError: !RefUnwindSafe !UnwindSafe
