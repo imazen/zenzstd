@@ -23,6 +23,22 @@ impl Stop for FailAfter {
     }
 }
 
+fn make_payload(len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut i = 0u32;
+    while out.len() < len {
+        let line = format!(
+            "record={i:06} host=node-{} path=/api/v1/items/{} status=200 ok=true\n",
+            i % 8,
+            i % 37
+        );
+        out.extend_from_slice(line.as_bytes());
+        i += 1;
+    }
+    out.truncate(len);
+    out
+}
+
 #[test]
 fn compressor_and_decompressor_reuse_and_c_interop() {
     let mut comp = Compressor::new(CompressionLevel::Default).with_checksum(true);
@@ -236,4 +252,124 @@ fn compressor_and_decompressor_with_trained_dictionary() {
     let outcome = dec.decompress(&compressed, &mut out, Unstoppable).unwrap();
     assert_eq!(outcome.output_written(), samples[0].len());
     assert_eq!(out, samples[0]);
+
+    // Reuse the dictionary-attached Compressor across 40 distinct payloads (verifies
+    // generational epoch invalidation with dictionary prefill).
+    for sample in &samples[..40] {
+        let frame = comp.compress_to_vec(sample, Unstoppable).unwrap();
+        assert_eq!(dec.decompress_to_vec(&frame, Unstoppable).unwrap(), *sample);
+    }
+}
+
+#[test]
+fn negative_fast_levels_roundtrip_and_c_interop() {
+    assert_eq!(CompressionLevel::fast(0), CompressionLevel::Level(-1));
+    assert_eq!(CompressionLevel::fast(5), CompressionLevel::Level(-5));
+    assert_eq!(
+        CompressionLevel::fast(999_999),
+        CompressionLevel::Level(-131_072)
+    );
+    assert!(CompressionLevel::fast(3).is_fast());
+    assert!(!CompressionLevel::Default.is_fast());
+    assert_eq!(CompressionLevel::fast(7).to_level(), -7);
+
+    let payloads: [Vec<u8>; 4] = [
+        b"short hello world hello world".to_vec(),
+        make_payload(4096),
+        make_payload(40_000),
+        make_payload(300_000),
+    ];
+
+    let mut dec = Decompressor::new();
+    for level in [
+        CompressionLevel::fast(1),
+        CompressionLevel::fast(3),
+        CompressionLevel::fast(5),
+        CompressionLevel::fast(7),
+        CompressionLevel::Level(-20),
+        CompressionLevel::Level(-200_000),
+    ] {
+        let mut comp = Compressor::new(level).with_checksum(true);
+        for payload in &payloads {
+            let compressed = comp.compress_to_vec(payload, Unstoppable).unwrap();
+            let decoded_zen = dec.decompress_to_vec(&compressed, Unstoppable).unwrap();
+            assert_eq!(decoded_zen, *payload, "zen decode failed at {level:?}");
+            let decoded_c = zstd::stream::decode_all(compressed.as_slice())
+                .unwrap_or_else(|e| panic!("C libzstd rejected {level:?}: {e}"));
+            assert_eq!(decoded_c, *payload, "C decode mismatch at {level:?}");
+        }
+    }
+}
+
+#[test]
+fn generational_compressor_reuse_across_sizes_levels_and_rle_blocks() {
+    let mut comp = Compressor::new(CompressionLevel::Default).with_checksum(true);
+    let mut dec = Decompressor::new();
+    let mut buf = Vec::new();
+
+    // 1. Interleave RLE blocks with normal blocks across all strategy families.
+    let mut rle_mixed = Vec::with_capacity(420_000);
+    rle_mixed.extend(core::iter::repeat_n(0xAAu8, 128 * 1024));
+    rle_mixed.extend_from_slice(&make_payload(80_000));
+    rle_mixed.extend(core::iter::repeat_n(0xBBu8, 128 * 1024));
+    rle_mixed.extend_from_slice(&make_payload(80_000));
+
+    for level in [
+        CompressionLevel::fast(5),
+        CompressionLevel::Level(1),
+        CompressionLevel::Level(3),
+        CompressionLevel::Level(5),
+        CompressionLevel::Level(7),
+        CompressionLevel::Level(11),
+        CompressionLevel::Level(14),
+        CompressionLevel::Level(17),
+    ] {
+        comp.set_level(level);
+        buf.clear();
+        comp.compress_into(&rle_mixed, &mut buf, Unstoppable)
+            .unwrap();
+        assert_eq!(
+            dec.decompress_to_vec(&buf, Unstoppable).unwrap(),
+            rle_mixed,
+            "zen RLE-mixed decode failed at {level:?}"
+        );
+        assert_eq!(
+            zstd::stream::decode_all(buf.as_slice()).unwrap(),
+            rle_mixed,
+            "C RLE-mixed decode failed at {level:?}"
+        );
+    }
+
+    // 2. Rapidly reuse a single Compressor across 200 frames of varying sizes and levels.
+    let levels = [
+        CompressionLevel::fast(7),
+        CompressionLevel::fast(1),
+        CompressionLevel::Level(1),
+        CompressionLevel::Level(3),
+        CompressionLevel::Level(7),
+        CompressionLevel::Level(11),
+    ];
+    let sizes = [0usize, 1, 7, 63, 256, 4096, 17_000, 140_000];
+    for iter in 0..200usize {
+        let lvl = levels[iter % levels.len()];
+        let sz = sizes[iter % sizes.len()];
+        // Slightly vary content every iteration so stale hash-table hits from previous
+        // frames would corrupt the stream if generational invalidation had any bug.
+        let mut payload = make_payload(sz);
+        for (idx, b) in payload.iter_mut().enumerate() {
+            *b = b.wrapping_add(((iter * 13 + idx / 97) & 0xFF) as u8);
+        }
+        comp.set_level(lvl);
+        buf.clear();
+        comp.compress_into(&payload, &mut buf, Unstoppable).unwrap();
+        let restored = dec.decompress_to_vec(&buf, Unstoppable).unwrap();
+        assert_eq!(restored, payload, "mismatch on iter {iter} {lvl:?} sz={sz}");
+        if iter % 10 == 0 {
+            let c_restored = zstd::stream::decode_all(buf.as_slice()).unwrap();
+            assert_eq!(
+                c_restored, payload,
+                "C mismatch on iter {iter} {lvl:?} sz={sz}"
+            );
+        }
+    }
 }

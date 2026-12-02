@@ -366,6 +366,17 @@ impl Hash3Table {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.table.fill(0);
+        self.next_to_update = 0;
+    }
+
+    pub fn advance_next_to_update(&mut self, pos: usize) {
+        if pos > self.next_to_update {
+            self.next_to_update = pos;
+        }
+    }
+
     /// Subtract `drop` from every stored position and `next_to_update`
     /// (the table is hash-keyed, not position-keyed, so no alignment is
     /// required on `drop`).

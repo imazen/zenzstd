@@ -218,8 +218,9 @@ fn find_split_point(data: &[u8], split_level: u32) -> usize {
 /// For example, if the data is 128KB and splits are found at 32KB and 80KB,
 /// this returns `[0, 32768, 81920, 131072]`.
 pub fn find_split_points(data: &[u8], compression_level: i32) -> Vec<usize> {
-    // Only split blocks that are at least 128KB (matching C zstd's heuristic)
-    if data.len() < 128 * 1024 {
+    // Only split blocks that are at least 128KB (matching C zstd's heuristic),
+    // and never run fingerprint pre-splitting on negative fast levels.
+    if compression_level <= 0 || data.len() < 128 * 1024 {
         return vec![0, data.len()];
     }
 

@@ -236,12 +236,41 @@ pub enum CompressionLevel {
     Better,
     /// Zstd compression level 11.
     Best,
-    /// Explicit zstd compression level (1-22).
+    /// Explicit zstd compression level (`-131_072..=22`).
+    ///
+    /// - `1..=22`: standard Zstandard compression levels matching `libzstd`.
+    /// - `-131_072..=-1`: fast acceleration levels equivalent to `libzstd`'s
+    ///   `--fast=N` (e.g. `Level(-1)` is `--fast=1`, `Level(-7)` is `--fast=7`).
+    ///   Higher acceleration skips more positions on misses for higher throughput
+    ///   at lower compression ratio.
+    /// - `0`: maps to level `1`.
     Level(i32),
 }
 
 impl CompressionLevel {
-    /// Convert to a numeric zstd level (1-22).
+    /// Construct a fast negative compression level equivalent to `libzstd`'s
+    /// `--fast=accel` (`CompressionLevel::Level(-accel)`).
+    ///
+    /// `accel` is clamped to `1..=131_072`.
+    #[inline]
+    pub const fn fast(accel: u32) -> Self {
+        let clamped = if accel == 0 {
+            1
+        } else if accel > 131_072 {
+            131_072
+        } else {
+            accel
+        };
+        CompressionLevel::Level(-(clamped as i32))
+    }
+
+    /// Returns `true` if this level is a negative fast-acceleration level.
+    #[inline]
+    pub const fn is_fast(self) -> bool {
+        matches!(self, CompressionLevel::Level(n) if n < 0)
+    }
+
+    /// Convert to a numeric zstd level (`-131_072..=22`; `0` for `Uncompressed`).
     pub fn to_level(self) -> i32 {
         match self {
             CompressionLevel::Uncompressed => 0,
@@ -249,7 +278,13 @@ impl CompressionLevel {
             CompressionLevel::Default => 3,
             CompressionLevel::Better => 7,
             CompressionLevel::Best => 11,
-            CompressionLevel::Level(n) => n.clamp(1, 22),
+            CompressionLevel::Level(n) => {
+                if n < 0 {
+                    n.max(-131_072)
+                } else {
+                    n.clamp(1, 22)
+                }
+            }
         }
     }
 }
