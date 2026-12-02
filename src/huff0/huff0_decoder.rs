@@ -5,10 +5,6 @@ use crate::decoding::errors::HuffmanTableError;
 use crate::fse::{FSEDecoder, FSETable};
 use alloc::vec::Vec;
 
-#[cfg(feature = "simd")]
-#[allow(unused_imports)]
-use archmage::prelude::*;
-
 /// The Zstandard specification limits the maximum length of a code to 11 bits.
 pub(crate) const MAX_MAX_NUM_BITS: u8 = 11;
 
@@ -213,20 +209,7 @@ impl HuffmanTable {
             .expect("x2 decode table must be X2_TABLE_SIZE entries");
         let max_bits = self.max_num_bits;
         let max_first_for_pair = X2_TABLE_BITS.saturating_sub(self.min_num_bits);
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        {
-            archmage::incant!(fill_x2_table_inner(
-                x1,
-                x2,
-                &self.rank_start_x1,
-                max_bits,
-                max_first_for_pair
-            ));
-        }
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-        {
-            fill_x2_table_inner(x1, x2, &self.rank_start_x1, max_bits, max_first_for_pair);
-        }
+        fill_x2_table_inner(x1, x2, &self.rank_start_x1, max_bits, max_first_for_pair);
         let _ = X2_TABLE_MASK;
         self.x2_ready = true;
     }
@@ -598,7 +581,6 @@ pub struct Entry {
 /// using canonical-rank spans so single-symbol ranges compile to wide SIMD fills.
 #[cfg_attr(all(feature = "simd", target_arch = "x86_64"), archmage::autoversion)]
 #[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(always))]
-#[allow(dead_code)]
 fn fill_x2_table_inner(
     x1: &[u16; TABLE_SIZE],
     x2: &mut [u32; X2_TABLE_SIZE],

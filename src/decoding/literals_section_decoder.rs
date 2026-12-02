@@ -7,10 +7,6 @@ use crate::decoding::errors::DecompressLiteralsError;
 use crate::huff0::HuffmanTable;
 use alloc::vec::Vec;
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
-#[allow(unused_imports)]
-use archmage::prelude::*;
-
 /// Decode and decompress the provided literals section into `target`, returning the number of bytes read.
 pub fn decode_literals(
     section: &LiteralsSection,
@@ -136,55 +132,21 @@ fn decompress_literals_into_slice(
                     && regen_size >= 4096));
         if use_x2 {
             let (x1, x2) = scratch.table.ensure_tables_x1_x2();
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-            {
-                archmage::incant!(decode_huffman_4streams_x2(
-                    source,
-                    [jump1, jump2, jump3],
-                    x1,
-                    x2,
-                    out_slice,
-                    seg
-                ))?;
-            }
-            #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-            {
-                decode_huffman_4streams_x2(source, [jump1, jump2, jump3], x1, x2, out_slice, seg)?;
-            }
+            decode_huffman_4streams_x2(source, [jump1, jump2, jump3], x1, x2, out_slice, seg)?;
         } else {
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-            {
-                archmage::incant!(decode_huffman_4streams(
-                    source,
-                    [jump1, jump2, jump3],
-                    &scratch.table,
-                    out_slice,
-                    seg
-                ))?;
-            }
-            #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-            {
-                decode_huffman_4streams(
-                    source,
-                    [jump1, jump2, jump3],
-                    &scratch.table,
-                    out_slice,
-                    seg,
-                )?;
-            }
+            decode_huffman_4streams(
+                source,
+                [jump1, jump2, jump3],
+                &scratch.table,
+                out_slice,
+                seg,
+            )?;
         }
 
         bytes_read += source.len() as u32;
     } else {
         assert!(num_streams == 1);
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        {
-            archmage::incant!(decode_huffman_1stream(source, &scratch.table, out_slice))?;
-        }
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-        {
-            decode_huffman_1stream(source, &scratch.table, out_slice)?;
-        }
+        decode_huffman_1stream(source, &scratch.table, out_slice)?;
         bytes_read += source.len() as u32;
     }
 
@@ -318,7 +280,6 @@ fn finish_stream_tail(
 /// registers (4 single 8-byte stores per iteration, zero inner bounds checks).
 #[cfg_attr(all(feature = "simd", target_arch = "x86_64"), archmage::autoversion)]
 #[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(always))]
-#[allow(dead_code)]
 fn decode_huffman_4streams_x2(
     source: &[u8],
     jumps: [usize; 3],
@@ -480,7 +441,6 @@ fn decode_huffman_4streams_x2(
 /// split `nb01`/`nb23` bit counters to avoid vectorization overhead).
 #[cfg_attr(all(feature = "simd", target_arch = "x86_64"), archmage::autoversion)]
 #[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(always))]
-#[allow(dead_code)]
 fn decode_huffman_4streams(
     source: &[u8],
     jumps: [usize; 3],
@@ -657,7 +617,6 @@ fn decode_5syms_into(rem: &mut &[u8], c: &mut u8, table: &[u16; 2048], dst: &mut
 /// Decode a single Huffman stream directly into `out`.
 #[cfg_attr(all(feature = "simd", target_arch = "x86_64"), archmage::autoversion)]
 #[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(always))]
-#[allow(dead_code)]
 fn decode_huffman_1stream(
     stream: &[u8],
     huff_table: &HuffmanTable,
