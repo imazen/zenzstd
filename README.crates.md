@@ -4,7 +4,7 @@
 
 A pure-Rust [Zstandard](https://www.rfc-editor.org/rfc/rfc8878) (RFC 8878, Yann Collet) compressor and decompressor. `#![forbid(unsafe_code)]` by default and `no_std + alloc`, so it runs anywhere from servers to embedded targets to WebAssembly.
 
-The decoder builds on the well-maintained [`ruzstd`](https://crates.io/crates/ruzstd) decoder (39M+ downloads). `zenzstd` adds a full compressor (levels 1-22), `std::io` streaming encode/decode, dictionary support, and optional SIMD acceleration via [archmage](https://crates.io/crates/archmage).
+The decoder builds on the well-maintained [`ruzstd`](https://crates.io/crates/ruzstd) decoder (39M+ downloads). `zenzstd` adds a full compressor (fast negative levels through optimal-parse level 22), Long-Distance Matching (LDM), `no_std` dictionary training, `std::io` streaming encode/decode, cooperative cancellation, and optional SIMD acceleration via [archmage](https://crates.io/crates/archmage).
 
 ## Quick start
 
@@ -13,44 +13,42 @@ The decoder builds on the well-maintained [`ruzstd`](https://crates.io/crates/ru
 zenzstd = "0.1.0"
 ```
 
-The `stream` module mirrors the `zstd` crate's one-shot helpers (requires the default `std` feature):
+Reuse a [`Compressor`](https://docs.rs/zenzstd/latest/zenzstd/struct.Compressor.html) and [`Decompressor`](https://docs.rs/zenzstd/latest/zenzstd/struct.Decompressor.html) across payloads to amortize hash-table and scratch allocations (works in both `std` and `no_std + alloc`):
+
+```rust
+use zenzstd::{CompressionLevel, Compressor, Decompressor, Unstoppable};
+
+let data = b"the quick brown fox jumps over the lazy dog, again and again";
+
+let mut compressor = Compressor::new(CompressionLevel::Default);
+let compressed = compressor.compress_to_vec(data, Unstoppable).unwrap();
+
+// `Decompressor` enforces a 1 GiB output-size cap and verifies RFC 8878 XXH64
+// content checksums by default.
+let mut decompressor = Decompressor::new().with_max_output_size(Some(64 * 1024));
+let restored = decompressor.decompress_to_vec(&compressed, Unstoppable).unwrap();
+assert_eq!(restored.as_slice(), data);
+```
+
+For zero-allocation steady-state hot loops, pass caller-owned buffers to `compressor.compress(input, &mut out_slice, stop)` / `compressor.compress_into(input, &mut vec, stop)` and `decompressor.decompress(input, &mut out_slice, stop)` / `decompressor.decompress_into(input, &mut vec, stop)`.
+
+### One-shot & streaming `std::io` helpers (`std`)
+
+The `stream` module mirrors the [`zstd`](https://crates.io/crates/zstd) crate's one-shot helpers (requires the default `std` feature):
 
 ```rust
 use zenzstd::stream;
 
-// Compress a byte slice at level 3 (Zstandard's default level).
 let compressed = stream::encode_all(&b"hello hello hello world"[..], 3).unwrap();
-
-// Decompress. `decode_all` applies a 1 GiB output-size cap to guard against
-// decompression bombs; use `decode_all_unbounded` for fully trusted input.
 let original = stream::decode_all(&compressed[..]).unwrap();
 assert_eq!(original.as_slice(), &b"hello hello hello world"[..]);
 
-// Reader-to-writer variants, also `zstd`-crate compatible:
+// Reader-to-writer variants:
 // stream::copy_encode(source, &mut dest, 3)?;
 // stream::copy_decode(compressed_reader, &mut dest)?;
 ```
 
-### Low-level / `no_std`
-
-Without `std`, use the buffer-oriented API directly:
-
-```rust
-use zenzstd::encoding::{compress_to_vec, CompressionLevel};
-use zenzstd::decoding::FrameDecoder;
-
-let data = b"the quick brown fox the quick brown fox";
-let compressed = compress_to_vec(&data[..], CompressionLevel::Default);
-
-// `decode_all_to_vec` writes into the vector's spare capacity and never
-// reallocates, so reserve enough room up front.
-let mut decoder = FrameDecoder::new();
-let mut out = Vec::with_capacity(data.len() + 4096);
-decoder.decode_all_to_vec(&compressed, &mut out).unwrap();
-assert_eq!(out.as_slice(), &data[..]);
-```
-
-### Streaming encode (`std`)
+For incremental `std::io::Write` / `std::io::Read` streaming:
 
 ```rust
 use std::io::Write;
@@ -64,33 +62,44 @@ encoder.finish().unwrap();
 
 For incremental decoding, [`decoding::StreamingDecoder`](https://docs.rs/zenzstd/latest/zenzstd/decoding/struct.StreamingDecoder.html) implements `std::io::Read`.
 
-## Compression levels
+## Compression levels & Long-Distance Matching (LDM)
 
-`CompressionLevel` maps named presets onto numeric zstd levels, or you can pass an explicit `Level(1..=22)`:
+`CompressionLevel` supports negative fast levels, named presets, and all standard numeric zstd levels (`-131_072..=22`):
 
-| Preset | zstd level | Status |
-|--------|-----------:|--------|
-| `Uncompressed` | 0 | raw block, wrapped in a Zstandard frame |
-| `Fastest` | 1 | stable |
-| `Default` | 3 | stable (used when no level is given) |
-| `Better` | 7 | stable |
-| `Best` | 11 | stable |
-| `Level(1..=22)` | 1-22 | stable — round-trip fuzzed across all 9 libzstd strategies (`Fast` through `BtUltra2`); output verified decodable by C `libzstd` |
+| Preset / Constructor | zstd level | Notes |
+|----------------------|-----------:|-------|
+| `CompressionLevel::fast(n)` | `-n` | High-throughput fast acceleration (`libzstd --fast=N`, skips on misses) |
+| `Uncompressed` | `0` | Raw block wrapped in a Zstandard frame |
+| `Fastest` | `1` | Fast strategy |
+| `Default` | `3` | DFast strategy (Zstandard default) |
+| `Better` | `7` | SIMD 16-way row-hash Lazy strategy |
+| `Best` | `11` | SIMD 64-way row-hash Lazy2 strategy |
+| `Level(1..=22)` | `1..=22` | All 9 `libzstd` strategies (`Fast` through `BtUltra2`), round-trip fuzzed and verified bidirectionally against C `libzstd` |
 
-The encoder and decoder handle all standard Zstandard levels (1-22), verified bidirectionally against reference C `libzstd` (including optimal-parse levels 16-22).
+For large inputs with distant duplicates (tarballs, logs, VM/database snapshots), enable **Long-Distance Matching** and an expanded window (up to 128 MiB, `window_log = 27`):
 
-## Decompression safety & cancellation
+```rust
+use zenzstd::{CompressionLevel, Compressor, Unstoppable};
 
-`stream::decode_all` and `stream::copy_decode` apply a 1 GiB output-size cap by default — a few KB of crafted RLE blocks can otherwise expand to terabytes. For other policies:
+let mut compressor = Compressor::new(CompressionLevel::Default)
+    .with_ldm(true)
+    .with_window_log(Some(27))
+    .unwrap();
+let _compressed = compressor.compress_to_vec(b"large repetitive payload", Unstoppable).unwrap();
+```
 
-- `decode_all_with_max(reader, Some(bytes))` / `copy_decode_with_max(...)` — custom cap.
-- `decode_all_unbounded(reader)` / `copy_decode_unbounded(...)` — no cap (trusted input only).
-- On `StreamingDecoder`, `set_max_output_size(Some(bytes))`.
-- Cooperative cancellation via [`enough::Stop`](https://crates.io/crates/enough): install a token with `FrameDecoder::set_stop` / `with_stop` or `StreamingDecoder::set_stop` (polled once per Zstandard block).
+## Decompression safety, checksums & cancellation
+
+`Decompressor`, `stream::decode_all`, and `stream::copy_decode` apply a **1 GiB** output-size cap by default — a few KB of crafted RLE blocks can otherwise expand to terabytes — and verify RFC 8878 32-bit XXH64 content checksums whenever present:
+
+- `Decompressor::with_max_output_size(Some(bytes))` / `None` (trusted input only).
+- `Decompressor::with_checksum_policy(ChecksumPolicy::Verify | ChecksumPolicy::Ignore)`.
+- `stream::decode_all_with_max` / `copy_decode_with_max`, or `*_unbounded` for trusted input; `StreamingDecoder::set_max_output_size`.
+- Cooperative cancellation via [`enough::Stop`](https://crates.io/crates/enough): passed directly to every `Compressor` and `Decompressor` call (pass `Unstoppable` when unused), or installed on `FrameDecoder::set_stop` / `with_stop` and `StreamingDecoder::set_stop` (polled once per Zstandard block).
 
 ## Dictionaries (`no_std + alloc`)
 
-`zenzstd::dict::train_from_samples` trains standard RFC 8878 formatted Zstandard dictionaries in pure `#![forbid(unsafe_code)]`, `#![no_std] + alloc` Rust (interoperable both directions with C `libzstd`). Compress with `encoding::compress_to_vec_with_dict` / `EncoderDictionary::from_formatted` and decompress with `decoding::decode_with_dict` / `FrameDecoder::add_dict_bytes`.
+`zenzstd::dict::train_from_samples` trains standard RFC 8878 formatted Zstandard dictionaries in pure `#![forbid(unsafe_code)]`, `#![no_std] + alloc` Rust (interoperable both directions with C `libzstd`). Register with `Compressor::with_dictionary` / `EncoderDictionary::from_formatted` and `Decompressor::add_dictionary_bytes` (or `decoding::decode_with_dict` / `FrameDecoder::add_dict_bytes`).
 
 ## Features
 
@@ -98,7 +107,7 @@ The encoder and decoder handle all standard Zstandard levels (1-22), verified bi
 |---------|:-------:|-------------|
 | `std` | yes | `std::io` traits, `StreamingEncoder`/`StreamingDecoder`, and the `stream` module |
 | `hash` | yes | Compatibility no-op; RFC 8878 XXH64 checksums are always compiled (zero deps) |
-| `simd` | yes | Runtime-dispatched AVX2/AVX-512/NEON/WASM128 acceleration via [archmage](https://crates.io/crates/archmage) / [magetypes](https://crates.io/crates/magetypes) |
+| `simd` | yes | Runtime-dispatched AVX2/BMI2, NEON, and WASM128 acceleration via [archmage](https://crates.io/crates/archmage) / [magetypes](https://crates.io/crates/magetypes) |
 | `dict_builder` | no | Legacy ruzstd dictionary trainer (`dictionary` module; pulls in `fastrand`; implies `std`). Prefer the zero-dep `no_std` `dict` module. |
 | `unsafe-decompress` | no | Unchecked indexing in decode hot paths |
 | `unsafe-compress` | no | Unchecked indexing in encode hot paths (reserved) |

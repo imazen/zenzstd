@@ -4,62 +4,50 @@ Pure Rust zstd compression/decompression. Fork of ruzstd 0.8.2, extended with fu
 
 ## Architecture
 
-- `src/decoding/` — RFC 8878 compliant decompressor (from ruzstd, battle-tested 39M downloads)
-- `src/encoding/` — Full compressor with levels 1-22
-  - `match_state.rs` — Shared types (MatchState, RepCodes, CompressedBlock) and cross-block state (maps to zstd_compress_internal.h)
-  - `zstd_fast.rs` — Fast + DFast strategies with hash pipelining (maps to zstd_fast.c + zstd_double_fast.c)
-  - `zstd_lazy.rs` — Greedy/Lazy/Lazy2/BtLazy2 with nextToUpdate + BT match finder (maps to zstd_lazy.c)
-  - `zstd_opt.rs` — BtOpt/BtUltra/BtUltra2 optimal parsing (maps to zstd_opt.c)
+- `src/compressor.rs` / `src/decompressor.rs` / `src/error.rs` — Unified root `Compressor`, `Decompressor`, `ChecksumPolicy`, `DecompressOutcome`, `CompressError`, `DecompressError` (allocation-amortized, `no_std + alloc`, cooperative cancellation via `enough::Stop`)
+- `src/decoding/` — RFC 8878 compliant decompressor (derived from `ruzstd`), with fused single-pass sequence decode + wild-copy execution and 4-stream X2/X1 lockstep Huffman decoding
+- `src/encoding/` — Full compressor supporting negative fast levels (`-131_072..=-1`) and standard levels `1..=22`
+  - `match_state.rs` — Shared types (`MatchState`, `RepCodes`, `CompressedBlock`) with O(1) generational epoch resets and zero-copy slice encoding
+  - `zstd_fast.rs` — Fast (L-N..L2) + DFast (L3-L4) strategies with branchless `(shift, prime)` hashing and `autoversion(v3)`
+  - `zstd_lazy.rs` — 16/32/64-way SIMD row-hash Greedy/Lazy/Lazy2 (`search_log <= 6`) + DUBT `BtLazy2` (L13-L15)
+  - `zstd_opt.rs` — `BtOpt`/`BtUltra`/`BtUltra2` optimal parsing (L16-L22) with hoisted BT scratch
+  - `ldm.rs` — Pure-Rust `no_std + alloc` Long-Distance Matching (64B rolling hash, generational 8-way buckets, up to 128 MiB window)
   - `zstd_match.rs` — Thin dispatch layer + tests + re-exports
-  - `compress_params.rs` — All 4 zstd compression parameter tables (default/256K/128K/16K)
-  - `hash.rs` — zstd hash functions (hash3-hash8 matching C primes)
-  - `simd.rs` — AVX2 count_match (32B/iter via archmage incant!), 4-way histogram
-  - `blocks/compressed.rs` — Sequence/literal encoding (FSE + Huffman)
+  - `compress_params.rs` — All 4 zstd compression parameter tables (default/256K/128K/16K) + `encoder_params_for_level`
+  - `hash.rs` — zstd hash functions (`hash3`–`hash8` matching C primes)
+  - `simd.rs` — Inline 8/16B `count_match` fast path + out-of-line AVX2/WASM128 `count_match_long`, 4-way histogram
+  - `blocks/compressed.rs` — Sequence/literal encoding (FSE, RLE + Repeat-of-RLE, Huffman 1/4-stream, in-place block header patching)
   - `streaming_encoder.rs` — `impl std::io::Write` streaming encoder
-  - `levels/zstd_levels.rs` — Level dispatch bridging match finder to block encoder
-- `src/xxhash64.rs` — Pure Rust XXHash64 (replaces twox-hash dependency)
+  - `levels/zstd_levels.rs` — Non-generic level dispatch bridging match finder to block encoder
+- `src/dict.rs` — Pure-Rust `no_std + alloc` RFC 8878 FastCover dictionary trainer (deterministic, C `libzstd` interoperable)
+- `src/xxhash64.rs` — Pure Rust XXHash64 (zero deps)
 - `src/fse/` — FSE (Finite State Entropy) encoder/decoder
-- `src/huff0/` — Huffman encoder/decoder
-- `block_splitter.rs` — Pre-split (fingerprint-based, port of C zstd_preSplit.c) + post-split (trial-encode sequence splitting)
+- `src/huff0/` — Huffman encoder/decoder (Shellsort leaf sorting + Package-Merge for dicts, X1/X2 decoder tables)
+- `src/encoding/block_splitter.rs` — Pre-split (fingerprint-based, stride-43 8-bit for L1-L4) + post-split (trial-encode sequence splitting)
 - `vendor/zstd/` — C zstd submodule for reference. **Run
   `git submodule update --init --depth 1 vendor/zstd` on a fresh checkout**:
   without it the 7 `tests::conformance::golden_*` tests fail with
   `NotFound: No such file or directory` (they read
-  `vendor/zstd/tests/golden-decompression/*.zst` directly). That failure looks
-  like a real conformance break and is not one — it cost time on 2026-07-28.
+  `vendor/zstd/tests/golden-decompression/*.zst` directly).
 
 ## Key Design Decisions
 
-- `#![forbid(unsafe_code)]` — all code is safe Rust
-- `#![no_std]` with alloc — std is optional
-- Safe ringbuffer using Vec<u8> with power-of-2 capacity bitmask
-- Cross-block match history (MatchState persists window + rep offsets + tables)
-- BT* strategies use DUBT-style binary tree match finder
-- BtOpt/BtUltra/BtUltra2 use price-based optimal parsing (forward price table + backward trace)
-- Raw slice-based _ext match functions avoid HashTable struct overhead
-- Step-based hash insertion for long matches (step=4 when ml>32)
+- `#![forbid(unsafe_code)]` by default (`unsafe-decompress`/`unsafe-compress` opt-in)
+- `#![no_std]` with `alloc` (`std` is optional)
+- Generational `MatchState` (advancing `buf_base` invalidates stale hash/row/LDM entries in O(1) without clearing multi-MB tables)
+- SIMD 16/32/64-way row-hash table for Greedy/Lazy/Lazy2 (L5–L12), single-site const-`CHUNKS` SIMD loop + compact runtime-chunks scalar fallback
+- `BT*` strategies use DUBT-style binary tree match finder; `BtOpt`/`BtUltra`/`BtUltra2` (L16–L22) use price-based optimal parsing
+- Compact codegen: x86_64 `autoversion(v3)` (no redundant `_v4` duplicates for BMI2 scalar loops), `Vec<(u32, Dictionary)>` instead of `BTreeMap`, Shellsort/heapsort instead of `slice::sort` monomorphizations, `#[inline(never)]` on cold paths (`finish_stream_tail`, `decode_execute_rle_to_slice`, `count_match_long`)
 
-## Performance (100KB, vs C zstd)
+## Benchmarks
 
-### Compression speed
-| Level | zenzstd | C zstd | Gap |
-|-------|---------|--------|-----|
-| L1 | 377 MiB/s | 3.93 GiB/s | 10x |
-| L3 | 295 MiB/s | 2.18 GiB/s | 7.4x |
-| L7 | 118 MiB/s | 446 MiB/s | 3.8x |
-| L11 | 43.3 MiB/s | 132 MiB/s | 3x |
-| L19 | 110 MiB/s | 1.6 MiB/s | **69x faster** |
+Run the steady-state peer comparison (`zenbench`, pinned against C `libzstd 1.6.0` and `mzstd 0.2.17`):
 
-### Compression ratio (mixed data, zen/c where <1.0 = better than C)
-| Level | zen/c ratio |
-|-------|-------------|
-| L1 | 1.03 (3% worse) |
-| L3 | 0.96 (4% better) |
-| L7 | 0.77 (23% better) |
-| L11 | 0.65 (35% better) |
+```sh
+cargo bench --bench peer_compare --features simd
+```
 
-### Decompression speed
-zenzstd 5.54 GiB/s vs C 5.66 GiB/s (2% gap)
+See `benchmarks/README.md` for methodology and repro instructions.
 
 ## Known Issues
 
@@ -130,64 +118,29 @@ instead of clearing/repopulating each block; (2) block splitter sampling rate fi
 false splits on uniform repetitive data due to phase-offset aliasing at rate=5.
 Result: 1MB text at L5/L7 now produces 247 bytes (down from 2662), vs C's 148.
 
-### L16-22 compression ratio gap (zen/c = 1.17 on mixed_100KB)
-FSE table mode selection and Huffman literal threshold have been fixed:
-- `choose_table` now estimates cost for predefined, repeat-last, and new (encoded) modes using
-  cross-entropy calculation (matching C zstd's ZSTD_selectEncodingType approach), picks cheapest
-- Huffman compression threshold lowered from 1024 to 32 bytes (with fallback to raw if Huffman
-  doesn't reduce size)
-- Previous-table tracking updated so repeat-last mode persists across blocks
-
-The remaining gap is likely in the optimal parser (BtOpt/BtUltra) match quality, not entropy coding.
-
-### L19+ decoding corruption with mixed-entropy data
-The BtOpt/BtUltra match finder produces corrupt output for certain data patterns at levels 16-22.
-Specifically, the benchmark's `make_mixed` pattern (alternating ASCII letters and pseudo-random
-bytes) fails round-trip at any size >= ~1000 bytes. Repetitive text data and small inputs work
-correctly. This is a match finder bug, not an entropy coding issue.
-- Repro: compress `make_mixed(10000)` at L19, decode with our decoder — data mismatch
-- All levels 1-15 work correctly with the same data
+### ~~L19+ decoding corruption with mixed-entropy data~~ FIXED
+Fixed and regression-tested across L16–L22 (`btopt_btultra_l16_to_l22_roundtrip_regression`, `fuzz_roundtrip` covering levels 0–22, and bidirectional C `libzstd 1.6.0` interop).
 
 ## Features
 
 - `default` = ["hash", "std", "simd"]
-- `std` — enables std::io traits, StreamingEncoder
-- `hash` — enables xxhash64 checksums in frames
-- `dict_builder` — dictionary training (from ruzstd)
-- `fuzz_exports` — exposes FSE/Huffman internals
-- `simd` — archmage/magetypes acceleration in two places, both x86_64-centric:
-  - **encoder** `count_match` (`encoding/simd.rs`): AVX2 `u8x32` on x86_64,
-    `u8x16` on wasm32. **aarch64 deliberately uses the scalar u64 path** — the
-    NEON dispatch measured slower at the short match lengths that dominate, so
-    the feature is a no-op for `count_match` there (measurements in the comment
-    on `count_match`).
-  - **decoder** hot loops: `#[archmage::autoversion]` on the batched sequence
-    decoder (`decode_seq_batch_fast`, `execute_batch_fast_direct_in_window`,
-    `execute_batch_fast_inner` in `sequence_section_decoder.rs`), Huffman
-    stream decode (`literals_section_decoder.rs`), and X2 table fill
-    (`huff0/huff0_decoder.rs`), for TZCNT / BMI2 / AVX2 / AVX-512 / wider
-    copies. Call sites invoke the `#[autoversion]`-generated dispatchers
-    directly (no redundant `incant!` call-site `#[cfg]`, which previously
-    shadowed the dispatchers and gated `_v4` behind a non-existent `avx512`
-    feature):
-    - `sequence_section_decoder` keeps `#[archmage::autoversion]` un-gated by
-      arch (so `aarch64` runs the NEON variant, worth ~1.9% on M-series, and
-      `wasm32` runs `wasm128`; the historical CRLF test failure on Windows ARM
-      in `4602a83` was unrelated to SIMD — see #11).
-    - `literals_section_decoder` and `huff0_decoder` gate the `#[autoversion]`
-      attribute to `x86_64` and use `#[inline(always)]` elsewhere (NEON is
-      already baseline on `aarch64`).
-- `unsafe-decompress` / `unsafe-compress` — opt-in unchecked indexing in hot
-  paths. Off by default; the crate is `#![forbid(unsafe_code)]` without them.
+- `std` — enables `std::io` traits, `StreamingEncoder`, `StreamingDecoder`, `stream` module
+- `hash` — compatibility no-op (built-in pure-Rust XXH64 is always compiled)
+- `dict_builder` — legacy ruzstd dictionary trainer (prefer zero-dep `no_std` `dict` module)
+- `fuzz_exports` — exposes FSE/Huffman internals for fuzz targets
+- `simd` — `archmage`/`magetypes` acceleration:
+  - **encoder**: inline 8/16B `count_match` + out-of-line AVX2/WASM128 `count_match_long` (`encoding/simd.rs`), `#[archmage::arcane]` 16/32/64-way SIMD row-hash (`zstd_lazy.rs`), and x86_64 `#[archmage::autoversion(v3)]` on Fast/DFast (`zstd_fast.rs`), sequence encoding (`blocks/compressed.rs`), and Huffman encoding (`huff0_encoder.rs`).
+  - **decoder**: x86_64 `#[archmage::autoversion(v3)]` on fused/batched sequence decode (`sequence_section_decoder.rs`), 4-stream X2/X1 Huffman decode (`literals_section_decoder.rs`), and X2 table fill (`huff0_decoder.rs`). Non-x86_64 targets use baseline NEON / WASM128 directly without redundant dispatch wrappers.
+- `unsafe-decompress` / `unsafe-compress` — opt-in unchecked indexing in hot paths. Off by default; the crate is `#![forbid(unsafe_code)]` without them.
 
 ## Commands
 
 ```
-cargo test                      # all tests (271 lib + 6 integration as of 2026-08-29)
-cargo test --features simd      # with SIMD (simd is on by default)
-cargo bench --bench compress_compare              # benchmark
-cargo bench --bench compress_compare -- --save-baseline main
-cargo bench --bench compress_compare -- --baseline main --max-regression 5
+cargo test --all-targets --features "simd dict_builder"
+cargo test --no-default-features --lib
+cargo test --doc
+just api-doc-check
+cargo bench --bench peer_compare --features simd
 ```
 
 ### Before and after ANY change to the encoder
