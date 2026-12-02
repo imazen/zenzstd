@@ -82,6 +82,7 @@ impl Compressor {
                 block_scratch: Vec::new(),
                 lit_buf: Vec::new(),
                 seq_buf: Vec::new(),
+                seq_codes: Vec::new(),
             },
             match_state: None,
             frame_scratch: Vec::new(),
@@ -394,8 +395,9 @@ impl Compressor {
                 h.write(chunk);
             }
 
-            if level_num <= 0 || chunk.len() < max_block {
-                // Pre-splitting only triggers on full 128 KiB blocks at positive levels.
+            if level_num <= 4 || chunk.len() < max_block {
+                // Skip fingerprint pre-splitting on Fast/DFast levels (<= 4,
+                // matching libzstd's default strategy heuristic) and partial blocks.
                 if use_zero_copy_slice {
                     compress_level_slice(
                         &mut self.state,

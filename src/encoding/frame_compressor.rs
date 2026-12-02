@@ -73,13 +73,16 @@ pub(crate) struct CompressState<M: Matcher> {
     pub(crate) matcher: M,
     pub(crate) last_huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
     pub(crate) fse_tables: FseTables,
-    /// Reusable per-block scratch buffer for encoded block payload (avoids a
-    /// 128 KiB Vec alloc/free on every block).
+    /// Persistent never-shrinking bitstream scratch buffer shared by Huffman
+    /// and FSE sequence encoders (avoids per-block `memset` zero-fills).
     pub(crate) block_scratch: Vec<u8>,
     /// Reusable per-block literals buffer for `MatchState::compress_block_into`.
     pub(crate) lit_buf: Vec<u8>,
     /// Reusable per-block sequences buffer for `MatchState::compress_block_into`.
     pub(crate) seq_buf: Vec<super::zstd_match::SequenceOut>,
+    /// Reusable pre-computed packed sequence codes (`ll | (ml << 8) | (of << 16)`),
+    /// computed once during histogramming and reused during reverse FSE encoding.
+    pub(crate) seq_codes: Vec<u32>,
 }
 
 /// The `Window_Size` the frame header must declare for `level`.
@@ -128,6 +131,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 block_scratch: Vec::new(),
                 lit_buf: Vec::new(),
                 seq_buf: Vec::new(),
+                seq_codes: Vec::new(),
             },
             match_state: None,
             content_checksum: false,
@@ -150,6 +154,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 block_scratch: Vec::new(),
                 lit_buf: Vec::new(),
                 seq_buf: Vec::new(),
+                seq_codes: Vec::new(),
             },
             match_state: None,
             compression_level,

@@ -425,6 +425,7 @@ fn get_all_matches(
     sufficient_len: usize,
     hash3_table: Option<&mut Hash3Table>,
     matches_out: &mut Vec<MatchFound>,
+    bt_matches: &mut Vec<MatchFound>,
 ) {
     matches_out.clear();
 
@@ -506,8 +507,8 @@ fn get_all_matches(
         }
     }
 
-    // Search binary tree for all matches.
-    let mut bt_matches = Vec::new();
+    // Search binary tree for all matches (reusing caller's scratch Vec).
+    bt_matches.clear();
     bt.insert_and_find_all(
         src,
         pos,
@@ -515,10 +516,10 @@ fn get_all_matches(
         best_length,
         search_depth,
         window_low,
-        &mut bt_matches,
+        bt_matches,
     );
 
-    for m in &bt_matches {
+    for m in bt_matches.iter() {
         if m.len as usize > best_length {
             best_length = m.len as usize;
             matches_out.push(*m);
@@ -672,6 +673,7 @@ fn compress_optimal_core(
 
     let mut opt: Vec<OptNode> = (0..ZSTD_OPT_SIZE).map(|_| OptNode::default()).collect();
     let mut matches_buf: Vec<MatchFound> = Vec::with_capacity(64);
+    let mut bt_matches_buf: Vec<MatchFound> = Vec::with_capacity(64);
 
     while pos < end {
         let litlen = (pos - anchor) as u32;
@@ -689,6 +691,7 @@ fn compress_optimal_core(
             sufficient_len,
             hash3_table.as_deref_mut(),
             &mut matches_buf,
+            &mut bt_matches_buf,
         );
 
         if matches_buf.is_empty() {
@@ -860,6 +863,7 @@ fn compress_optimal_core(
                     sufficient_len,
                     hash3_table.as_deref_mut(),
                     &mut matches_buf,
+                    &mut bt_matches_buf,
                 );
 
                 if matches_buf.is_empty() {

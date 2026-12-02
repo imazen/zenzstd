@@ -6,7 +6,6 @@ use crate::common::MAX_BLOCK_SIZE;
 use crate::encoding::Matcher;
 use crate::encoding::block_header::BlockHeader;
 use crate::encoding::block_splitter;
-use crate::encoding::blocks::encode_compressed_block;
 use crate::encoding::compress_params::encoder_params_for_level;
 use crate::encoding::frame_compressor::CompressState;
 use crate::encoding::zstd_match::{MatchState, compress_block_zstd};
@@ -49,7 +48,7 @@ pub(crate) fn compress_level_slice<M: Matcher>(
 
     let mut lit_buf = core::mem::take(&mut state.lit_buf);
     let mut seq_buf = core::mem::take(&mut state.seq_buf);
-    match_state.compress_slice_block_into(
+    let lit_len = match_state.compress_slice_block_into(
         full_prefix,
         block_start,
         params,
@@ -62,7 +61,7 @@ pub(crate) fn compress_level_slice<M: Matcher>(
         last_block,
         uncompressed_data,
         level,
-        &lit_buf,
+        &lit_buf[..lit_len],
         &seq_buf,
         output,
     );
@@ -131,7 +130,7 @@ pub fn compress_level<M: Matcher>(
     // Run the match finder into reusable state buffers (avoids per-block Vec allocs).
     let mut lit_buf = core::mem::take(&mut state.lit_buf);
     let mut seq_buf = core::mem::take(&mut state.seq_buf);
-    if let Some(ms) = match_state {
+    let lit_len = if let Some(ms) = match_state {
         // The header declared the window this `MatchState` was built with. If
         // the search params disagree with it — e.g. a caller starts passing a
         // `src_size` that selects a different table — the declaration is stale
@@ -152,7 +151,7 @@ pub fn compress_level<M: Matcher>(
                 }
             }
         }
-        ms.compress_block_into(uncompressed_data, &params, &mut lit_buf, &mut seq_buf);
+        ms.compress_block_into(uncompressed_data, &params, &mut lit_buf, &mut seq_buf)
     } else {
         // No cross-block state: legacy per-block behavior
         let block = match dict_content {
@@ -169,14 +168,15 @@ pub fn compress_level<M: Matcher>(
         };
         lit_buf = block.literals;
         seq_buf = block.sequences;
-    }
+        lit_buf.len()
+    };
 
     encode_block_after_match(
         state,
         last_block,
         uncompressed_data,
         level,
-        &lit_buf,
+        &lit_buf[..lit_len],
         &seq_buf,
         output,
     );
@@ -222,6 +222,7 @@ fn encode_block_after_match<M: Matcher>(
             uncompressed_data,
             lit_buf,
             seq_buf,
+            level < 0,
             output,
         );
         return;
@@ -237,6 +238,7 @@ fn encode_block_after_match<M: Matcher>(
             uncompressed_data,
             lit_buf,
             seq_buf,
+            false,
             output,
         );
     } else {
@@ -281,6 +283,7 @@ fn encode_block_after_match<M: Matcher>(
                     part_src,
                     &partition.literals,
                     &partition.sequences,
+                    false,
                     output,
                 );
             }
@@ -290,25 +293,30 @@ fn encode_block_after_match<M: Matcher>(
     }
 }
 
-/// Encode a single compressed block from literals and sequences.
-/// Falls back to raw block if compression doesn't save space.
+/// Encode a single compressed block from literals and sequences directly into `output`.
+/// Patches the 3-byte block header in place or truncates and falls back to a raw block
+/// if compression doesn't save space (eliminates the full-block copy from scratch).
 fn encode_single_block<M: Matcher>(
     state: &mut CompressState<M>,
     last_block: bool,
     uncompressed_data: &[u8],
     literals: &[u8],
     sequences: &[crate::encoding::zstd_match::SequenceOut],
+    fast_huff: bool,
     output: &mut Vec<u8>,
 ) {
-    let mut compressed = core::mem::take(&mut state.block_scratch);
-    compressed.clear();
-    if compressed.capacity() < uncompressed_data.len() {
-        compressed.reserve(uncompressed_data.len() - compressed.capacity());
-    }
-    encode_compressed_block(literals, sequences, state, &mut compressed);
+    let raw_limit = uncompressed_data.len().min(MAX_BLOCK_SIZE as usize);
+    let hdr_pos = output.len();
+    output.extend_from_slice(&[0u8; 3]);
+    let payload_start = output.len();
 
-    // If compressed is larger than the original, store as raw
-    if compressed.len() >= MAX_BLOCK_SIZE as usize || compressed.len() >= uncompressed_data.len() {
+    let committed = crate::encoding::blocks::encode_compressed_block_checked(
+        literals, sequences, state, output, raw_limit, fast_huff,
+    );
+    let comp_len = output.len() - payload_start;
+
+    if !committed || comp_len >= raw_limit {
+        output.truncate(hdr_pos);
         let header = BlockHeader {
             last_block,
             block_type: crate::blocks::block::BlockType::Raw,
@@ -317,13 +325,7 @@ fn encode_single_block<M: Matcher>(
         header.serialize(output);
         output.extend_from_slice(uncompressed_data);
     } else {
-        let header = BlockHeader {
-            last_block,
-            block_type: crate::blocks::block::BlockType::Compressed,
-            block_size: compressed.len() as u32,
-        };
-        header.serialize(output);
-        output.extend_from_slice(&compressed);
+        let block_header = ((comp_len as u32) << 3) | (2u32 << 1) | u32::from(last_block);
+        output[hdr_pos..hdr_pos + 3].copy_from_slice(&block_header.to_le_bytes()[..3]);
     }
-    state.block_scratch = compressed;
 }

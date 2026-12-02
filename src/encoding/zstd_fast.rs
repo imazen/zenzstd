@@ -11,10 +11,49 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::compress_params::CompressionParams;
-use super::hash::{PRIME_4, PRIME_5, PRIME_6, PRIME_7, PRIME_8, count_match, hash8};
-use super::match_state::{
-    CompressedBlock, RepCodes, SequenceOut, emit_match_fast, prefill_hash_table_ext,
-};
+use super::hash::{PRIME_4, PRIME_5, PRIME_6, PRIME_7, PRIME_8, hash8};
+use super::match_state::{CompressedBlock, RepCodes, SequenceOut, prefill_hash_table_ext};
+
+/// Fast inline 8-byte XOR match length counter (compiles to single-cycle `tzcnt`
+/// inside `#[archmage::autoversion]` V3 bodies with zero call overhead).
+#[inline(always)]
+fn count_match_u64_inline(a: &[u8], b: &[u8]) -> usize {
+    let len = a.len().min(b.len());
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let va = u64::from_le_bytes(a[i..i + 8].try_into().unwrap());
+        let vb = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        let diff = va ^ vb;
+        if diff != 0 {
+            return i + (diff.trailing_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
+    while i < len && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+/// Wildcopy `src[anchor..pos]` into persistent `lit_buf[lit_pos..]` without
+/// calling `libc::memmove` on common short literal runs (<= 16 B).
+/// Caller guarantees `lit_buf.len() >= (src.len() - dict_len) + 16`.
+#[inline(always)]
+fn copy_lits_wild(src: &[u8], anchor: usize, pos: usize, lit_buf: &mut [u8], lit_pos: &mut usize) {
+    let lit_len = pos - anchor;
+    if lit_len == 0 {
+        return;
+    }
+    let lp = *lit_pos;
+    if lit_len <= 8 && anchor + 8 <= src.len() {
+        lit_buf[lp..lp + 8].copy_from_slice(&src[anchor..anchor + 8]);
+    } else if lit_len <= 16 && anchor + 16 <= src.len() {
+        lit_buf[lp..lp + 16].copy_from_slice(&src[anchor..anchor + 16]);
+    } else {
+        lit_buf[lp..lp + lit_len].copy_from_slice(&src[anchor..pos]);
+    }
+    *lit_pos = lp + lit_len;
+}
 
 /// Inline 4-byte little-endian load.
 #[inline(always)]
@@ -54,8 +93,9 @@ const SEARCH_STRENGTH: u32 = 6;
 // ---------------------------------------------------------------------------
 
 /// Fast strategy core, const-specialized on hash key length `MML` (4..=7).
-/// Appends into caller-owned `literals` and `sequences` buffers (cleared on entry).
-#[inline(never)]
+/// Writes literals into persistent never-shrinking `literals` (returning `(lit_len, final_rep)`)
+/// to eliminate per-block `memset` and short-run `libc::memmove` calls.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compress_fast_core<const MML: u32>(
     src: &[u8],
@@ -66,8 +106,7 @@ fn compress_fast_core<const MML: u32>(
     initial_rep: &[u32; 3],
     literals: &mut Vec<u8>,
     sequences: &mut Vec<SequenceOut>,
-) {
-    literals.clear();
+) -> (usize, [u32; 3]) {
     sequences.clear();
 
     let hash_log = htable.len().ilog2();
@@ -75,8 +114,12 @@ fn compress_fast_core<const MML: u32>(
     let window_size = params.window_size();
     let src_len = src.len() - dict_len;
 
-    literals.reserve(src_len);
-    sequences.reserve(src_len / 32 + 4);
+    if literals.len() < src_len + 16 {
+        literals.resize(src_len + 16, 0);
+    }
+    let lit_out = &mut literals[..src_len + 16];
+    let mut lit_pos = 0usize;
+    sequences.reserve(src_len / 16 + 4);
 
     let mut rep = RepCodes { rep: *initial_rep };
     let mut anchor = dict_len;
@@ -85,10 +128,12 @@ fn compress_fast_core<const MML: u32>(
     let step_size = params.target_length.clamp(1, 4096) as usize;
 
     if pos >= end {
-        if anchor < src.len() {
-            literals.extend_from_slice(&src[anchor..]);
+        let tail = src.len() - anchor;
+        if tail > 0 {
+            lit_out[..tail].copy_from_slice(&src[anchor..]);
+            lit_pos = tail;
         }
-        return;
+        return (lit_pos, rep.rep);
     }
 
     'outer: while pos < end {
@@ -98,7 +143,8 @@ fn compress_fast_core<const MML: u32>(
         let max_dist = pos.min(window_size) as u32;
 
         // 1. Check repcode at current position (fast 4-byte pre-check first).
-        let rep_off = if pos == anchor {
+        let at_anchor = pos == anchor;
+        let rep_off = if at_anchor {
             rep.rep[1] as usize
         } else {
             rep.rep[0] as usize
@@ -108,16 +154,23 @@ fn compress_fast_core<const MML: u32>(
             if read_u32_le(src, ref_pos) == cur4 {
                 let mut m_pos = pos;
                 let mut r_pos = ref_pos;
-                let mut rml = 4 + count_match(&src[pos + 4..], &src[ref_pos + 4..]);
-                let min_pos = if pos > anchor { anchor + 1 } else { anchor };
+                let mut rml = 4 + count_match_u64_inline(&src[pos + 4..], &src[ref_pos + 4..]);
+                let min_pos = if at_anchor { anchor } else { anchor + 1 };
                 while m_pos > min_pos && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
                     m_pos -= 1;
                     r_pos -= 1;
                     rml += 1;
                 }
-                emit_match_fast(
-                    src, literals, sequences, &mut rep, anchor, m_pos, 1, rml as u32,
-                );
+                copy_lits_wild(src, anchor, m_pos, lit_out, &mut lit_pos);
+                let lit_len = (m_pos - anchor) as u32;
+                if lit_len == 0 {
+                    rep.rep.swap(0, 1);
+                }
+                sequences.push(SequenceOut {
+                    off_base: 1,
+                    lit_len,
+                    match_len: rml as u32,
+                });
                 let match_end = m_pos + rml;
                 if step_size < 4 && match_end < end {
                     let p2 = match_end - 2;
@@ -141,7 +194,7 @@ fn compress_fast_core<const MML: u32>(
             if read_u32_le(src, mp) == cur4 {
                 let mut m_pos = pos;
                 let mut ref_pos = mp;
-                let mut ml = 4 + count_match(&src[pos + 4..], &src[mp + 4..]);
+                let mut ml = 4 + count_match_u64_inline(&src[pos + 4..], &src[mp + 4..]);
                 // Backward match extension up to `anchor` (offset `m_pos - ref_pos` stays constant).
                 while m_pos > anchor && ref_pos > 0 && src[m_pos - 1] == src[ref_pos - 1] {
                     m_pos -= 1;
@@ -149,16 +202,15 @@ fn compress_fast_core<const MML: u32>(
                     ml += 1;
                 }
                 let real_offset = (m_pos - ref_pos) as u32;
-                emit_match_fast(
-                    src,
-                    literals,
-                    sequences,
-                    &mut rep,
-                    anchor,
-                    m_pos,
-                    real_offset + 3,
-                    ml as u32,
-                );
+                copy_lits_wild(src, anchor, m_pos, lit_out, &mut lit_pos);
+                rep.rep[2] = rep.rep[1];
+                rep.rep[1] = rep.rep[0];
+                rep.rep[0] = real_offset;
+                sequences.push(SequenceOut {
+                    off_base: real_offset + 3,
+                    lit_len: (m_pos - anchor) as u32,
+                    match_len: ml as u32,
+                });
 
                 let match_end = m_pos + ml;
                 // Fast post-match hash updates (skipped on aggressive `--fast` steps).
@@ -187,7 +239,7 @@ fn compress_fast_core<const MML: u32>(
                     if (vp as u32) != read_u32_le(src, r_pos) {
                         break;
                     }
-                    let rml = 4 + count_match(&src[pos + 4..], &src[r_pos + 4..]);
+                    let rml = 4 + count_match_u64_inline(&src[pos + 4..], &src[r_pos + 4..]);
                     let hr = fast_hash_val::<MML>(vp, hash_log) & ht_mask;
                     htable[hr] = buf_base + pos as u32;
                     rep.rep.swap(0, 1);
@@ -207,12 +259,116 @@ fn compress_fast_core<const MML: u32>(
         pos += ((pos - anchor) >> SEARCH_STRENGTH) + step_size;
     }
 
-    if anchor < src.len() {
-        literals.extend_from_slice(&src[anchor..]);
+    let tail = src.len() - anchor;
+    if tail > 0 {
+        lit_out[lit_pos..lit_pos + tail].copy_from_slice(&src[anchor..]);
+        lit_pos += tail;
     }
+    (lit_pos, rep.rep)
+}
+
+#[cfg_attr(feature = "simd", archmage::autoversion)]
+#[cfg_attr(not(feature = "simd"), inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn compress_fast_m4(
+    src: &[u8],
+    dict_len: usize,
+    buf_base: u32,
+    params: &CompressionParams,
+    htable: &mut [u32],
+    initial_rep: &[u32; 3],
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, [u32; 3]) {
+    compress_fast_core::<4>(
+        src,
+        dict_len,
+        buf_base,
+        params,
+        htable,
+        initial_rep,
+        literals,
+        sequences,
+    )
+}
+
+#[cfg_attr(feature = "simd", archmage::autoversion)]
+#[cfg_attr(not(feature = "simd"), inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn compress_fast_m5(
+    src: &[u8],
+    dict_len: usize,
+    buf_base: u32,
+    params: &CompressionParams,
+    htable: &mut [u32],
+    initial_rep: &[u32; 3],
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, [u32; 3]) {
+    compress_fast_core::<5>(
+        src,
+        dict_len,
+        buf_base,
+        params,
+        htable,
+        initial_rep,
+        literals,
+        sequences,
+    )
+}
+
+#[cfg_attr(feature = "simd", archmage::autoversion)]
+#[cfg_attr(not(feature = "simd"), inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn compress_fast_m6(
+    src: &[u8],
+    dict_len: usize,
+    buf_base: u32,
+    params: &CompressionParams,
+    htable: &mut [u32],
+    initial_rep: &[u32; 3],
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, [u32; 3]) {
+    compress_fast_core::<6>(
+        src,
+        dict_len,
+        buf_base,
+        params,
+        htable,
+        initial_rep,
+        literals,
+        sequences,
+    )
+}
+
+#[cfg_attr(feature = "simd", archmage::autoversion)]
+#[cfg_attr(not(feature = "simd"), inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn compress_fast_m7(
+    src: &[u8],
+    dict_len: usize,
+    buf_base: u32,
+    params: &CompressionParams,
+    htable: &mut [u32],
+    initial_rep: &[u32; 3],
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, [u32; 3]) {
+    compress_fast_core::<7>(
+        src,
+        dict_len,
+        buf_base,
+        params,
+        htable,
+        initial_rep,
+        literals,
+        sequences,
+    )
 }
 
 /// Fast strategy writing directly into reusable caller buffers with epoch base `buf_base` (`>= 1`).
+/// Returns `(lit_len, final_rep)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compress_fast_dict_ext_into(
@@ -224,9 +380,9 @@ pub(crate) fn compress_fast_dict_ext_into(
     initial_rep: &[u32; 3],
     literals: &mut Vec<u8>,
     sequences: &mut Vec<SequenceOut>,
-) {
+) -> (usize, [u32; 3]) {
     match params.min_match {
-        5 => compress_fast_core::<5>(
+        5 => compress_fast_m5(
             combined,
             dict_len,
             buf_base,
@@ -236,7 +392,7 @@ pub(crate) fn compress_fast_dict_ext_into(
             literals,
             sequences,
         ),
-        6 => compress_fast_core::<6>(
+        6 => compress_fast_m6(
             combined,
             dict_len,
             buf_base,
@@ -246,7 +402,7 @@ pub(crate) fn compress_fast_dict_ext_into(
             literals,
             sequences,
         ),
-        7.. => compress_fast_core::<7>(
+        7.. => compress_fast_m7(
             combined,
             dict_len,
             buf_base,
@@ -256,7 +412,7 @@ pub(crate) fn compress_fast_dict_ext_into(
             literals,
             sequences,
         ),
-        _ => compress_fast_core::<4>(
+        _ => compress_fast_m4(
             combined,
             dict_len,
             buf_base,
@@ -291,7 +447,7 @@ pub fn compress_fast_dict_ext(
 ) -> CompressedBlock {
     let mut literals = Vec::new();
     let mut sequences = Vec::new();
-    compress_fast_dict_ext_into(
+    let (lit_len, _) = compress_fast_dict_ext_into(
         combined,
         dict_len,
         1,
@@ -301,6 +457,7 @@ pub fn compress_fast_dict_ext(
         &mut literals,
         &mut sequences,
     );
+    literals.truncate(lit_len);
     CompressedBlock {
         literals,
         sequences,
@@ -312,8 +469,8 @@ pub fn compress_fast_dict_ext(
 // ---------------------------------------------------------------------------
 
 /// DFast strategy core, const-specialized on short-hash key length `MML` (4..=7).
-/// Appends into caller-owned `literals` and `sequences` buffers (cleared on entry).
-#[inline(never)]
+/// Writes literals into persistent never-shrinking `literals` (returning `(lit_len, final_rep)`).
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compress_dfast_core<const MML: u32>(
     src: &[u8],
@@ -325,8 +482,7 @@ fn compress_dfast_core<const MML: u32>(
     initial_rep: &[u32; 3],
     literals: &mut Vec<u8>,
     sequences: &mut Vec<SequenceOut>,
-) {
-    literals.clear();
+) -> (usize, [u32; 3]) {
     sequences.clear();
 
     let short_hash_log = short_table.len().ilog2();
@@ -336,8 +492,12 @@ fn compress_dfast_core<const MML: u32>(
     let window_size = params.window_size();
     let src_len = src.len() - dict_len;
 
-    literals.reserve(src_len);
-    sequences.reserve(src_len / 32 + 4);
+    if literals.len() < src_len + 16 {
+        literals.resize(src_len + 16, 0);
+    }
+    let lit_out = &mut literals[..src_len + 16];
+    let mut lit_pos = 0usize;
+    sequences.reserve(src_len / 16 + 4);
 
     let mut rep = RepCodes { rep: *initial_rep };
     let mut anchor = dict_len;
@@ -345,10 +505,12 @@ fn compress_dfast_core<const MML: u32>(
     let end = src.len().saturating_sub(8);
 
     if pos >= end {
-        if anchor < src.len() {
-            literals.extend_from_slice(&src[anchor..]);
+        let tail = src.len() - anchor;
+        if tail > 0 {
+            lit_out[..tail].copy_from_slice(&src[anchor..]);
+            lit_pos = tail;
         }
-        return;
+        return (lit_pos, rep.rep);
     }
 
     // Immediate rep[1] check on block entry (when dict/history exists at `pos == anchor`).
@@ -362,7 +524,7 @@ fn compress_dfast_core<const MML: u32>(
         if (vp as u32) != read_u32_le(src, rp) {
             break;
         }
-        let rml = 4 + count_match(&src[pos + 4..], &src[rp + 4..]);
+        let rml = 4 + count_match_u64_inline(&src[pos + 4..], &src[rp + 4..]);
         let vpos = buf_base + pos as u32;
         long_table[hash8_val(vp, long_hash_log) & long_mask] = vpos;
         short_table[fast_hash_val::<MML>(vp, short_hash_log) & short_mask] = vpos;
@@ -445,7 +607,7 @@ fn compress_dfast_core<const MML: u32>(
         }
 
         if matched {
-            let mut ml = 4 + count_match(&src[m_pos + 4..], &src[r_pos + 4..]);
+            let mut ml = 4 + count_match_u64_inline(&src[m_pos + 4..], &src[r_pos + 4..]);
             let min_pos = if is_rep { anchor + 1 } else { anchor };
             while m_pos > min_pos && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
                 m_pos -= 1;
@@ -453,14 +615,22 @@ fn compress_dfast_core<const MML: u32>(
                 ml += 1;
             }
 
+            copy_lits_wild(src, anchor, m_pos, lit_out, &mut lit_pos);
             let off_base = if is_rep {
+                // `m_pos >= anchor + 1` so `lit_len >= 1`: rep[0] stays at front!
                 1u32
             } else {
-                (m_pos - r_pos) as u32 + 3
+                let real_offset = (m_pos - r_pos) as u32;
+                rep.rep[2] = rep.rep[1];
+                rep.rep[1] = rep.rep[0];
+                rep.rep[0] = real_offset;
+                real_offset + 3
             };
-            emit_match_fast(
-                src, literals, sequences, &mut rep, anchor, m_pos, off_base, ml as u32,
-            );
+            sequences.push(SequenceOut {
+                off_base,
+                lit_len: (m_pos - anchor) as u32,
+                match_len: ml as u32,
+            });
 
             let match_end = m_pos + ml;
             // Fast 2-point post-match hash updates in both tables.
@@ -493,7 +663,7 @@ fn compress_dfast_core<const MML: u32>(
                 if (vp as u32) != read_u32_le(src, rp) {
                     break;
                 }
-                let rml = 4 + count_match(&src[pos + 4..], &src[rp + 4..]);
+                let rml = 4 + count_match_u64_inline(&src[pos + 4..], &src[rp + 4..]);
                 let vpos = buf_base + pos as u32;
                 long_table[hash8_val(vp, long_hash_log) & long_mask] = vpos;
                 short_table[fast_hash_val::<MML>(vp, short_hash_log) & short_mask] = vpos;
@@ -513,12 +683,124 @@ fn compress_dfast_core<const MML: u32>(
         pos += ((pos - anchor) >> SEARCH_STRENGTH) + 1;
     }
 
-    if anchor < src.len() {
-        literals.extend_from_slice(&src[anchor..]);
+    let tail = src.len() - anchor;
+    if tail > 0 {
+        lit_out[lit_pos..lit_pos + tail].copy_from_slice(&src[anchor..]);
+        lit_pos += tail;
     }
+    (lit_pos, rep.rep)
+}
+
+#[cfg_attr(feature = "simd", archmage::autoversion)]
+#[cfg_attr(not(feature = "simd"), inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn compress_dfast_m4(
+    src: &[u8],
+    dict_len: usize,
+    buf_base: u32,
+    params: &CompressionParams,
+    short_table: &mut [u32],
+    long_table: &mut [u32],
+    initial_rep: &[u32; 3],
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, [u32; 3]) {
+    compress_dfast_core::<4>(
+        src,
+        dict_len,
+        buf_base,
+        params,
+        short_table,
+        long_table,
+        initial_rep,
+        literals,
+        sequences,
+    )
+}
+
+#[cfg_attr(feature = "simd", archmage::autoversion)]
+#[cfg_attr(not(feature = "simd"), inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn compress_dfast_m5(
+    src: &[u8],
+    dict_len: usize,
+    buf_base: u32,
+    params: &CompressionParams,
+    short_table: &mut [u32],
+    long_table: &mut [u32],
+    initial_rep: &[u32; 3],
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, [u32; 3]) {
+    compress_dfast_core::<5>(
+        src,
+        dict_len,
+        buf_base,
+        params,
+        short_table,
+        long_table,
+        initial_rep,
+        literals,
+        sequences,
+    )
+}
+
+#[cfg_attr(feature = "simd", archmage::autoversion)]
+#[cfg_attr(not(feature = "simd"), inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn compress_dfast_m6(
+    src: &[u8],
+    dict_len: usize,
+    buf_base: u32,
+    params: &CompressionParams,
+    short_table: &mut [u32],
+    long_table: &mut [u32],
+    initial_rep: &[u32; 3],
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, [u32; 3]) {
+    compress_dfast_core::<6>(
+        src,
+        dict_len,
+        buf_base,
+        params,
+        short_table,
+        long_table,
+        initial_rep,
+        literals,
+        sequences,
+    )
+}
+
+#[cfg_attr(feature = "simd", archmage::autoversion)]
+#[cfg_attr(not(feature = "simd"), inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn compress_dfast_m7(
+    src: &[u8],
+    dict_len: usize,
+    buf_base: u32,
+    params: &CompressionParams,
+    short_table: &mut [u32],
+    long_table: &mut [u32],
+    initial_rep: &[u32; 3],
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, [u32; 3]) {
+    compress_dfast_core::<7>(
+        src,
+        dict_len,
+        buf_base,
+        params,
+        short_table,
+        long_table,
+        initial_rep,
+        literals,
+        sequences,
+    )
 }
 
 /// DFast strategy writing directly into reusable caller buffers with epoch base `buf_base` (`>= 1`).
+/// Returns `(lit_len, final_rep)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compress_dfast_dict_ext_into(
@@ -531,9 +813,9 @@ pub(crate) fn compress_dfast_dict_ext_into(
     initial_rep: &[u32; 3],
     literals: &mut Vec<u8>,
     sequences: &mut Vec<SequenceOut>,
-) {
+) -> (usize, [u32; 3]) {
     match params.min_match {
-        5 => compress_dfast_core::<5>(
+        5 => compress_dfast_m5(
             combined,
             dict_len,
             buf_base,
@@ -544,7 +826,7 @@ pub(crate) fn compress_dfast_dict_ext_into(
             literals,
             sequences,
         ),
-        6 => compress_dfast_core::<6>(
+        6 => compress_dfast_m6(
             combined,
             dict_len,
             buf_base,
@@ -555,7 +837,7 @@ pub(crate) fn compress_dfast_dict_ext_into(
             literals,
             sequences,
         ),
-        7.. => compress_dfast_core::<7>(
+        7.. => compress_dfast_m7(
             combined,
             dict_len,
             buf_base,
@@ -566,7 +848,7 @@ pub(crate) fn compress_dfast_dict_ext_into(
             literals,
             sequences,
         ),
-        _ => compress_dfast_core::<4>(
+        _ => compress_dfast_m4(
             combined,
             dict_len,
             buf_base,
@@ -604,7 +886,7 @@ pub fn compress_dfast_dict_ext(
 ) -> CompressedBlock {
     let mut literals = Vec::new();
     let mut sequences = Vec::new();
-    compress_dfast_dict_ext_into(
+    let (lit_len, _) = compress_dfast_dict_ext_into(
         combined,
         dict_len,
         1,
@@ -615,6 +897,7 @@ pub fn compress_dfast_dict_ext(
         &mut literals,
         &mut sequences,
     );
+    literals.truncate(lit_len);
     CompressedBlock {
         literals,
         sequences,

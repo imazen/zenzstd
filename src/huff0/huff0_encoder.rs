@@ -34,11 +34,24 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
 
     /// Fallible variant of [`Self::encode`]; returns `false` if the weight
     /// header cannot be represented in `< 128` bytes.
+    #[cfg(any(test, feature = "fuzz_exports"))]
     pub fn try_encode(&mut self, data: &[u8], with_table: bool) -> bool {
+        let mut scratch = Vec::new();
+        self.try_encode_with_scratch(data, with_table, &mut scratch)
+    }
+
+    /// Like [`Self::try_encode`], writing the bitstream into a persistent
+    /// never-shrinking `scratch` buffer to avoid per-block `memset` zero-fills.
+    pub fn try_encode_with_scratch(
+        &mut self,
+        data: &[u8],
+        with_table: bool,
+        scratch: &mut Vec<u8>,
+    ) -> bool {
         if with_table && !self.write_table() {
             return false;
         }
-        Self::encode_stream(self.table, self.writer, data);
+        Self::encode_stream_with_scratch(self.table, self.writer, data, scratch);
         true
     }
 
@@ -55,7 +68,20 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
 
     /// Fallible variant of [`Self::encode4x`]; returns `false` if the weight
     /// table or any stream size exceeds zstd format limits.
+    #[allow(dead_code)]
     pub fn try_encode4x(&mut self, data: &[u8], with_table: bool) -> bool {
+        let mut scratch = Vec::new();
+        self.try_encode4x_with_scratch(data, with_table, &mut scratch)
+    }
+
+    /// Like [`Self::try_encode4x`], reusing `scratch` across all 4 streams and
+    /// across blocks without re-zeroing.
+    pub fn try_encode4x_with_scratch(
+        &mut self,
+        data: &[u8],
+        with_table: bool,
+        scratch: &mut Vec<u8>,
+    ) -> bool {
         assert!(data.len() >= 4);
 
         // Split data in 4 equally sized parts (the last one might be a bit smaller than the rest)
@@ -78,18 +104,18 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
 
         // Write the 4 streams, noting the sizes of the encoded streams
         let index_before = self.writer.index();
-        Self::encode_stream(self.table, self.writer, src1);
+        Self::encode_stream_with_scratch(self.table, self.writer, src1, scratch);
         let size1 = (self.writer.index() - index_before) / 8;
 
         let index_before = self.writer.index();
-        Self::encode_stream(self.table, self.writer, src2);
+        Self::encode_stream_with_scratch(self.table, self.writer, src2, scratch);
         let size2 = (self.writer.index() - index_before) / 8;
 
         let index_before = self.writer.index();
-        Self::encode_stream(self.table, self.writer, src3);
+        Self::encode_stream_with_scratch(self.table, self.writer, src3, scratch);
         let size3 = (self.writer.index() - index_before) / 8;
 
-        Self::encode_stream(self.table, self.writer, src4);
+        Self::encode_stream_with_scratch(self.table, self.writer, src4, scratch);
 
         if size1 > u16::MAX as usize || size2 > u16::MAX as usize || size3 > u16::MAX as usize {
             return false;
@@ -102,72 +128,21 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         true
     }
 
-    /// Encode one stream in reverse and pad it to fill the last byte using a
-    /// branchless 4-symbol unrolled local-register bit accumulator.
-    fn encode_stream<VV: AsMut<Vec<u8>>>(
+    /// Encode one stream in reverse into a local scratch buffer, avoiding any
+    /// per-block `memset` zero-fill once `scratch` reaches high-water mark.
+    fn encode_stream_with_scratch<VV: AsMut<Vec<u8>>>(
         table: &HuffmanTable,
         writer: &mut BitWriter<VV>,
         data: &[u8],
+        scratch: &mut Vec<u8>,
     ) {
-        let codes = &table.codes;
-        writer.with_aligned_vec(|vec| {
-            let before = vec.len();
-            // Max 11 bits/symbol => `len * 11 / 8 + 16` <= `len + len/2 + 16`.
-            let max_bytes = data.len() + (data.len() >> 1) + 16;
-            vec.resize(before + max_bytes, 0);
-            let out = &mut vec[before..];
-
-            let mut acc: u64 = 0;
-            let mut bits: u32 = 0;
-            let mut p: usize = 0;
-
-            // Main 4-symbol unrolled reverse loop: `bits` starts <= 7 and 4 codes
-            // add at most 4 * 11 = 44 bits, so `bits <= 51 < 64` without branching.
-            let mut rem = data.len();
-            while rem >= 4 {
-                rem -= 4;
-                let chunk: &[u8; 4] = data[rem..rem + 4].try_into().unwrap();
-                let (c3, b3) = codes[chunk[3] as usize];
-                let (c2, b2) = codes[chunk[2] as usize];
-                let (c1, b1) = codes[chunk[1] as usize];
-                let (c0, b0) = codes[chunk[0] as usize];
-                debug_assert!(b3 > 0 && b2 > 0 && b1 > 0 && b0 > 0);
-                acc |= (c3 as u64) << bits;
-                bits += b3 as u32;
-                acc |= (c2 as u64) << bits;
-                bits += b2 as u32;
-                acc |= (c1 as u64) << bits;
-                bits += b1 as u32;
-                acc |= (c0 as u64) << bits;
-                bits += b0 as u32;
-
-                out[p..p + 8].copy_from_slice(&acc.to_le_bytes());
-                let n = (bits >> 3) as usize;
-                p += n;
-                acc >>= n << 3;
-                bits &= 7;
-            }
-
-            // Remaining 0..=3 symbols: `bits <= 7 + 33 = 40`.
-            while rem > 0 {
-                rem -= 1;
-                let (c, b) = codes[data[rem] as usize];
-                debug_assert!(b > 0);
-                acc |= (c as u64) << bits;
-                bits += b as u32;
-            }
-
-            // Sentinel 1-bit + zero-pad to next byte boundary (if already
-            // byte-aligned, appends a full 0x01 byte, matching BitWriter).
-            let fill = 8 - (bits & 7);
-            acc |= 1u64 << bits;
-            bits += fill;
-            let n = (bits >> 3) as usize;
-            out[p..p + 8].copy_from_slice(&acc.to_le_bytes());
-            p += n;
-
-            vec.truncate(before + p);
-        });
+        // Max 11 bits/symbol => `len * 11 / 8 + 16` <= `len + len/2 + 16`.
+        let max_bytes = data.len() + (data.len() >> 1) + 16;
+        if scratch.len() < max_bytes {
+            scratch.resize(max_bytes, 0);
+        }
+        let p = huff_encode_stream_to_buf(&table.codes, data, &mut scratch[..max_bytes]);
+        writer.append_bytes(&scratch[..p]);
     }
 
     pub(super) fn weights(&self) -> ([u8; 256], usize) {
@@ -230,6 +205,63 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         self.writer.change_bits(reset_idx, encoded_len as u64, 8);
         true
     }
+}
+
+/// Reverse-encode a single Huffman stream into `out` using a 4-symbol unrolled
+/// bit accumulator, returning the number of bytes written (`<= out.len()`).
+/// Compiled with BMI2/AVX2 via `#[archmage::autoversion]` when `simd` is enabled.
+#[cfg_attr(feature = "simd", archmage::autoversion)]
+#[cfg_attr(not(feature = "simd"), inline(never))]
+fn huff_encode_stream_to_buf(codes: &[(u16, u8); 256], data: &[u8], out: &mut [u8]) -> usize {
+    let mut acc: u64 = 0;
+    let mut bits: u32 = 0;
+    let mut p: usize = 0;
+
+    // Main 4-symbol unrolled reverse loop: `bits` starts <= 7 and 4 codes
+    // add at most 4 * 11 = 44 bits, so `bits <= 51 < 64` without branching.
+    let mut rem = data.len();
+    while rem >= 4 {
+        rem -= 4;
+        let w = u32::from_le_bytes(data[rem..rem + 4].try_into().unwrap());
+        let (c3, b3) = codes[(w >> 24) as usize];
+        let (c2, b2) = codes[((w >> 16) & 0xFF) as usize];
+        let (c1, b1) = codes[((w >> 8) & 0xFF) as usize];
+        let (c0, b0) = codes[(w & 0xFF) as usize];
+        debug_assert!(b3 > 0 && b2 > 0 && b1 > 0 && b0 > 0);
+        acc |= (c3 as u64) << bits;
+        bits += b3 as u32;
+        acc |= (c2 as u64) << bits;
+        bits += b2 as u32;
+        acc |= (c1 as u64) << bits;
+        bits += b1 as u32;
+        acc |= (c0 as u64) << bits;
+        bits += b0 as u32;
+
+        out[p..p + 8].copy_from_slice(&acc.to_le_bytes());
+        let n = (bits >> 3) as usize;
+        p += n;
+        acc >>= n << 3;
+        bits &= 7;
+    }
+
+    // Remaining 0..=3 symbols: `bits <= 7 + 33 = 40`.
+    while rem > 0 {
+        rem -= 1;
+        let (c, b) = codes[data[rem] as usize];
+        debug_assert!(b > 0);
+        acc |= (c as u64) << bits;
+        bits += b as u32;
+    }
+
+    // Sentinel 1-bit + zero-pad to next byte boundary (if already
+    // byte-aligned, appends a full 0x01 byte, matching BitWriter).
+    let fill = 8 - (bits & 7);
+    acc |= 1u64 << bits;
+    bits += fill;
+    let n = (bits >> 3) as usize;
+    out[p..p + 8].copy_from_slice(&acc.to_le_bytes());
+    p += n;
+    p
 }
 
 #[derive(Clone)]

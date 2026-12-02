@@ -972,8 +972,8 @@ fn finalize_dictionary(
         let mut block_lits = [0u32; 256];
         let mut sample_seq_idx = 0usize;
         for chunk in sample.chunks(128 * 1024) {
-            ms.compress_block_into(chunk, &params, &mut lit_buf, &mut seq_buf);
-            crate::encoding::simd::histogram(&lit_buf, &mut block_lits);
+            let lit_len = ms.compress_block_into(chunk, &params, &mut lit_buf, &mut seq_buf);
+            crate::encoding::simd::histogram(&lit_buf[..lit_len], &mut block_lits);
             for i in 0..256 {
                 obs_lits[i] = obs_lits[i].saturating_add(block_lits[i]);
             }

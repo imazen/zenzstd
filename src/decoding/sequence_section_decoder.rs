@@ -1,7 +1,7 @@
 use super::super::blocks::sequence_section::ModeType;
 use super::super::blocks::sequence_section::Sequence;
 use super::super::blocks::sequence_section::SequencesHeader;
-use super::scratch::{DecoderScratch, FSEScratch, PackedSeqTables};
+use super::scratch::{DecodedSeq, DecoderScratch, FSEScratch, PackedSeqTables, SEQ_BATCH_SIZE};
 use crate::bit_io::BitReaderReversed;
 use crate::blocks::sequence_section::{
     MAX_LITERAL_LENGTH_CODE, MAX_MATCH_LENGTH_CODE, MAX_OFFSET_CODE,
@@ -21,6 +21,7 @@ pub fn decode_sequences(
     target: &mut Vec<Sequence>,
 ) -> Result<(), DecodeSequenceError> {
     let bytes_read = maybe_update_fse_tables(section, source, scratch)?;
+    scratch.ensure_decodes_built()?;
 
     vprintln!("Updating tables used {} bytes", bytes_read);
 
@@ -457,13 +458,12 @@ fn maybe_update_fse_tables(
 
     match modes.ll_mode() {
         ModeType::FSECompressed => {
-            let bytes = scratch.literal_lengths.build_decoder(source, LL_MAX_LOG)?;
+            let bytes = scratch.build_fse_packed_ll(source, LL_MAX_LOG, &LL_CODE_TABLE)?;
             bytes_read += bytes;
 
             vprintln!("Updating ll table");
             vprintln!("Used bytes: {}", bytes);
             scratch.ll_rle = None;
-            scratch.update_packed_ll(&LL_CODE_TABLE);
         }
         ModeType::RLE => {
             vprintln!("Use RLE ll table");
@@ -500,12 +500,11 @@ fn maybe_update_fse_tables(
 
     match modes.of_mode() {
         ModeType::FSECompressed => {
-            let bytes = scratch.offsets.build_decoder(of_source, OF_MAX_LOG)?;
+            let bytes = scratch.build_fse_packed_of(of_source, OF_MAX_LOG)?;
             vprintln!("Updating of table");
             vprintln!("Used bytes: {}", bytes);
             bytes_read += bytes;
             scratch.of_rle = None;
-            scratch.update_packed_of();
         }
         ModeType::RLE => {
             vprintln!("Use RLE of table");
@@ -538,12 +537,11 @@ fn maybe_update_fse_tables(
 
     match modes.ml_mode() {
         ModeType::FSECompressed => {
-            let bytes = scratch.match_lengths.build_decoder(ml_source, ML_MAX_LOG)?;
+            let bytes = scratch.build_fse_packed_ml(ml_source, ML_MAX_LOG, &ML_CODE_TABLE)?;
             bytes_read += bytes;
             vprintln!("Updating ml table");
             vprintln!("Used bytes: {}", bytes);
             scratch.ml_rle = None;
-            scratch.update_packed_ml(&ML_CODE_TABLE);
         }
         ModeType::RLE => {
             vprintln!("Use RLE ml table");
@@ -645,15 +643,6 @@ impl From<crate::decoding::errors::FSEDecoderError> for DirectSeqError {
     }
 }
 
-#[derive(Copy, Clone)]
-struct DecodedSeq {
-    ll: u32,
-    ml: u32,
-    of: u32,
-}
-
-const SEQ_BATCH_SIZE: usize = 128;
-
 /// Decode and execute a block's sequences directly into `out` starting at `*out_pos`.
 ///
 /// Works for both direct-to-slice `FrameDecoder::decode_all` (`window_base = 0`,
@@ -680,6 +669,8 @@ pub(crate) fn decode_and_execute_sequences_to_slice(
     let bit_stream = &seq_src[bytes_read..];
 
     if fse.ll_rle.is_some() || fse.ml_rle.is_some() || fse.of_rle.is_some() {
+        fse.ensure_decodes_built()
+            .map_err(DecodeSequenceError::from)?;
         return decode_execute_rle_to_slice(
             section,
             bit_stream,
@@ -1122,19 +1113,20 @@ fn decode_seq_batch_fast(
         let (ll, ml, of);
         if total <= 56 {
             let shift = 64usize.wrapping_sub(bits_consumed).wrapping_sub(total) & 63;
-            let mut w = container >> shift;
-            let of_st_add = pop_lsb(&mut w, (of_e >> 8) as u8);
-            let ml_st_add = pop_lsb(&mut w, (ml_e >> 8) as u8);
-            let ll_st_add = pop_lsb(&mut w, (ll_e >> 8) as u8);
+            let mut w_st = container >> shift;
+            let mut w_ex = w_st >> (state_sum as u32);
+            let of_st_add = pop_lsb(&mut w_st, (of_e >> 8) as u8);
+            let ml_st_add = pop_lsb(&mut w_st, (ml_e >> 8) as u8);
+            let ll_st_add = low_bits(w_st, (ll_e >> 8) as u8);
             bits_consumed += total;
 
             ll_st = ((ll_e >> 16) as u16) as usize + ll_st_add as usize;
             ml_st = ((ml_e >> 16) as u16) as usize + ml_st_add as usize;
             of_st = ((of_e >> 16) as u16) as usize + of_st_add as usize;
 
-            let ll_add = pop_lsb(&mut w, ll_e as u8);
-            let ml_add = pop_lsb(&mut w, ml_e as u8);
-            let obits = low_bits(w, of_e as u8);
+            let ll_add = pop_lsb(&mut w_ex, ll_e as u8);
+            let ml_add = pop_lsb(&mut w_ex, ml_e as u8);
+            let obits = low_bits(w_ex, of_e as u8);
             ll = (ll_e >> 32) as u32 + ll_add as u32;
             ml = (ml_e >> 32) as u32 + ml_add as u32;
             of = (of_e >> 32) as u32 + obits as u32;
@@ -1169,6 +1161,308 @@ fn decode_seq_batch_fast(
     *ml_st_io = ml_st;
     *of_st_io = of_st;
     (count, packed_sums)
+}
+
+/// Single-pass fused sequence decode + wild-copy execution for direct-to-slice
+/// frames (`window_base == 0`, entire block within `window_size`).
+///
+/// Fusing FSE bitstream decoding and literal/match execution lets an out-of-order
+/// CPU overlap the next sequence's FSE table loads & bit extraction with the
+/// current sequence's 16-byte literal/match copies, eliminating the intermediate
+/// batch store/reload round-trip.
+///
+/// Returns `(executed_count, pending)` where `pending` is `Some(seq)` if a
+/// sequence was already decoded from the bitstream before hitting a boundary,
+/// dictionary reference, or error (which the caller immediately finishes via
+/// `execute_batch_exact`).
+#[cfg_attr(feature = "simd", archmage::autoversion)]
+#[cfg_attr(not(feature = "simd"), inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn fused_decode_execute_direct_in_window(
+    tabs: &PackedSeqTables,
+    src_rem_io: &mut &[u8],
+    bits_consumed_io: &mut u8,
+    ll_st_io: &mut usize,
+    ml_st_io: &mut usize,
+    of_st_io: &mut usize,
+    max_seqs: usize,
+    literals_buf: &[u8],
+    literals_len: usize,
+    lit_pos_io: &mut usize,
+    out: &mut [u8],
+    pos_io: &mut usize,
+    off1_io: &mut u32,
+    off2_io: &mut u32,
+    off3_io: &mut u32,
+) -> (usize, Option<DecodedSeq>) {
+    if out.len() < 48 || literals_buf.len() < 16 || literals_len < 16 {
+        return (0, None);
+    }
+    let safe_out_end = out.len() - 48;
+    let safe16 = out.len() - 16;
+    let lit_safe_end = (literals_len - 16).min(literals_buf.len() - 16);
+
+    let mut src_rem = *src_rem_io;
+    let mut bits_consumed = *bits_consumed_io as usize;
+    let mut ll_st = *ll_st_io;
+    let mut ml_st = *ml_st_io;
+    let mut of_st = *of_st_io;
+    let mut p = *pos_io;
+    let mut lp = *lit_pos_io;
+    let mut o1 = *off1_io;
+    let mut o23: u64 = (*off2_io as u64) | ((*off3_io as u64) << 32);
+
+    let mut rem = max_seqs;
+    let mut pending: Option<DecodedSeq> = None;
+
+    while rem > 0 && src_rem.len() >= 24 && p <= safe_out_end && lp <= lit_safe_end {
+        // --- 1. Decode next sequence from reversed FSE bitstream ---
+        let adv = (bits_consumed >> 3) & 7;
+        src_rem = &src_rem[..src_rem.len() - adv];
+        bits_consumed &= 7;
+        let container = load_tail_u64(src_rem);
+
+        let ll_e = tabs.ll[ll_st & 511];
+        let ml_e = tabs.ml[ml_st & 511];
+        let of_e = tabs.of[of_st & 255];
+
+        let sum_e = ll_e.wrapping_add(ml_e).wrapping_add(of_e);
+        let extra_sum = sum_e as u8;
+        let state_sum = (sum_e >> 8) as u8;
+        let total = (extra_sum + state_sum) as usize;
+
+        let (ll_u32, ml_u32, raw_of);
+        if total <= 56 {
+            let shift = 64usize.wrapping_sub(bits_consumed).wrapping_sub(total) & 63;
+            let mut w_st = container >> shift;
+            let mut w_ex = w_st >> (state_sum as u32);
+            let of_st_add = pop_lsb(&mut w_st, (of_e >> 8) as u8);
+            let ml_st_add = pop_lsb(&mut w_st, (ml_e >> 8) as u8);
+            let ll_st_add = low_bits(w_st, (ll_e >> 8) as u8);
+            bits_consumed += total;
+
+            ll_st = ((ll_e >> 16) as u16) as usize + ll_st_add as usize;
+            ml_st = ((ml_e >> 16) as u16) as usize + ml_st_add as usize;
+            of_st = ((of_e >> 16) as u16) as usize + of_st_add as usize;
+
+            let ll_add = pop_lsb(&mut w_ex, ll_e as u8);
+            let ml_add = pop_lsb(&mut w_ex, ml_e as u8);
+            let obits = low_bits(w_ex, of_e as u8);
+            ll_u32 = (ll_e >> 32) as u32 + ll_add as u32;
+            ml_u32 = (ml_e >> 32) as u32 + ml_add as u32;
+            raw_of = (of_e >> 32) as u32 + obits as u32;
+        } else {
+            let (c_ll, c_ml, c_of, c_ll_st, c_ml_st, c_of_st, new_len, new_bc) = decode_seq_over56(
+                ll_e,
+                ml_e,
+                of_e,
+                extra_sum,
+                state_sum,
+                src_rem,
+                bits_consumed as u8,
+                container,
+            );
+            src_rem = &src_rem[..new_len];
+            bits_consumed = new_bc as usize;
+            ll_u32 = c_ll;
+            ml_u32 = c_ml;
+            raw_of = c_of;
+            ll_st = c_ll_st;
+            ml_st = c_ml_st;
+            of_st = c_of_st;
+        }
+
+        let ll = ll_u32 as usize;
+        let ml = ml_u32 as usize;
+
+        // --- 2. Execute literal copy (both arms guarantee `p_after <= out.len() - 32`) ---
+        let p_after = if ll <= 16 {
+            let lit16: [u8; 16] = literals_buf[lp..lp + 16].try_into().unwrap();
+            out[p..p + 16].copy_from_slice(&lit16);
+            p + ll
+        } else {
+            let p_end = p + ll;
+            let lp_end = lp + ll;
+            if p_end > safe_out_end || lp_end > lit_safe_end {
+                pending = Some(DecodedSeq {
+                    ll: ll_u32,
+                    ml: ml_u32,
+                    of: raw_of,
+                });
+                break;
+            }
+            let mut d = p;
+            let mut s = lp;
+            while d < p_end && d <= safe16 && s <= lit_safe_end {
+                let tmp: [u8; 16] = literals_buf[s..s + 16].try_into().unwrap();
+                out[d..d + 16].copy_from_slice(&tmp);
+                d += 16;
+                s += 16;
+            }
+            p_end
+        };
+
+        // --- 3. Explicit offset fast path (no live `next_o1`/`next_o23` across copy) ---
+        if raw_of > 3 {
+            let actual_u32 = raw_of - 3;
+            let actual_off = actual_u32 as usize;
+            let Some(src) = p_after.checked_sub(actual_off) else {
+                pending = Some(DecodedSeq {
+                    ll: ll_u32,
+                    ml: ml_u32,
+                    of: raw_of,
+                });
+                break;
+            };
+            if actual_off >= 16 {
+                if ml <= 16 {
+                    let m16: [u8; 16] = out[src..src + 16].try_into().unwrap();
+                    out[p_after..p_after + 16].copy_from_slice(&m16);
+                    lp += ll;
+                    o23 = (o1 as u64) | (o23 << 32);
+                    o1 = actual_u32;
+                    p = p_after + ml;
+                    rem -= 1;
+                    continue;
+                }
+                if ml <= 32 {
+                    let m0: [u8; 16] = out[src..src + 16].try_into().unwrap();
+                    out[p_after..p_after + 16].copy_from_slice(&m0);
+                    let m1: [u8; 16] = out[src + 16..src + 32].try_into().unwrap();
+                    out[p_after + 16..p_after + 32].copy_from_slice(&m1);
+                    lp += ll;
+                    o23 = (o1 as u64) | (o23 << 32);
+                    o1 = actual_u32;
+                    p = p_after + ml;
+                    rem -= 1;
+                    continue;
+                }
+                let end = p_after + ml;
+                if end > safe16 {
+                    pending = Some(DecodedSeq {
+                        ll: ll_u32,
+                        ml: ml_u32,
+                        of: raw_of,
+                    });
+                    break;
+                }
+                let mut s = src;
+                let mut d = p_after;
+                while d < end && d <= safe16 && s <= safe16 {
+                    let tmp: [u8; 16] = out[s..s + 16].try_into().unwrap();
+                    out[d..d + 16].copy_from_slice(&tmp);
+                    s += 16;
+                    d += 16;
+                }
+                lp += ll;
+                o23 = (o1 as u64) | (o23 << 32);
+                o1 = actual_u32;
+                p = end;
+                rem -= 1;
+                continue;
+            }
+            let end = p_after + ml;
+            if end > safe16 {
+                pending = Some(DecodedSeq {
+                    ll: ll_u32,
+                    ml: ml_u32,
+                    of: raw_of,
+                });
+                break;
+            }
+            copy_match_small_offset_wild(out, src, p_after, actual_off, ml);
+            lp += ll;
+            o23 = (o1 as u64) | (o23 << 32);
+            o1 = actual_u32;
+            p = end;
+            rem -= 1;
+            continue;
+        }
+
+        // --- 4. Repcode path (`raw_of in 1..=3`), `rep1` inlined ---
+        let (actual_off, next_o1, next_o23) = if raw_of == 1 && ll_u32 != 0 {
+            (o1 as usize, o1, o23)
+        } else {
+            let mut no1 = o1;
+            let mut no2 = o23 as u32;
+            let mut no3 = (o23 >> 32) as u32;
+            let actual_u32 = resolve_offset_rep(raw_of, ll_u32, &mut no1, &mut no2, &mut no3);
+            if actual_u32 == 0 {
+                pending = Some(DecodedSeq {
+                    ll: ll_u32,
+                    ml: ml_u32,
+                    of: raw_of,
+                });
+                break;
+            }
+            (
+                actual_u32 as usize,
+                no1,
+                (no2 as u64) | ((no3 as u64) << 32),
+            )
+        };
+
+        let Some(src) = p_after.checked_sub(actual_off) else {
+            pending = Some(DecodedSeq {
+                ll: ll_u32,
+                ml: ml_u32,
+                of: raw_of,
+            });
+            break;
+        };
+
+        if actual_off >= 16 && ml <= 16 {
+            let m16: [u8; 16] = out[src..src + 16].try_into().unwrap();
+            out[p_after..p_after + 16].copy_from_slice(&m16);
+            p = p_after + ml;
+        } else if actual_off >= 16 && ml <= 32 {
+            let m0: [u8; 16] = out[src..src + 16].try_into().unwrap();
+            out[p_after..p_after + 16].copy_from_slice(&m0);
+            let m1: [u8; 16] = out[src + 16..src + 32].try_into().unwrap();
+            out[p_after + 16..p_after + 32].copy_from_slice(&m1);
+            p = p_after + ml;
+        } else {
+            let end = p_after + ml;
+            if end > safe16 {
+                pending = Some(DecodedSeq {
+                    ll: ll_u32,
+                    ml: ml_u32,
+                    of: raw_of,
+                });
+                break;
+            }
+            if actual_off >= 16 {
+                let mut s = src;
+                let mut d = p_after;
+                while d < end && d <= safe16 && s <= safe16 {
+                    let tmp: [u8; 16] = out[s..s + 16].try_into().unwrap();
+                    out[d..d + 16].copy_from_slice(&tmp);
+                    s += 16;
+                    d += 16;
+                }
+            } else {
+                copy_match_small_offset_wild(out, src, p_after, actual_off, ml);
+            }
+            p = end;
+        }
+
+        lp += ll;
+        o1 = next_o1;
+        o23 = next_o23;
+        rem -= 1;
+    }
+
+    *src_rem_io = src_rem;
+    *bits_consumed_io = bits_consumed as u8;
+    *ll_st_io = ll_st;
+    *ml_st_io = ml_st;
+    *of_st_io = of_st;
+    *pos_io = p;
+    *lit_pos_io = lp;
+    *off1_io = o1;
+    *off2_io = o23 as u32;
+    *off3_io = (o23 >> 32) as u32;
+    (max_seqs - rem, pending)
 }
 
 /// Stage 2a (specialized for direct-to-slice within-window batches: `window_base == 0`,
@@ -1653,7 +1947,7 @@ fn execute_batch_exact(
 fn batched_decode_execute_to_slice(
     section: &SequencesHeader,
     bit_stream: &[u8],
-    fse: &FSEScratch,
+    fse: &mut FSEScratch,
     offset_hist: &mut [u32; 3],
     literals_buf: &[u8],
     literals_len: usize,
@@ -1676,28 +1970,17 @@ fn batched_decode_execute_to_slice(
         .into());
     }
 
+    fse.ensure_seq_batch();
+    let of_all_valid = fse.of_all_valid;
+    let ml_all_nonzero = fse.ml_all_nonzero;
     let tabs: &PackedSeqTables = fse
         .packed
         .as_deref()
         .expect("packed sequence tables initialized by maybe_update_fse_tables");
+    let batch: &mut [DecodedSeq] = &mut fse.seq_batch[..SEQ_BATCH_SIZE];
     let ll_tab = &tabs.ll;
     let ml_tab = &tabs.ml;
     let of_tab = &tabs.of;
-
-    let of_active = 1usize << of_al;
-    let ml_active = 1usize << ml_al;
-    let mut max_of_eb = 0u8;
-    for &entry in &of_tab[..of_active] {
-        max_of_eb = max_of_eb.max(entry as u8);
-    }
-    let of_all_valid = max_of_eb <= MAX_OFFSET_CODE;
-
-    let mut ml_all_nonzero = true;
-    for &entry in &ml_tab[..ml_active] {
-        if ((entry >> 32) as u32) < 3 {
-            ml_all_nonzero = false;
-        }
-    }
 
     let num_sequences = section.num_sequences as usize;
     let last_idx = num_sequences - 1;
@@ -1708,12 +1991,6 @@ fn batched_decode_execute_to_slice(
     let mut off1 = offset_hist[0];
     let mut off2 = offset_hist[1];
     let mut off3 = offset_hist[2];
-
-    let mut batch = [DecodedSeq {
-        ll: 0,
-        ml: 0,
-        of: 0,
-    }; SEQ_BATCH_SIZE];
 
     let mut seq_idx = 0usize;
 
@@ -1734,6 +2011,64 @@ fn batched_decode_execute_to_slice(
             let mut of_st = pop_lsb(&mut iw, of_al) as usize;
             let mut ll_st = low_bits(iw, ll_al) as usize;
             bits_consumed += init_total;
+
+            let eff_out_limit = block_limit.min(out.len());
+            let whole_block_in_window =
+                window_base == 0 && (base_total_out + eff_out_limit as u64) <= window_size as u64;
+
+            if whole_block_in_window && eff_out_limit >= 48 && literals_len >= 16 {
+                while seq_idx < last_idx
+                    && src_rem.len() >= 24
+                    && pos + 48 <= eff_out_limit
+                    && lit_pos + 16 <= literals_len
+                {
+                    let (done, pending) = fused_decode_execute_direct_in_window(
+                        tabs,
+                        &mut src_rem,
+                        &mut bits_consumed,
+                        &mut ll_st,
+                        &mut ml_st,
+                        &mut of_st,
+                        last_idx - seq_idx,
+                        literals_buf,
+                        literals_len,
+                        &mut lit_pos,
+                        &mut out[..eff_out_limit],
+                        &mut pos,
+                        &mut off1,
+                        &mut off2,
+                        &mut off3,
+                    );
+                    seq_idx += done;
+                    let Some(seq) = pending else {
+                        break;
+                    };
+                    if let Err(e) = execute_batch_exact(
+                        core::slice::from_ref(&seq),
+                        &literals_buf[..literals_len],
+                        &mut lit_pos,
+                        out,
+                        &mut pos,
+                        base_total_out,
+                        window_base,
+                        window_size,
+                        dict_content,
+                        block_limit,
+                        overflow_is_target_too_small,
+                        &mut off1,
+                        &mut off2,
+                        &mut off3,
+                    ) {
+                        *out_pos = pos;
+                        *total_out = base_total_out + pos as u64;
+                        offset_hist[0] = off1;
+                        offset_hist[1] = off2;
+                        offset_hist[2] = off3;
+                        return Err(e);
+                    }
+                    seq_idx += 1;
+                }
+            }
 
             while seq_idx < last_idx && src_rem.len() >= 24 {
                 let target = (last_idx - seq_idx).min(SEQ_BATCH_SIZE);
@@ -1756,11 +2091,16 @@ fn batched_decode_execute_to_slice(
                     cur_total > window_size as u64 && (pos - window_base) >= window_size;
                 let below_window = cur_total + batch_out as u64 <= window_size as u64;
 
+                // Enter the fast wild-copy executor whenever the batch is within
+                // `block_limit` and `out.len()` (the fast loops already check
+                // `safe_out_end = out.len() - 48` and `lit_safe_end = literals_buf.len() - 16`
+                // and bail cleanly to `execute_batch_exact` for just the last ~2 sequences).
                 let res: Result<(), DirectSeqError> = if (above_window || below_window)
                     && lit_pos + batch_ll <= literals_len
-                    && lit_pos + batch_ll + 16 <= literals_buf.len()
                     && pos + batch_out <= block_limit
-                    && pos + batch_out + 48 <= out.len()
+                    && pos + batch_out <= out.len()
+                    && out.len() >= 48
+                    && literals_buf.len() >= 16
                 {
                     let fast_res = if window_base == 0 && below_window {
                         execute_batch_fast_direct_in_window(
