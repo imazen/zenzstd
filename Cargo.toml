@@ -10,6 +10,8 @@ keywords = ["zstd", "zstandard", "compression", "decompression", "no_std"]
 categories = ["compression", "no-std"]
 readme = "README.crates.md"
 exclude = [
+    "docs/",
+    "apidoc/",
     "vendor/",
     "decodecorpus_files/",
     "fuzz/",
@@ -38,6 +40,8 @@ exclude = [
 [features]
 default = ["hash", "std", "simd"]
 std = []
+# Retained as a no-op compatibility feature; RFC 8878 XXH64 checksums are always
+# compiled (zero dependencies) and controlled at runtime via encoder settings.
 hash = []
 dict_builder = ["std", "dep:fastrand"]
 fuzz_exports = []
@@ -57,15 +61,19 @@ collapsible_if = "allow"
 
 [dependencies]
 fastrand = { version = "2.3.0", optional = true }
-archmage = { version = "0.9.15", optional = true }
-magetypes = { version = "0.9.15", optional = true }
+archmage = { version = "0.9.33", optional = true }
+magetypes = { version = "0.9.33", optional = true }
+enough = { version = "0.4.5", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+# DEV-only: lets benches/kernel_tiers.rs disable the baseline SIMD token so
+# the "scalar" arm is real. Feature unification keeps this to test/bench builds.
+archmage = { version = "0.9.33", features = ["testable_dispatch"] }
 criterion = { version = "0.8.2", features = ["html_reports"] }
 rand = "0.10.1"
 zstd = { version = "0.13.3", features = ["zdict_builder"] }
-ruzstd = "0.8.2"
-zenbench = { version = "0.1.2"}
+ruzstd = "0.9.0"
+zenbench = "0.1.11"
 # Used by tests/fuzz_regression.rs to decode fuzz crash seeds with the same
 # `arbitrary` parsing the fuzz targets use. Keep in sync with fuzz/Cargo.toml.
 arbitrary = { version = "1.4.2", features = ["derive"] }
@@ -78,4 +86,13 @@ harness = false
 [[bench]]
 name = "compress_compare"
 path = "benches/compress_compare.rs"
+harness = false
+
+[[bench]]
+name = "kernel_tiers"
+harness = false
+required-features = ["simd"]
+
+[[bench]]
+name = "compress_e2e"
 harness = false

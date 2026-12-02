@@ -21,7 +21,12 @@ Pure Rust zstd compression/decompression. Fork of ruzstd 0.8.2, extended with fu
 - `src/fse/` — FSE (Finite State Entropy) encoder/decoder
 - `src/huff0/` — Huffman encoder/decoder
 - `block_splitter.rs` — Pre-split (fingerprint-based, port of C zstd_preSplit.c) + post-split (trial-encode sequence splitting)
-- `vendor/zstd/` — C zstd submodule for reference
+- `vendor/zstd/` — C zstd submodule for reference. **Run
+  `git submodule update --init --depth 1 vendor/zstd` on a fresh checkout**:
+  without it the 7 `tests::conformance::golden_*` tests fail with
+  `NotFound: No such file or directory` (they read
+  `vendor/zstd/tests/golden-decompression/*.zst` directly). That failure looks
+  like a real conformance break and is not one — it cost time on 2026-07-28.
 
 ## Key Design Decisions
 
@@ -57,6 +62,50 @@ Pure Rust zstd compression/decompression. Fork of ruzstd 0.8.2, extended with fu
 zenzstd 5.54 GiB/s vs C 5.66 GiB/s (2% gap)
 
 ## Known Issues
+
+### ~~Frame header under-declares the window size — C zstd mis-decodes our output~~ FIXED (#9)
+The frame header wrote `self.state.matcher.window_size()`, the
+`MatchGeneratorDriver`'s fixed **128 KiB**. That is only correct for
+`CompressionLevel::Fastest` and `Uncompressed`. Every other level matches
+through `MatchState`, whose window is
+`params_for_level(level, None).window_size() = 1 << window_log` — **512 KiB at
+L1, 1 MiB at L2, 2 MiB at L3-L8, 4 MiB at L9-L16, 8 MiB at L17-L19**, up to
+`window_log 27` (128 MiB) at L22. So the encoder emitted back-references further
+than the header said the decoder needed to retain.
+
+Our own decoder keeps more than the declared window and resolved those offsets
+anyway, which is exactly why every in-repo round-trip test passed. C zstd sizes
+its window from the header, mis-resolved the far offsets, and reported
+`Restored data doesn't match checksum` (~500-800 KB) or `Data corruption
+detected` (~900 KB+). Measured 2026-08-29: 112 of the 12,842 `byte_identity`
+cases, all at 1,000,000-byte inputs, at every level **except** `Fastest`.
+
+**Fix:** `compress_params::encoder_params_for_level` is the single source of
+truth for how far back a match may reach. `frame_compressor::header_window_size`
+(used by both the one-shot and the streaming encoder), `MatchState`'s retained
+history, and the match finders' `dist <= params.window_size()` bound all derive
+from it; `levels::zstd_levels::compress_level` debug-asserts the `MatchState`'s
+window equals the search params'. Post-fix: C-zstd-only failures **112 -> 0**,
+our own decoder's 458-case failure set unchanged, and 11,760 of 12,842 outputs
+moved by exactly one byte each — offset 5, the `Window_Descriptor`, with no
+length change anywhere. Regression: `tests/window_declaration.rs`.
+
+`MAX_ENCODER_WINDOW_LOG = 23` caps the window at 8 MiB. Two reasons, both worth
+keeping in mind before raising it:
+- The format spec asks encoders not to require more than 8 MiB, since that is
+  the floor decoders are asked to support.
+- Previously, declaring the uncapped `window_log 27` (128 MiB) at L22 made **our
+  own** `FrameDecoder` reject the frame with `WindowSizeTooBig` on reuse
+  (`MAXIMUM_ALLOWED_WINDOW_SIZE` was 100 MiB and was checked in
+  `FrameDecoderState::reset` but not `FrameDecoderState::new`). Fixed in #10:
+  `MAXIMUM_ALLOWED_WINDOW_SIZE` is now 128 MiB (`1 << 27`, matching libzstd's
+  `ZSTD_WINDOWLOG_LIMIT_DEFAULT`) and enforced symmetrically in both `new` and
+  `reset`. Keeping the encoder at `MAX_ENCODER_WINDOW_LOG = 23` (8 MiB) still
+  respects the spec's decoder-floor recommendation.
+
+The cap only changes levels 20-22 (table window_logs 25/26/27) and only for
+inputs larger than 8 MiB; nothing in the test corpus reaches that, so no
+compressed payload byte moved.
 
 ### ~~Raw-dict roundtrip corruption at L13-15 (BtLazy2)~~ FIXED (#5)
 The BtLazy2 binary-tree match finder (levels 13-15 in the default param table)
@@ -101,19 +150,65 @@ correctly. This is a match finder bug, not an entropy coding issue.
 
 ## Features
 
-- `default` = ["hash", "std"]
+- `default` = ["hash", "std", "simd"]
 - `std` — enables std::io traits, StreamingEncoder
 - `hash` — enables xxhash64 checksums in frames
 - `dict_builder` — dictionary training (from ruzstd)
 - `fuzz_exports` — exposes FSE/Huffman internals
-- `simd` — AVX2 acceleration via archmage/magetypes
+- `simd` — archmage/magetypes acceleration in two places, both x86_64-centric:
+  - **encoder** `count_match` (`encoding/simd.rs`): AVX2 `u8x32` on x86_64,
+    `u8x16` on wasm32. **aarch64 deliberately uses the scalar u64 path** — the
+    NEON dispatch measured slower at the short match lengths that dominate, so
+    the feature is a no-op for `count_match` there (measurements in the comment
+    on `count_match`).
+  - **decoder** hot loops: `#[archmage::autoversion]` on the batched sequence
+    decoder (`decode_seq_batch_fast`, `execute_batch_fast_direct_in_window`,
+    `execute_batch_fast_inner` in `sequence_section_decoder.rs`), Huffman
+    stream decode (`literals_section_decoder.rs`), and X2 table fill
+    (`huff0/huff0_decoder.rs`), for TZCNT / BMI2 / AVX2 / AVX-512 / wider
+    copies. Call sites invoke the `#[autoversion]`-generated dispatchers
+    directly (no redundant `incant!` call-site `#[cfg]`, which previously
+    shadowed the dispatchers and gated `_v4` behind a non-existent `avx512`
+    feature):
+    - `sequence_section_decoder` keeps `#[archmage::autoversion]` un-gated by
+      arch (so `aarch64` runs the NEON variant, worth ~1.9% on M-series, and
+      `wasm32` runs `wasm128`; the historical CRLF test failure on Windows ARM
+      in `4602a83` was unrelated to SIMD — see #11).
+    - `literals_section_decoder` and `huff0_decoder` gate the `#[autoversion]`
+      attribute to `x86_64` and use `#[inline(always)]` elsewhere (NEON is
+      already baseline on `aarch64`).
+- `unsafe-decompress` / `unsafe-compress` — opt-in unchecked indexing in hot
+  paths. Off by default; the crate is `#![forbid(unsafe_code)]` without them.
 
 ## Commands
 
 ```
-cargo test                      # all tests (209)
-cargo test --features simd      # with SIMD
+cargo test                      # all tests (271 lib + 6 integration as of 2026-08-29)
+cargo test --features simd      # with SIMD (simd is on by default)
 cargo bench --bench compress_compare              # benchmark
 cargo bench --bench compress_compare -- --save-baseline main
 cargo bench --bench compress_compare -- --baseline main --max-regression 5
 ```
+
+### Before and after ANY change to the encoder
+
+Round-trip tests cannot catch a change in emitted bytes: the encoder and decoder
+just agree with each other on the new output. Hash it instead.
+
+```
+cargo run --release --example byte_identity -- ~/tmp/before   # on the base commit
+cargo run --release --example byte_identity -- ~/tmp/after    # with your change
+shasum -a 256 ~/tmp/{before,after}/all.bin                    # must match
+diff ~/tmp/{before,after}/cases.tsv                           # names the case that moved
+```
+
+12,842 cases, ~35 s per run. If the sha256 moves and you did not intend it to,
+you changed the bitstream — find out why before committing. The current
+reference is sha256 `45f69496…` over 256,991,165 blob bytes, with 458
+self-round-trip failures (all L16-22, the optimal-parser bug) and **0** cases
+that only C zstd rejects. That last number going nonzero means we are emitting
+streams a conformant decoder cannot read while ours accepts them, which is
+exactly how #9 hid. If you added a chunked loop, add a size or content kind that
+reaches its remainder path, then break that loop on purpose and confirm the case
+count moves; a harness that covers nothing reports success just as loudly as one
+that covers everything.
