@@ -23,14 +23,12 @@
 
 /// Count matching bytes at the beginning of `a` and `b`.
 ///
-/// When the `simd` feature is enabled on x86_64, this dispatches to a 32-byte
-/// AVX2 vector comparison path via `incant!`. On other platforms or without the
-/// `simd` feature, falls back to 8-byte scalar chunking.
+/// The inline 8-byte + 16-byte `u64` XOR fast path handles ~95% of LZ match
+/// extensions in 4-6 cycles while keeping codegen at ~80 bytes per call site;
+/// longer matches (`>= 16` bytes) dispatch out-of-line to SIMD (`count_match_long`).
 #[inline(always)]
 pub fn count_match(a: &[u8], b: &[u8]) -> usize {
     let len = a.len().min(b.len());
-    // Fast inline 8-byte + 16-byte u64 XOR check handles ~95% of LZ match
-    // extensions in 4-6 cycles without any function-call or SIMD dispatch overhead.
     if len >= 8 {
         let a0 = u64::from_le_bytes(a[..8].try_into().unwrap());
         let b0 = u64::from_le_bytes(b[..8].try_into().unwrap());
@@ -45,24 +43,28 @@ pub fn count_match(a: &[u8], b: &[u8]) -> usize {
             if d1 != 0 {
                 return 8 + (d1.trailing_zeros() >> 3) as usize;
             }
-            if len >= 48 {
-                #[cfg(all(feature = "simd", not(target_arch = "aarch64")))]
-                {
-                    return 16
-                        + archmage::incant!(
-                            count_match(&a[16..len], &b[16..len]),
-                            [v3, neon, wasm128, scalar]
-                        );
-                }
-            }
-            return 16 + count_match_u64(&a[16..len], &b[16..len]);
+            return 16 + count_match_long(&a[16..len], &b[16..len]);
         }
         return 8 + count_match_short(&a[8..len], &b[8..len]);
     }
     count_match_short(&a[..len], &b[..len])
 }
 
-#[inline(always)]
+#[inline(never)]
+fn count_match_long(a: &[u8], b: &[u8]) -> usize {
+    let len = a.len().min(b.len());
+    #[cfg(all(feature = "simd", not(target_arch = "aarch64")))]
+    if len >= 32 {
+        return archmage::incant!(
+            count_match(&a[..len], &b[..len]),
+            [v3, neon, wasm128, scalar]
+        );
+    }
+    count_match_u64(&a[..len], &b[..len])
+}
+
+#[cold]
+#[inline(never)]
 fn count_match_short(a: &[u8], b: &[u8]) -> usize {
     let len = a.len().min(b.len());
     let mut i = 0;

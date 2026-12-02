@@ -101,6 +101,7 @@ impl EncoderDictionary {
     /// Extracts the dictionary ID, content, repeat offsets, and pre-trained
     /// Huffman and FSE tables so the encoder can reuse them on the first block
     /// via Treeless literals and FSE Repeat mode.
+    #[inline(never)]
     pub fn from_formatted(
         raw: &[u8],
     ) -> Result<Self, crate::decoding::errors::DictionaryDecodeError> {

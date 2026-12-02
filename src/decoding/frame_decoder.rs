@@ -10,7 +10,6 @@ use crate::decoding::dictionary::Dictionary;
 use crate::decoding::errors::FrameDecoderError;
 use crate::decoding::scratch::DecoderScratch;
 use crate::io::{Error, Read, Write};
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::convert::TryInto;
 
@@ -74,8 +73,22 @@ const MAXIMUM_ALLOWED_WINDOW_SIZE: u64 = 1024 * 1024 * 128;
 /// ```
 pub struct FrameDecoder {
     state: Option<FrameDecoderState>,
-    dicts: BTreeMap<u32, Dictionary>,
+    dicts: Vec<(u32, Dictionary)>,
     stop: Option<alloc::sync::Arc<dyn enough::Stop>>,
+}
+
+#[inline]
+fn find_dict(dicts: &[(u32, Dictionary)], id: u32) -> Option<&Dictionary> {
+    dicts.iter().find(|(k, _)| *k == id).map(|(_, d)| d)
+}
+
+fn insert_dict(dicts: &mut Vec<(u32, Dictionary)>, dict: Dictionary) {
+    let id = dict.id;
+    if let Some((_, slot)) = dicts.iter_mut().find(|(k, _)| *k == id) {
+        *slot = dict;
+    } else {
+        dicts.push((id, dict));
+    }
 }
 
 #[inline(always)]
@@ -284,7 +297,7 @@ impl FrameDecoder {
     pub fn new() -> FrameDecoder {
         FrameDecoder {
             state: None,
-            dicts: BTreeMap::new(),
+            dicts: Vec::new(),
             stop: None,
         }
     }
@@ -342,10 +355,7 @@ impl FrameDecoder {
             }
         };
         if let Some(dict_id) = state.frame_header.dictionary_id() {
-            let dict = self
-                .dicts
-                .get(&dict_id)
-                .ok_or(err::DictNotProvided { dict_id })?;
+            let dict = find_dict(&self.dicts, dict_id).ok_or(err::DictNotProvided { dict_id })?;
             state.decoder_scratch.init_from_dict(dict);
             state.using_dict = Some(dict_id);
         }
@@ -354,7 +364,7 @@ impl FrameDecoder {
 
     /// Add a dict to the FrameDecoder that can be used when needed. The FrameDecoder uses the appropriate one dynamically
     pub fn add_dict(&mut self, dict: Dictionary) -> Result<(), FrameDecoderError> {
-        self.dicts.insert(dict.id, dict);
+        insert_dict(&mut self.dicts, dict);
         Ok(())
     }
 
@@ -363,7 +373,7 @@ impl FrameDecoder {
     pub fn add_dict_bytes(&mut self, raw_dict: &[u8]) -> Result<u32, FrameDecoderError> {
         let dict = Dictionary::decode_dict(raw_dict)?;
         let id = dict.id;
-        self.dicts.insert(id, dict);
+        insert_dict(&mut self.dicts, dict);
         Ok(id)
     }
 
@@ -378,10 +388,7 @@ impl FrameDecoder {
             return Err(err::NotYetInitialized);
         };
 
-        let dict = self
-            .dicts
-            .get(&dict_id)
-            .ok_or(err::DictNotProvided { dict_id })?;
+        let dict = find_dict(&self.dicts, dict_id).ok_or(err::DictNotProvided { dict_id })?;
         state.decoder_scratch.init_from_dict(dict);
         state.using_dict = Some(dict_id);
 
@@ -461,6 +468,7 @@ impl FrameDecoder {
         Self::decode_blocks_inner(state, source, strat, self.stop.as_deref())
     }
 
+    #[inline(never)]
     fn decode_blocks_inner(
         state: &mut FrameDecoderState,
         mut source: impl Read,
@@ -713,9 +721,10 @@ impl FrameDecoder {
         Ok(res.bytes_written)
     }
 
+    #[inline(never)]
     fn decode_frames_direct<'a>(
         state_slot: &mut Option<FrameDecoderState>,
-        dicts: &BTreeMap<u32, Dictionary>,
+        dicts: &[(u32, Dictionary)],
         mut input: &'a [u8],
         mut output: &mut [u8],
         stop: Option<&dyn enough::Stop>,
@@ -771,9 +780,7 @@ impl FrameDecoder {
             };
 
             let dict_content: &[u8] = if let Some(dict_id) = state.frame_header.dictionary_id() {
-                let dict = dicts
-                    .get(&dict_id)
-                    .ok_or(err::DictNotProvided { dict_id })?;
+                let dict = find_dict(dicts, dict_id).ok_or(err::DictNotProvided { dict_id })?;
                 state.decoder_scratch.init_from_dict_for_direct(dict);
                 state.using_dict = Some(dict_id);
                 &dict.dict_content
@@ -1094,6 +1101,7 @@ impl FrameDecoder {
     /// Decompress all frames in `data` directly into caller-owned `output`,
     /// enforcing `max_output_size`, `verify_checksum`, `Frame_Content_Size`,
     /// and cooperative cancellation.
+    #[inline(never)]
     pub(crate) fn decompress_into_slice(
         &mut self,
         data: &[u8],
@@ -1137,7 +1145,7 @@ impl FrameDecoder {
                 };
 
             if let Some(dict_id) = frame_header.dictionary_id()
-                && !self.dicts.contains_key(&dict_id)
+                && find_dict(&self.dicts, dict_id).is_none()
             {
                 return Err(DecompressError::DictNotProvided { dict_id });
             }
@@ -1244,6 +1252,7 @@ impl FrameDecoder {
         }
     }
 
+    #[inline(never)]
     fn decompress_into_vec_inner(
         &mut self,
         data: &[u8],
@@ -1288,7 +1297,7 @@ impl FrameDecoder {
                 };
 
             if let Some(dict_id) = frame_header.dictionary_id()
-                && !self.dicts.contains_key(&dict_id)
+                && find_dict(&self.dicts, dict_id).is_none()
             {
                 return Err(DecompressError::DictNotProvided { dict_id });
             }
@@ -1378,9 +1387,7 @@ impl FrameDecoder {
                 state.decoder_scratch.buffer.checksum_enabled =
                     verify_checksum && state.frame_header.descriptor.content_checksum_flag();
                 if let Some(id) = dict_id {
-                    let dict = self
-                        .dicts
-                        .get(&id)
+                    let dict = find_dict(&self.dicts, id)
                         .ok_or(DecompressError::DictNotProvided { dict_id: id })?;
                     state.decoder_scratch.init_from_dict(dict);
                     state.using_dict = Some(id);

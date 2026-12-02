@@ -10,7 +10,7 @@ use core::convert::TryInto;
 
 use super::block_header::BlockHeader;
 use super::compress_params::encoder_params_for_level;
-use super::frame_compressor::{CompressState, FseTables, header_window_size};
+use super::frame_compressor::{CompressState, EntropyScratch, header_window_size};
 use super::frame_header::FrameHeader;
 use super::levels::*;
 use super::match_generator::MatchGeneratorDriver;
@@ -72,12 +72,7 @@ impl<W: io::Write> StreamingEncoder<W> {
             hasher: XxHash64::with_seed(0),
             state: CompressState {
                 matcher: MatchGeneratorDriver::new(DEFAULT_BLOCK_SIZE, 1),
-                last_huff_table: None,
-                fse_tables: FseTables::new(),
-                block_scratch: Vec::new(),
-                lit_buf: Vec::new(),
-                seq_buf: Vec::new(),
-                seq_codes: Vec::new(),
+                entropy: EntropyScratch::new(),
             },
             is_first_block: true,
             match_state: None,
@@ -136,17 +131,7 @@ impl<W: io::Write> StreamingEncoder<W> {
         }
         let effective_level = self.effective_level();
         self.state.matcher.reset(effective_level);
-        if let Some(dict) = self.dictionary.as_ref() {
-            self.state.last_huff_table = dict.huff_table.clone();
-            self.state.fse_tables.ll_previous = dict.fse_ll.clone();
-            self.state.fse_tables.ml_previous = dict.fse_ml.clone();
-            self.state.fse_tables.of_previous = dict.fse_of.clone();
-        } else {
-            self.state.last_huff_table = None;
-            self.state.fse_tables.ll_previous = None;
-            self.state.fse_tables.ml_previous = None;
-            self.state.fse_tables.of_previous = None;
-        }
+        self.state.entropy.reset_for_dict(self.dictionary.as_ref());
         self.match_state = None; // Reset cross-block state for new frame
 
         let dict_id = self.dictionary.as_ref().map(|d| d.id as u64);
@@ -245,7 +230,7 @@ impl<W: io::Write> StreamingEncoder<W> {
                     };
 
                     zstd_levels::compress_level(
-                        &mut self.state,
+                        &mut self.state.entropy,
                         sub_last_block,
                         sub_data,
                         level_num,

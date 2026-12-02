@@ -445,6 +445,7 @@ pub const ML_MAX_LOG: u8 = 9;
 /// "The maximum accuracy log for the offset table is 8."
 pub const OF_MAX_LOG: u8 = 8;
 
+#[inline(never)]
 fn maybe_update_fse_tables(
     section: &SequencesHeader,
     source: &[u8],
@@ -648,6 +649,7 @@ impl From<crate::decoding::errors::FSEDecoderError> for DirectSeqError {
 /// Works for both direct-to-slice `FrameDecoder::decode_all` (`window_base = 0`,
 /// `overflow_is_target_too_small = true`) and `FlatBuffer`-backed streaming decode
 /// (`window_base = drain_pos`, `overflow_is_target_too_small = false`).
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_and_execute_sequences_to_slice(
     section: &SequencesHeader,
@@ -773,7 +775,7 @@ fn resolve_offset_reg(
 }
 
 /// Fast safe wild-copy for small overlapping offsets `1..=15` when `pos + ml <= out.len() - 32`.
-#[inline(always)]
+#[inline(never)]
 fn copy_match_small_offset_wild(
     out: &mut [u8],
     src: usize,
@@ -1067,8 +1069,11 @@ fn decode_seq_over56(
 /// SWAR `extra_sum`/`state_sum`, branchless extra-bit extraction, and a
 /// by-value `#[cold]` helper for `total > 56` so `src_rem` and `bits_consumed`
 /// stay strictly in registers.
-#[cfg_attr(feature = "simd", archmage::autoversion)]
-#[cfg_attr(not(feature = "simd"), inline(never))]
+#[cfg_attr(
+    all(feature = "simd", target_arch = "x86_64"),
+    archmage::autoversion(v3)
+)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
 fn decode_seq_batch_fast(
     tabs: &PackedSeqTables,
     src_rem_io: &mut &[u8],
@@ -1175,8 +1180,11 @@ fn decode_seq_batch_fast(
 /// sequence was already decoded from the bitstream before hitting a boundary,
 /// dictionary reference, or error (which the caller immediately finishes via
 /// `execute_batch_exact`).
-#[cfg_attr(feature = "simd", archmage::autoversion)]
-#[cfg_attr(not(feature = "simd"), inline(never))]
+#[cfg_attr(
+    all(feature = "simd", target_arch = "x86_64"),
+    archmage::autoversion(v3)
+)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
 #[allow(clippy::too_many_arguments)]
 fn fused_decode_execute_direct_in_window(
     tabs: &PackedSeqTables,
@@ -1465,236 +1473,12 @@ fn fused_decode_execute_direct_in_window(
     (max_seqs - rem, pending)
 }
 
-/// Stage 2a (specialized for direct-to-slice within-window batches: `window_base == 0`,
-/// `above_window == false`): packs `(off2, off3)` into a single `u64`, uses pointer-style
-/// slice iteration, and unifies literal + match execution (including inlined `rep1`) so
-/// every hot path stays in GP registers without stack spills.
-#[cfg_attr(feature = "simd", archmage::autoversion)]
-#[cfg_attr(not(feature = "simd"), inline(never))]
-fn execute_batch_fast_direct_in_window(
-    batch: &[DecodedSeq],
-    literals_buf: &[u8],
-    lit_pos: &mut usize,
-    out: &mut [u8],
-    pos: &mut usize,
-    off1: &mut u32,
-    off2: &mut u32,
-    off3: &mut u32,
-) -> Result<(), usize> {
-    if out.len() < 48 || literals_buf.len() < 16 {
-        return Err(0);
-    }
-    let mut p = *pos;
-    let mut lp = *lit_pos;
-    let mut o1 = *off1;
-    let mut o23: u64 = (*off2 as u64) | ((*off3 as u64) << 32);
-    let safe_out_end = out.len() - 48;
-    let lit_safe_end = literals_buf.len() - 16;
-    let batch_len = batch.len();
-    let mut it = batch.iter();
-
-    while let Some(&seq) = it.next() {
-        let ll = seq.ll as usize;
-        let ml = seq.ml as usize;
-        let raw_of = seq.of;
-
-        if p > safe_out_end || lp > lit_safe_end {
-            *pos = p;
-            *lit_pos = lp;
-            *off1 = o1;
-            *off2 = o23 as u32;
-            *off3 = (o23 >> 32) as u32;
-            return Err(batch_len - 1 - it.len());
-        }
-
-        // 1. Copy literals into `out[p..p + ll]`. Both branches guarantee `p_after <= out.len() - 32`.
-        let p_after = if ll <= 16 {
-            let lit16: [u8; 16] = literals_buf[lp..lp + 16].try_into().unwrap();
-            out[p..p + 16].copy_from_slice(&lit16);
-            p + ll
-        } else {
-            let p_end = p + ll;
-            let lp_end = lp + ll;
-            if p_end > safe_out_end || lp_end > lit_safe_end {
-                *pos = p;
-                *lit_pos = lp;
-                *off1 = o1;
-                *off2 = o23 as u32;
-                *off3 = (o23 >> 32) as u32;
-                return Err(batch_len - 1 - it.len());
-            }
-            let safe16 = out.len() - 16;
-            let mut d = p;
-            let mut s = lp;
-            while d < p_end && d <= safe16 && s <= lit_safe_end {
-                let tmp: [u8; 16] = literals_buf[s..s + 16].try_into().unwrap();
-                out[d..d + 16].copy_from_slice(&tmp);
-                d += 16;
-                s += 16;
-            }
-            p_end
-        };
-        lp += ll;
-
-        // 2. Fast path for explicit offsets (> 3): keeps only `o1`/`o23` live (no
-        // `next_o1`/`next_o23` temporaries) so `ml` and `actual_off` stay in GP registers.
-        if raw_of > 3 {
-            let actual_u32 = raw_of - 3;
-            let actual_off = actual_u32 as usize;
-            let Some(src) = p_after.checked_sub(actual_off) else {
-                *pos = p;
-                *lit_pos = lp - ll;
-                *off1 = o1;
-                *off2 = o23 as u32;
-                *off3 = (o23 >> 32) as u32;
-                return Err(batch_len - 1 - it.len());
-            };
-            if actual_off >= 16 {
-                if ml <= 16 {
-                    let m16: [u8; 16] = out[src..src + 16].try_into().unwrap();
-                    out[p_after..p_after + 16].copy_from_slice(&m16);
-                    o23 = (o1 as u64) | (o23 << 32);
-                    o1 = actual_u32;
-                    p = p_after + ml;
-                    continue;
-                }
-                if ml <= 32 {
-                    let m0: [u8; 16] = out[src..src + 16].try_into().unwrap();
-                    out[p_after..p_after + 16].copy_from_slice(&m0);
-                    let m1: [u8; 16] = out[src + 16..src + 32].try_into().unwrap();
-                    out[p_after + 16..p_after + 32].copy_from_slice(&m1);
-                    o23 = (o1 as u64) | (o23 << 32);
-                    o1 = actual_u32;
-                    p = p_after + ml;
-                    continue;
-                }
-                let end = p_after + ml;
-                let safe16 = out.len() - 16;
-                if end > safe16 {
-                    *pos = p;
-                    *lit_pos = lp - ll;
-                    *off1 = o1;
-                    *off2 = o23 as u32;
-                    *off3 = (o23 >> 32) as u32;
-                    return Err(batch_len - 1 - it.len());
-                }
-                let mut s = src;
-                let mut d = p_after;
-                while d < end && d <= safe16 && s <= safe16 {
-                    let tmp: [u8; 16] = out[s..s + 16].try_into().unwrap();
-                    out[d..d + 16].copy_from_slice(&tmp);
-                    s += 16;
-                    d += 16;
-                }
-                o23 = (o1 as u64) | (o23 << 32);
-                o1 = actual_u32;
-                p = end;
-                continue;
-            }
-            let end = p_after + ml;
-            let safe16 = out.len() - 16;
-            if end > safe16 {
-                *pos = p;
-                *lit_pos = lp - ll;
-                *off1 = o1;
-                *off2 = o23 as u32;
-                *off3 = (o23 >> 32) as u32;
-                return Err(batch_len - 1 - it.len());
-            }
-            copy_match_small_offset_wild(out, src, p_after, actual_off, ml);
-            o23 = (o1 as u64) | (o23 << 32);
-            o1 = actual_u32;
-            p = end;
-            continue;
-        }
-
-        // 3. Repcode path (`raw_of in 1..=3`), with `rep1` (`raw_of == 1 && ll > 0`) inlined.
-        let (actual_off, next_o1, next_o23) = if raw_of == 1 && seq.ll != 0 {
-            (o1 as usize, o1, o23)
-        } else {
-            let mut no1 = o1;
-            let mut no2 = o23 as u32;
-            let mut no3 = (o23 >> 32) as u32;
-            let actual_u32 = resolve_offset_rep(raw_of, seq.ll, &mut no1, &mut no2, &mut no3);
-            if actual_u32 == 0 {
-                *pos = p;
-                *lit_pos = lp - ll;
-                *off1 = o1;
-                *off2 = o23 as u32;
-                *off3 = (o23 >> 32) as u32;
-                return Err(batch_len - 1 - it.len());
-            }
-            (
-                actual_u32 as usize,
-                no1,
-                (no2 as u64) | ((no3 as u64) << 32),
-            )
-        };
-
-        let Some(src) = p_after.checked_sub(actual_off) else {
-            *pos = p;
-            *lit_pos = lp - ll;
-            *off1 = o1;
-            *off2 = o23 as u32;
-            *off3 = (o23 >> 32) as u32;
-            return Err(batch_len - 1 - it.len());
-        };
-        if actual_off >= 16 && ml <= 16 {
-            let m16: [u8; 16] = out[src..src + 16].try_into().unwrap();
-            out[p_after..p_after + 16].copy_from_slice(&m16);
-            o1 = next_o1;
-            o23 = next_o23;
-            p = p_after + ml;
-            continue;
-        }
-        if actual_off >= 16 && ml <= 32 {
-            let m0: [u8; 16] = out[src..src + 16].try_into().unwrap();
-            out[p_after..p_after + 16].copy_from_slice(&m0);
-            let m1: [u8; 16] = out[src + 16..src + 32].try_into().unwrap();
-            out[p_after + 16..p_after + 32].copy_from_slice(&m1);
-            o1 = next_o1;
-            o23 = next_o23;
-            p = p_after + ml;
-            continue;
-        }
-        let end = p_after + ml;
-        let safe16 = out.len() - 16;
-        if end > safe16 {
-            *pos = p;
-            *lit_pos = lp - ll;
-            *off1 = o1;
-            *off2 = o23 as u32;
-            *off3 = (o23 >> 32) as u32;
-            return Err(batch_len - 1 - it.len());
-        }
-        if actual_off >= 16 {
-            let mut s = src;
-            let mut d = p_after;
-            while d < end && d <= safe16 && s <= safe16 {
-                let tmp: [u8; 16] = out[s..s + 16].try_into().unwrap();
-                out[d..d + 16].copy_from_slice(&tmp);
-                s += 16;
-                d += 16;
-            }
-        } else {
-            copy_match_small_offset_wild(out, src, p_after, actual_off, ml);
-        }
-        o1 = next_o1;
-        o23 = next_o23;
-        p = end;
-    }
-
-    *pos = p;
-    *lit_pos = lp;
-    *off1 = o1;
-    *off2 = o23 as u32;
-    *off3 = (o23 >> 32) as u32;
-    Ok(())
-}
-
-/// Stage 2b (general fast executor for streaming `window_base > 0` or `above_window == true`).
-#[cfg_attr(feature = "simd", archmage::autoversion)]
-#[cfg_attr(not(feature = "simd"), inline(never))]
+/// Stage 2 (general fast executor for streaming `window_base > 0` or window crossings).
+#[cfg_attr(
+    all(feature = "simd", target_arch = "x86_64"),
+    archmage::autoversion(v3)
+)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
 fn execute_batch_fast_inner(
     batch: &[DecodedSeq],
     literals_buf: &[u8],
@@ -1943,6 +1727,7 @@ fn execute_batch_exact(
 /// directly into `out`. Stage 1 (`decode_seq_batch_fast`) and Stage 2
 /// (`execute_batch_fast_inner`) are isolated `#[autoversion]` functions so each
 /// inner loop owns all x86-64 GP registers without spilling.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn batched_decode_execute_to_slice(
     section: &SequencesHeader,
@@ -2102,32 +1887,19 @@ fn batched_decode_execute_to_slice(
                     && out.len() >= 48
                     && literals_buf.len() >= 16
                 {
-                    let fast_res = if window_base == 0 && below_window {
-                        execute_batch_fast_direct_in_window(
-                            &batch[..count],
-                            literals_buf,
-                            &mut lit_pos,
-                            out,
-                            &mut pos,
-                            &mut off1,
-                            &mut off2,
-                            &mut off3,
-                        )
-                    } else {
-                        execute_batch_fast_inner(
-                            &batch[..count],
-                            literals_buf,
-                            &mut lit_pos,
-                            out,
-                            &mut pos,
-                            window_base,
-                            window_size,
-                            &mut off1,
-                            &mut off2,
-                            &mut off3,
-                            above_window,
-                        )
-                    };
+                    let fast_res = execute_batch_fast_inner(
+                        &batch[..count],
+                        literals_buf,
+                        &mut lit_pos,
+                        out,
+                        &mut pos,
+                        window_base,
+                        window_size,
+                        &mut off1,
+                        &mut off2,
+                        &mut off3,
+                        above_window,
+                    );
                     match fast_res {
                         Ok(()) => Ok(()),
                         Err(bail_idx) => execute_batch_exact(
@@ -2308,6 +2080,8 @@ fn batched_decode_execute_to_slice(
 }
 
 /// RLE-mode sequence decode+execute directly into `out`.
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn decode_execute_rle_to_slice(
     section: &SequencesHeader,
@@ -2396,25 +2170,10 @@ fn decode_execute_rle_to_slice(
             .into());
         }
 
-        let (obits, ml_add, ll_add);
+        let (obits, ml_add, ll_add) = br.get_bits_triple(of_code, ml_extra_bits, ll_extra_bits);
         if seq_idx + 1 < num_sequences {
-            let total = of_code + ml_extra_bits + ll_extra_bits + ll_nbits + ml_nbits + of_nbits;
-            let (ll_state_add, ml_state_add, of_state_add);
-            if total <= 56 {
-                if br.bits_consumed() + total > 64 {
-                    br.refill_unconditional();
-                }
-                obits = br.peek_and_advance(of_code);
-                ml_add = br.peek_and_advance(ml_extra_bits);
-                ll_add = br.peek_and_advance(ll_extra_bits);
-                ll_state_add = br.peek_and_advance(ll_nbits);
-                ml_state_add = br.peek_and_advance(ml_nbits);
-                of_state_add = br.peek_and_advance(of_nbits);
-            } else {
-                (obits, ml_add, ll_add) = br.get_bits_triple(of_code, ml_extra_bits, ll_extra_bits);
-                (ll_state_add, ml_state_add, of_state_add) =
-                    br.get_bits_triple(ll_nbits, ml_nbits, of_nbits);
-            }
+            let (ll_state_add, ml_state_add, of_state_add) =
+                br.get_bits_triple(ll_nbits, ml_nbits, of_nbits);
             if ll_rle.is_none() {
                 ll_dec.apply_state_update(ll_state_add);
             }
@@ -2424,8 +2183,6 @@ fn decode_execute_rle_to_slice(
             if of_rle.is_none() {
                 of_dec.apply_state_update(of_state_add);
             }
-        } else {
-            (obits, ml_add, ll_add) = br.get_bits_triple(of_code, ml_extra_bits, ll_extra_bits);
         }
 
         let offset = obits as u32 + (1u32 << of_code);

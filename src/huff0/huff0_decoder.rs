@@ -176,6 +176,7 @@ impl HuffmanTable {
     /// Ensure the 4096-entry (12-bit) double-symbol (X2) decode table is built from
     /// `decode`, returning references to both `(x1, x2)` tables. Built lazily on first
     /// large 4-stream block and reused across `Treeless` blocks.
+    #[inline(never)]
     pub(crate) fn ensure_tables_x1_x2(&mut self) -> (&[u16; TABLE_SIZE], &[u32; X2_TABLE_SIZE]) {
         if !self.x2_ready {
             self.build_x2_table();
@@ -277,6 +278,7 @@ impl HuffmanTable {
     /// Read from `source` and decode the input, populating the huffman decoding table.
     ///
     /// Returns the number of bytes read.
+    #[inline(never)]
     pub fn build_decoder(&mut self, source: &[u8]) -> Result<u32, HuffmanTableError> {
         self.x2_ready = false;
         let bytes_used = self.read_weights(source)?;
@@ -612,8 +614,11 @@ pub struct Entry {
 
 /// Populate the 4096-entry 12-bit X2 table from the 2048-entry 11-bit X1 table
 /// using canonical-rank spans so single-symbol ranges compile to wide SIMD fills.
-#[cfg_attr(all(feature = "simd", target_arch = "x86_64"), archmage::autoversion)]
-#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(always))]
+#[cfg_attr(
+    all(feature = "simd", target_arch = "x86_64"),
+    archmage::autoversion(v3)
+)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
 fn fill_x2_table_inner(
     x1: &[u16; TABLE_SIZE],
     x2: &mut [u32; X2_TABLE_SIZE],

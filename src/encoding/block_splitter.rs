@@ -235,7 +235,16 @@ pub fn find_split_points(data: &[u8], compression_level: i32) -> Vec<usize> {
     find_splits_recursive(data, 0, data.len(), split_level, &mut boundaries);
 
     boundaries.push(data.len());
-    boundaries.sort_unstable();
+    // `boundaries.len() <= 17`; insertion sort avoids monomorphizing `slice::sort_unstable`.
+    for i in 1..boundaries.len() {
+        let v = boundaries[i];
+        let mut j = i;
+        while j > 0 && boundaries[j - 1] > v {
+            boundaries[j] = boundaries[j - 1];
+            j -= 1;
+        }
+        boundaries[j] = v;
+    }
     boundaries.dedup();
     boundaries
 }

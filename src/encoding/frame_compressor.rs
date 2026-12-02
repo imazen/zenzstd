@@ -69,8 +69,10 @@ impl FseTables {
     }
 }
 
-pub(crate) struct CompressState<M: Matcher> {
-    pub(crate) matcher: M,
+/// Non-generic entropy table history and per-block reusable scratch buffers.
+/// Factored out of `CompressState<M>` so the zstd-level block encoder never
+/// monomorphizes per `Matcher` type.
+pub(crate) struct EntropyScratch {
     pub(crate) last_huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
     pub(crate) fse_tables: FseTables,
     /// Persistent never-shrinking bitstream scratch buffer shared by Huffman
@@ -83,6 +85,38 @@ pub(crate) struct CompressState<M: Matcher> {
     /// Reusable pre-computed packed sequence codes (`ll | (ml << 8) | (of << 16)`),
     /// computed once during histogramming and reused during reverse FSE encoding.
     pub(crate) seq_codes: Vec<u32>,
+}
+
+impl EntropyScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_huff_table: None,
+            fse_tables: FseTables::new(),
+            block_scratch: Vec::new(),
+            lit_buf: Vec::new(),
+            seq_buf: Vec::new(),
+            seq_codes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn reset_for_dict(&mut self, dict: Option<&EncoderDictionary>) {
+        if let Some(dict) = dict {
+            self.last_huff_table = dict.huff_table.clone();
+            self.fse_tables.ll_previous = dict.fse_ll.clone();
+            self.fse_tables.ml_previous = dict.fse_ml.clone();
+            self.fse_tables.of_previous = dict.fse_of.clone();
+        } else {
+            self.last_huff_table = None;
+            self.fse_tables.ll_previous = None;
+            self.fse_tables.ml_previous = None;
+            self.fse_tables.of_previous = None;
+        }
+    }
+}
+
+pub(crate) struct CompressState<M: Matcher> {
+    pub(crate) matcher: M,
+    pub(crate) entropy: EntropyScratch,
 }
 
 /// The `Window_Size` the frame header must declare for `level`.
@@ -126,12 +160,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             dictionary: None,
             state: CompressState {
                 matcher: MatchGeneratorDriver::new(1024 * 128, 1),
-                last_huff_table: None,
-                fse_tables: FseTables::new(),
-                block_scratch: Vec::new(),
-                lit_buf: Vec::new(),
-                seq_buf: Vec::new(),
-                seq_codes: Vec::new(),
+                entropy: EntropyScratch::new(),
             },
             match_state: None,
             content_checksum: false,
@@ -149,12 +178,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             dictionary: None,
             state: CompressState {
                 matcher,
-                last_huff_table: None,
-                fse_tables: FseTables::new(),
-                block_scratch: Vec::new(),
-                lit_buf: Vec::new(),
-                seq_buf: Vec::new(),
-                seq_codes: Vec::new(),
+                entropy: EntropyScratch::new(),
             },
             match_state: None,
             compression_level,
@@ -214,17 +238,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     pub fn compress(&mut self) {
         // Clearing buffers to allow re-using of the compressor
         self.state.matcher.reset(self.compression_level);
-        if let Some(dict) = self.dictionary.as_ref() {
-            self.state.last_huff_table = dict.huff_table.clone();
-            self.state.fse_tables.ll_previous = dict.fse_ll.clone();
-            self.state.fse_tables.ml_previous = dict.fse_ml.clone();
-            self.state.fse_tables.of_previous = dict.fse_of.clone();
-        } else {
-            self.state.last_huff_table = None;
-            self.state.fse_tables.ll_previous = None;
-            self.state.fse_tables.ml_previous = None;
-            self.state.fse_tables.of_previous = None;
-        }
+        self.state.entropy.reset_for_dict(self.dictionary.as_ref());
         let mut match_state_reset = false;
         if self.content_checksum {
             self.hasher = XxHash64::with_seed(0);
@@ -368,7 +382,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                             None
                         };
                         super::levels::zstd_levels::compress_level(
-                            &mut self.state,
+                            &mut self.state.entropy,
                             sub_last_block,
                             sub_data,
                             level,
