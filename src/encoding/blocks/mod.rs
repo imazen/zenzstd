@@ -5,4 +5,5 @@
 //! in this module.
 mod compressed;
 
+pub(crate) use compressed::count_sequence_codes;
 pub(super) use compressed::*;

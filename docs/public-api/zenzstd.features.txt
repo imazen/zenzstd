@@ -13,19 +13,19 @@
 #   pub types (struct/enum/trait/alias)        14
 #   pub consts/statics                          1
 #   free functions                              7
-#   inherent methods                           42
-#   struct fields                              36
-#   trait roster entries (type × trait)        16
+#   inherent methods                           54
+#   struct fields                              38
+#   trait roster entries (type × trait)        17
 #   auto-trait-complete types                  14
 #
 # per-module pub lines:
 #   (root)                            3
-#   decoding                         40
+#   decoding                         54
 #   dictionary                        2
 #   fse                              41
 #   huff0                            21
 
-## items (103 lines)
+## items (117 lines)
 
 pub mod decoding::dictionary
 pub struct decoding::dictionary::Dictionary
@@ -34,7 +34,11 @@ pub decoding::dictionary::Dictionary::fse: decoding::scratch::FSEScratch
 pub decoding::dictionary::Dictionary::huf: decoding::scratch::HuffmanScratch
 pub decoding::dictionary::Dictionary::id: u32
 pub decoding::dictionary::Dictionary::offset_hist: [u32; 3]
+pub fn decoding::dictionary::Dictionary::content(&self) -> &[u8]
 pub fn decoding::dictionary::Dictionary::decode_dict(&[u8]) -> core::result::Result<decoding::dictionary::Dictionary, decoding::errors::DictionaryDecodeError>
+pub fn decoding::dictionary::Dictionary::id(&self) -> u32
+pub fn decoding::dictionary::Dictionary::new_raw(u32, alloc::vec::Vec<u8>) -> Self
+pub fn decoding::dictionary::Dictionary::offset_history(&self) -> [u32; 3]
 pub const decoding::dictionary::MAGIC_NUM: [u8; 4]
 pub mod decoding::scratch
 pub struct decoding::scratch::DecoderScratch
@@ -67,9 +71,18 @@ pub fn decoding::scratch::FSEScratch::reinit_from(&mut self, &Self)
 pub struct decoding::scratch::HuffmanScratch
 pub decoding::scratch::HuffmanScratch::table: huff0::HuffmanTable
 pub fn decoding::scratch::HuffmanScratch::new() -> decoding::scratch::HuffmanScratch
+pub decoding::Dictionary::fse: decoding::scratch::FSEScratch
+pub decoding::Dictionary::huf: decoding::scratch::HuffmanScratch
+pub fn decoding::dictionary::Dictionary::content(&self) -> &[u8]
+pub fn decoding::dictionary::Dictionary::decode_dict(&[u8]) -> core::result::Result<decoding::dictionary::Dictionary, decoding::errors::DictionaryDecodeError>
+pub fn decoding::dictionary::Dictionary::id(&self) -> u32
+pub fn decoding::dictionary::Dictionary::new_raw(u32, alloc::vec::Vec<u8>) -> Self
+pub fn decoding::dictionary::Dictionary::offset_history(&self) -> [u32; 3]
+pub fn decoding::FrameDecoder::add_dict(&mut self, decoding::dictionary::Dictionary) -> core::result::Result<(), decoding::errors::FrameDecoderError>
+pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new_with_dict(READ, decoding::dictionary::Dictionary) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
 pub mod dictionary
-pub fn dictionary::create_raw_dict_from_dir<P: core::convert::AsRef<std::path::Path>, W: core::io::write::Write>(P, &mut W, usize) -> core::result::Result<(), core::io::error::Error>
-pub fn dictionary::create_raw_dict_from_source<R: alloc::io::read::Read, W: core::io::write::Write>(R, usize, &mut W, usize)
+pub fn dictionary::create_raw_dict_from_dir<P: core::convert::AsRef<std::path::Path>, W: std::io::Write>(P, &mut W, usize) -> core::result::Result<(), std::io::error::Error>
+pub fn dictionary::create_raw_dict_from_source<R: std::io::Read, W: std::io::Write>(R, usize, &mut W, usize)
 pub mod fse
 pub mod fse::fse_encoder
 pub fn fse::fse_encoder::FSETable::acc_log(&self) -> u8
@@ -130,8 +143,9 @@ pub fn huff0::HuffmanTable::build_decoder(&mut self, &[u8]) -> core::result::Res
 pub fn huff0::HuffmanTable::new() -> huff0::HuffmanTable
 pub fn huff0::HuffmanTable::reinit_from(&mut self, &Self)
 pub fn huff0::HuffmanTable::reset(&mut self)
+pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new_with_dict(READ, decoding::dictionary::Dictionary) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
 
-## trait impls (8 types)
+## trait impls (9 types)
 
 decoding::scratch::FSEScratch: Default
 decoding::scratch::HuffmanScratch: Default
@@ -141,7 +155,27 @@ fse::SeqEntry: Clone, Copy, Debug
 fse::fse_encoder::FSETable: Clone, Debug
 huff0::Entry: Clone, Copy, Debug
 huff0::HuffmanTable: Default
+huff0::huff0_encoder::HuffmanTable: Clone
 
 ## auto traits
 
 14 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+
+## removed by features (16 lines)
+
+impl decoding::Dictionary
+pub fn decoding::Dictionary::content(&self) -> &[u8]
+pub fn decoding::Dictionary::decode_dict(&[u8]) -> core::result::Result<decoding::Dictionary, decoding::errors::DictionaryDecodeError>
+pub fn decoding::Dictionary::id(&self) -> u32
+pub fn decoding::Dictionary::new_raw(u32, alloc::vec::Vec<u8>) -> Self
+pub fn decoding::Dictionary::offset_history(&self) -> [u32; 3]
+impl core::marker::Freeze for decoding::Dictionary
+impl core::marker::Send for decoding::Dictionary
+impl core::marker::Sync for decoding::Dictionary
+impl core::marker::Unpin for decoding::Dictionary
+impl core::marker::UnsafeUnpin for decoding::Dictionary
+impl core::panic::unwind_safe::RefUnwindSafe for decoding::Dictionary
+impl core::panic::unwind_safe::UnwindSafe for decoding::Dictionary
+pub fn decoding::FrameDecoder::add_dict(&mut self, decoding::Dictionary) -> core::result::Result<(), decoding::errors::FrameDecoderError>
+pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new_with_dict(READ, decoding::Dictionary) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
+pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new_with_dict(READ, decoding::Dictionary) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>

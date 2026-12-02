@@ -418,7 +418,86 @@ pub(crate) fn build_table_from_counts(
     build_table_from_probabilities(probs, acc_log)
 }
 
-pub(super) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSETable {
+/// Build a dictionary FSE table over `0..counts.len()` where every symbol has
+/// non-zero probability: unseen symbols (`count == 0`) receive probability `-1`
+/// ("less than 1") so any future frame can legally reuse the table via Repeat mode.
+pub(crate) fn build_dict_table_from_counts(counts: &[usize], max_log: u8) -> FSETable {
+    assert!(!counts.is_empty() && counts.len() <= 256);
+    let max_log = max_log.clamp(5, 15);
+    let n_syms = counts.len();
+    let min_log = (n_syms.next_power_of_two().ilog2() as u8).max(5);
+    let acc_log = max_log.max(min_log);
+    let table_size = 1usize << acc_log;
+    assert!(table_size >= n_syms);
+
+    let mut probs = [0i32; 256];
+    let probs = &mut probs[..n_syms];
+
+    let mut total: u64 = 0;
+    let mut unseen = 0usize;
+    let mut max_idx = 0usize;
+    let mut max_count = 0usize;
+    for (idx, &c) in counts.iter().enumerate() {
+        if c == 0 {
+            probs[idx] = -1;
+            unseen += 1;
+        } else {
+            total += c as u64;
+            if c > max_count {
+                max_count = c;
+                max_idx = idx;
+            }
+        }
+    }
+
+    if total == 0 {
+        // Uniform fallback when no sequences were observed.
+        let base = (table_size / n_syms) as i32;
+        let rem = table_size % n_syms;
+        for (i, p) in probs.iter_mut().enumerate() {
+            *p = base + i32::from(i < rem);
+        }
+        return build_table_from_probabilities(probs, acc_log);
+    }
+
+    let avail = table_size - unseen;
+    let half_total = total >> 1;
+    let mut pos_sum = 0usize;
+    for (idx, &c) in counts.iter().enumerate() {
+        if c > 0 {
+            let p = (((c as u64) * (avail as u64) + half_total) / total).max(1) as i32;
+            probs[idx] = p;
+            pos_sum += p as usize;
+        }
+    }
+
+    if pos_sum < avail {
+        probs[max_idx] += (avail - pos_sum) as i32;
+    } else if pos_sum > avail {
+        let mut excess = (pos_sum - avail) as i32;
+        if probs[max_idx] > excess + 1 {
+            probs[max_idx] -= excess;
+        } else {
+            while excess > 0 {
+                let mut best_i = 0;
+                let mut best_p = 1;
+                for (i, &p) in probs.iter().enumerate() {
+                    if p > best_p {
+                        best_p = p;
+                        best_i = i;
+                    }
+                }
+                let dec = ((best_p - 1) / 2).max(1).min(excess);
+                probs[best_i] -= dec;
+                excess -= dec;
+            }
+        }
+    }
+
+    build_table_from_probabilities(probs, acc_log)
+}
+
+pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSETable {
     let table_size = 1usize << acc_log;
     let mut syms = [SymEncode::default(); 256];
     // Pad small tables to 512 entries so sequence encoding can index `&[u16; 512]`

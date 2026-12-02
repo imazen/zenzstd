@@ -15,10 +15,20 @@ pub struct Dictionary {
     pub id: u32,
     /// A dictionary can contain an entropy table, either FSE or
     /// Huffman.
+    #[cfg(feature = "fuzz_exports")]
     pub fse: FSEScratch,
     /// A dictionary can contain an entropy table, either FSE or
     /// Huffman.
+    #[cfg(not(feature = "fuzz_exports"))]
+    pub(crate) fse: FSEScratch,
+    /// A dictionary can contain an entropy table, either FSE or
+    /// Huffman.
+    #[cfg(feature = "fuzz_exports")]
     pub huf: HuffmanScratch,
+    /// A dictionary can contain an entropy table, either FSE or
+    /// Huffman.
+    #[cfg(not(feature = "fuzz_exports"))]
+    pub(crate) huf: HuffmanScratch,
     /// The content of a dictionary acts as a "past" in front of data
     /// to compress or decompress,
     /// so it can be referenced in sequence commands.
@@ -40,6 +50,42 @@ pub struct Dictionary {
 pub const MAGIC_NUM: [u8; 4] = [0x37, 0xA4, 0x30, 0xEC];
 
 impl Dictionary {
+    /// Create a raw-content dictionary (without pre-trained entropy tables)
+    /// with the given non-zero dictionary ID and content bytes.
+    ///
+    /// Uses the standard Zstd default initial repeat offsets `[1, 4, 8]`.
+    ///
+    /// # Panics
+    /// Panics if `id` is zero.
+    pub fn new_raw(id: u32, content: Vec<u8>) -> Self {
+        assert!(id != 0, "dictionary ID must be non-zero");
+        Self {
+            id,
+            fse: FSEScratch::new(),
+            huf: HuffmanScratch::new(),
+            dict_content: content,
+            offset_hist: [1, 4, 8],
+        }
+    }
+
+    /// Return the dictionary ID.
+    #[inline]
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Return the dictionary content bytes used as initial match history.
+    #[inline]
+    pub fn content(&self) -> &[u8] {
+        &self.dict_content
+    }
+
+    /// Return the initial repeat offset history `[offset1, offset2, offset3]`.
+    #[inline]
+    pub fn offset_history(&self) -> [u32; 3] {
+        self.offset_hist
+    }
+
     /// Parses the dictionary from `raw` and set the tables
     /// it returns the dict_id for checking with the frame's `dict_id``
     ///

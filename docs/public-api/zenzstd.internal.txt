@@ -11,17 +11,21 @@
 #
 #   pub modules                                 1
 #   free functions                              1
-#   inherent methods                            4
+#   inherent methods                            7
 #   trait roster entries (type × trait)         7
 #
 # per-module pub lines:
 #   (root)                            1
 #   __bench_match                     1
-#   encoding                          4
+#   dict                              2
+#   encoding                          5
 
-## items (6 lines)
+## items (9 lines)
 
 pub fn __bench_match::count_match(&[u8], &[u8]) -> usize
+pub fn dict::DictTrainConfig::assert_fields_are_eq(&self)
+pub fn dict::DictTrainError::assert_fields_are_eq(&self)
+pub fn encoding::CompressionLevel::assert_fields_are_eq(&self)
 pub fn encoding::Sequence<'data>::assert_fields_are_eq(&self)
 pub fn encoding::compress_params::CompressionParams::assert_fields_are_eq(&self)
 pub fn encoding::compress_params::Strategy::assert_fields_are_eq(&self)

@@ -232,6 +232,7 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
     }
 }
 
+#[derive(Clone)]
 pub struct HuffmanTable {
     /// Indexed by symbol (`0..256`). Values are `(code, num_bits)` with the code
     /// stored in the lower `num_bits` bits (`num_bits <= 11`, `0` = unused).
@@ -399,6 +400,158 @@ impl HuffmanTable {
         Self::build_from_weights_u8(&weights[..len], max_bits as u8)
     }
 
+    /// Build a globally optimal length-limited (`<= 11` bits) canonical Huffman
+    /// table using exact Package-Merge (Larmore-Hirschberg 1990).
+    ///
+    /// Used for dictionary training where all 256 byte values have non-zero
+    /// floor counts and exact length-limited optimality avoids pushing real
+    /// medium-frequency symbols down to 11 bits.
+    pub(crate) fn build_optimal_from_counts_u32(counts: &[u32]) -> Self {
+        assert!(counts.len() <= 256);
+        let mut leaves = [(0u64, 0u8); 256];
+        let mut n = 0usize;
+        for (sym, &c) in counts.iter().enumerate() {
+            if c > 0 {
+                leaves[n] = (c as u64, sym as u8);
+                n += 1;
+            }
+        }
+        assert!(n >= 2, "Huffman table requires at least 2 distinct symbols");
+        leaves[..n].sort_unstable_by_key(|&(c, s)| (c, s));
+
+        // First compute unconstrained Huffman depths; if already <= 11 bits,
+        // the unconstrained tree is already globally optimal.
+        let mut node_weight = [0u64; 512];
+        let mut parent = [0u16; 512];
+        let mut leaf_idx = 0usize;
+        let mut int_idx = n;
+        for p in n..(2 * n - 1) {
+            let (a, wa) =
+                if leaf_idx < n && (int_idx == p || leaves[leaf_idx].0 <= node_weight[int_idx]) {
+                    let idx = leaf_idx;
+                    leaf_idx += 1;
+                    (idx, leaves[idx].0)
+                } else {
+                    let idx = int_idx;
+                    int_idx += 1;
+                    (idx, node_weight[idx])
+                };
+            let (b, wb) =
+                if leaf_idx < n && (int_idx == p || leaves[leaf_idx].0 <= node_weight[int_idx]) {
+                    let idx = leaf_idx;
+                    leaf_idx += 1;
+                    (idx, leaves[idx].0)
+                } else {
+                    let idx = int_idx;
+                    int_idx += 1;
+                    (idx, node_weight[idx])
+                };
+            node_weight[p] = wa + wb;
+            parent[a] = p as u16;
+            parent[b] = p as u16;
+        }
+        let root = 2 * n - 2;
+        let mut depth = [0u8; 512];
+        for i in (0..root).rev() {
+            depth[i] = depth[parent[i] as usize] + 1;
+        }
+
+        let raw_max = depth[0] as usize;
+        let mut sym_bits = [0u8; 256];
+        let max_bits: usize;
+
+        if raw_max <= MAX_HUFF_BITS {
+            max_bits = raw_max;
+            for i in 0..n {
+                sym_bits[leaves[i].1 as usize] = depth[i];
+            }
+        } else {
+            max_bits = MAX_HUFF_BITS;
+            let mut prev_w = [0u64; 512];
+            let mut cur_w = [0u64; 512];
+            let mut pkg_w = [0u64; 256];
+            let mut is_leaf = [[false; 512]; MAX_HUFF_BITS];
+
+            for i in 0..n {
+                prev_w[i] = leaves[i].0;
+                is_leaf[0][i] = true;
+            }
+            let mut prev_len = n;
+
+            for level_flags in &mut is_leaf[1..MAX_HUFF_BITS] {
+                let num_pkgs = prev_len / 2;
+                for j in 0..num_pkgs {
+                    pkg_w[j] = prev_w[2 * j].saturating_add(prev_w[2 * j + 1]);
+                }
+
+                let mut li = 0usize;
+                let mut pi = 0usize;
+                let mut out_len = 0usize;
+                while li < n && pi < num_pkgs {
+                    if leaves[li].0 < pkg_w[pi] {
+                        cur_w[out_len] = leaves[li].0;
+                        level_flags[out_len] = true;
+                        li += 1;
+                    } else {
+                        cur_w[out_len] = pkg_w[pi];
+                        level_flags[out_len] = false;
+                        pi += 1;
+                    }
+                    out_len += 1;
+                }
+                while li < n {
+                    cur_w[out_len] = leaves[li].0;
+                    level_flags[out_len] = true;
+                    li += 1;
+                    out_len += 1;
+                }
+                while pi < num_pkgs {
+                    cur_w[out_len] = pkg_w[pi];
+                    level_flags[out_len] = false;
+                    pi += 1;
+                    out_len += 1;
+                }
+
+                prev_w[..out_len].copy_from_slice(&cur_w[..out_len]);
+                prev_len = out_len;
+            }
+
+            let mut take = 2 * n - 2;
+            debug_assert!(take <= prev_len);
+            let mut leaf_bits = [0u8; 256];
+            for level in (0..MAX_HUFF_BITS).rev() {
+                let mut num_leaves = 0usize;
+                let mut num_pkgs = 0usize;
+                for &flag in &is_leaf[level][..take] {
+                    if flag {
+                        num_leaves += 1;
+                    } else {
+                        num_pkgs += 1;
+                    }
+                }
+                for b in &mut leaf_bits[..num_leaves] {
+                    *b += 1;
+                }
+                take = 2 * num_pkgs;
+            }
+
+            for i in 0..n {
+                debug_assert!(leaf_bits[i] >= 1 && leaf_bits[i] <= MAX_HUFF_BITS as u8);
+                sym_bits[leaves[i].1 as usize] = leaf_bits[i];
+            }
+        }
+
+        let mut weights = [0u8; 256];
+        let len = counts.len();
+        for sym in 0..len {
+            let nb = sym_bits[sym];
+            if nb > 0 {
+                weights[sym] = (max_bits as u8) + 1 - nb;
+            }
+        }
+        Self::build_from_weights_u8(&weights[..len], max_bits as u8)
+    }
+
     #[cfg(any(test, feature = "fuzz_exports"))]
     pub fn build_from_weights(weights: &[usize]) -> Self {
         assert!(weights.len() <= 256);
@@ -417,9 +570,23 @@ impl HuffmanTable {
         Self::build_from_weights_u8(&w_u8[..weights.len()], max_num_bits)
     }
 
+    /// Serialize this Huffman table's RFC 8878 weight description (1-byte header
+    /// plus FSE-compressed or direct 4-bit weights). Returns `None` if the weight
+    /// description cannot fit in `< 128` bytes.
+    pub(crate) fn write_table_bytes(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(128);
+        let mut writer = BitWriter::from(&mut out);
+        let mut enc = HuffmanEncoder::new(self, &mut writer);
+        if !enc.write_table() {
+            return None;
+        }
+        writer.flush();
+        Some(out)
+    }
+
     /// Assign zstd canonical Huffman codes in ascending `(weight, symbol)` order
     /// using bucket counts (zero sorting, zero heap allocation).
-    fn build_from_weights_u8(weights: &[u8], max_num_bits: u8) -> Self {
+    pub(crate) fn build_from_weights_u8(weights: &[u8], max_num_bits: u8) -> Self {
         let mut rank_count = [0u32; MAX_HUFF_BITS + 2];
         for &w in weights {
             if w > 0 {

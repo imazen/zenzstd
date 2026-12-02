@@ -94,6 +94,22 @@ impl<READ: Read> StreamingDecoder<READ, FrameDecoder> {
             bytes_emitted: 0,
         })
     }
+
+    /// Create a streaming decoder pre-loaded with a parsed [`crate::decoding::Dictionary`].
+    pub fn new_with_dict(
+        mut source: READ,
+        dict: crate::decoding::Dictionary,
+    ) -> Result<StreamingDecoder<READ, FrameDecoder>, FrameDecoderError> {
+        let mut decoder = FrameDecoder::new();
+        decoder.add_dict(dict)?;
+        decoder.init(&mut source)?;
+        Ok(StreamingDecoder {
+            decoder,
+            source,
+            max_output_size: None,
+            bytes_emitted: 0,
+        })
+    }
 }
 
 impl<READ: Read, DEC: BorrowMut<FrameDecoder>> StreamingDecoder<READ, DEC> {

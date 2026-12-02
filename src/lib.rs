@@ -48,6 +48,7 @@ macro_rules! vprintln {
 mod bit_io;
 mod common;
 pub mod decoding;
+pub mod dict;
 #[cfg(feature = "dict_builder")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dict_builder")))]
 pub mod dictionary;

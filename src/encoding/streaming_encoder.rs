@@ -91,13 +91,32 @@ impl<W: io::Write> StreamingEncoder<W> {
         enc
     }
 
+    fn effective_level(&self) -> CompressionLevel {
+        if self.dictionary.is_some() && matches!(self.level, CompressionLevel::Fastest) {
+            CompressionLevel::Level(1)
+        } else {
+            self.level
+        }
+    }
+
     /// Write the frame header to the inner writer. Called lazily on first write.
     fn write_header(&mut self) -> io::Result<()> {
         if self.header_written {
             return Ok(());
         }
-        self.state.matcher.reset(self.level);
-        self.state.last_huff_table = None;
+        let effective_level = self.effective_level();
+        self.state.matcher.reset(effective_level);
+        if let Some(dict) = self.dictionary.as_ref() {
+            self.state.last_huff_table = dict.huff_table.clone();
+            self.state.fse_tables.ll_previous = dict.fse_ll.clone();
+            self.state.fse_tables.ml_previous = dict.fse_ml.clone();
+            self.state.fse_tables.of_previous = dict.fse_of.clone();
+        } else {
+            self.state.last_huff_table = None;
+            self.state.fse_tables.ll_previous = None;
+            self.state.fse_tables.ml_previous = None;
+            self.state.fse_tables.of_previous = None;
+        }
         self.match_state = None; // Reset cross-block state for new frame
 
         let dict_id = self.dictionary.as_ref().map(|d| d.id as u64);
@@ -106,7 +125,7 @@ impl<W: io::Write> StreamingEncoder<W> {
             single_segment: false,
             content_checksum: cfg!(feature = "hash"),
             dictionary_id: dict_id,
-            window_size: Some(header_window_size(self.level, &self.state.matcher)),
+            window_size: Some(header_window_size(effective_level, &self.state.matcher)),
         };
 
         let mut header_bytes = Vec::with_capacity(16);
@@ -143,7 +162,8 @@ impl<W: io::Write> StreamingEncoder<W> {
 
         let mut output = Vec::with_capacity(data.len() + 128);
 
-        match self.level {
+        let effective_level = self.effective_level();
+        match effective_level {
             CompressionLevel::Uncompressed => {
                 let header = BlockHeader {
                     last_block,
@@ -160,7 +180,7 @@ impl<W: io::Write> StreamingEncoder<W> {
             | CompressionLevel::Better
             | CompressionLevel::Best
             | CompressionLevel::Level(_) => {
-                let level_num = self.level.to_level();
+                let level_num = effective_level.to_level();
 
                 // Lazily create cross-block match state. Same call as
                 // `header_window_size` makes, so the window this state retains

@@ -44,9 +44,17 @@ pub fn compress_level<M: Matcher>(
         header.serialize(output);
         output.push(uncompressed_data[0]);
 
-        // Even for RLE blocks, update the match state so cross-block
-        // history stays consistent for subsequent blocks.
+        // Even for RLE blocks, seed dictionary (if first block) and update the
+        // match state so cross-block history stays consistent for subsequent blocks.
         if let Some(ms) = match_state {
+            if ms.window().is_empty() {
+                if let Some(dict) = dict_content {
+                    if !dict.is_empty() {
+                        let rep = dict_rep_offsets.as_ref().unwrap_or(&[1, 4, 8]);
+                        ms.seed_from_dict(dict, rep);
+                    }
+                }
+            }
             // No sequences emitted, but window must include this data.
             ms.update_window_only(uncompressed_data);
         }
@@ -104,8 +112,10 @@ pub fn compress_level<M: Matcher>(
         seq_buf = block.sequences;
     }
 
-    // If no sequences were found, store as raw
-    if seq_buf.is_empty() {
+    // If no sequences were found, store as raw — unless a trained Huffman table
+    // is already loaded (e.g., from a formatted dictionary), in which case
+    // Treeless literals can still beat a raw block with zero table overhead.
+    if seq_buf.is_empty() && (state.last_huff_table.is_none() || uncompressed_data.len() < 16) {
         let header = BlockHeader {
             last_block,
             block_type: crate::blocks::block::BlockType::Raw,
