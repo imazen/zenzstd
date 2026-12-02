@@ -98,6 +98,11 @@ impl Dictionary {
         )?;
         let raw_tables = &raw_tables[ll_size..];
 
+        new_dict.fse.rebuild_seq_tables(
+            &crate::decoding::sequence_section_decoder::LL_CODE_TABLE,
+            &crate::decoding::sequence_section_decoder::ML_CODE_TABLE,
+        );
+
         // The 12 rep-offset bytes must follow all entropy tables. Verify before indexing
         // to avoid panics on truncated dictionaries (CVE-class DoS).
         const REP_OFFSET_BYTES: usize = 12;

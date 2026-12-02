@@ -45,6 +45,25 @@ impl<'s> BitReaderReversed<'s> {
         }
     }
 
+    /// Resume a `BitReaderReversed` from a fast-loop state where `bit_container`
+    /// holds `source[index..index + 8]` and `bits_consumed <= 64` bits have been
+    /// consumed from its MSB end.
+    #[inline(always)]
+    pub(crate) fn from_fast_state(
+        source: &'s [u8],
+        index: usize,
+        bits_consumed: u8,
+        bit_container: u64,
+    ) -> BitReaderReversed<'s> {
+        BitReaderReversed {
+            index,
+            bits_consumed,
+            extra_bits: 0,
+            source,
+            bit_container,
+        }
+    }
+
     /// Refill the bit container from source bytes.
     /// Fast path: when at least `bytes_consumed` bytes remain in the source,
     /// this is just an index subtract + an 8-byte load.
@@ -215,6 +234,7 @@ impl<'s> BitReaderReversed<'s> {
 
     /// Return the current unread bits left-aligned at bit 63.
     /// Caller must guarantee `bits_consumed < 64` (e.g. after `refill_unconditional`).
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn left_aligned(&self) -> u64 {
         self.bit_container << (self.bits_consumed & 63)

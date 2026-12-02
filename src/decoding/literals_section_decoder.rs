@@ -36,15 +36,51 @@ pub fn decode_literals(
     }
 }
 
-/// Decompress the provided literals section and source into the provided `target`.
-/// This function is used when the literals section is `Compressed` or `Treeless`
-///
-/// Returns the number of bytes read.
-fn decompress_literals(
+/// Decode literals without unnecessary copying or zero-initialization:
+/// - For `Raw` literals, returns `None` (caller borrows `&source[..regen_size]` directly).
+/// - For `RLE`, `Compressed`, and `Treeless`, writes decoded bytes into `literals_buf[..regen_size]`
+///   while ensuring at least `regen_size + 16` bytes are allocated (so wild 16-byte copies
+///   never need a tail check on `literals_buf`), returning `Some(bytes_read)`.
+pub(crate) fn decode_literals_into_scratch(
     section: &LiteralsSection,
     scratch: &mut HuffmanScratch,
     source: &[u8],
-    target: &mut Vec<u8>,
+    literals_buf: &mut Vec<u8>,
+) -> Result<(bool, u32), DecompressLiteralsError> {
+    let regen_size = section.regenerated_size as usize;
+    match section.ls_type {
+        LiteralsSectionType::Raw => Ok((false, section.regenerated_size)),
+        LiteralsSectionType::RLE => {
+            let need = regen_size + 16;
+            if literals_buf.len() < need {
+                literals_buf.resize(need, 0);
+            }
+            literals_buf[..regen_size].fill(source[0]);
+            Ok((true, 1))
+        }
+        LiteralsSectionType::Compressed | LiteralsSectionType::Treeless => {
+            let need = regen_size + 16;
+            if literals_buf.len() < need {
+                literals_buf.resize(need, 0);
+            }
+            let bytes_read = decompress_literals_into_slice(
+                section,
+                scratch,
+                source,
+                &mut literals_buf[..regen_size],
+            )?;
+            Ok((true, bytes_read))
+        }
+    }
+}
+
+/// Decompress the provided literals section and source into `out_slice` (whose length
+/// must equal `section.regenerated_size`).
+fn decompress_literals_into_slice(
+    section: &LiteralsSection,
+    scratch: &mut HuffmanScratch,
+    source: &[u8],
+    out_slice: &mut [u8],
 ) -> Result<u32, DecompressLiteralsError> {
     use DecompressLiteralsError as err;
 
@@ -57,7 +93,6 @@ fn decompress_literals(
 
     match section.ls_type {
         LiteralsSectionType::Compressed => {
-            //read Huffman tree description
             bytes_read += scratch.table.build_decoder(source)?;
             vprintln!("Built huffman table using {} bytes", bytes_read);
         }
@@ -65,13 +100,12 @@ fn decompress_literals(
             return Err(err::UninitializedHuffmanTable);
         }
         LiteralsSectionType::Treeless => {}
-        _ => { /* nothing to do, huffman tree has been provided by previous block */ }
+        _ => {}
     }
 
     let source = &source[bytes_read as usize..];
 
     if num_streams == 4 {
-        //build jumptable
         if source.len() < 6 {
             return Err(err::MissingBytesForJumpHeader { got: source.len() });
         }
@@ -88,11 +122,6 @@ fn decompress_literals(
             });
         }
 
-        let stream1 = &source[..jump1];
-        let stream2 = &source[jump1..jump2];
-        let stream3 = &source[jump2..jump3];
-        let stream4 = &source[jump3..];
-
         let seg = regen_size.div_ceil(4);
         if seg * 3 > regen_size {
             return Err(err::DecodedLiteralCountMismatch {
@@ -101,83 +130,111 @@ fn decompress_literals(
             });
         }
 
-        let base = target.len();
-        target.resize(base + regen_size, 0);
-        let out_slice = &mut target[base..base + regen_size];
-
-        let res = {
+        let use_x2 = scratch.table.is_x2_profitable()
+            && (regen_size >= 16_384
+                || (matches!(section.ls_type, LiteralsSectionType::Treeless)
+                    && regen_size >= 4096));
+        if use_x2 {
+            let (x1, x2) = scratch.table.ensure_tables_x1_x2();
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            {
+                archmage::incant!(decode_huffman_4streams_x2(
+                    source,
+                    [jump1, jump2, jump3],
+                    x1,
+                    x2,
+                    out_slice,
+                    seg
+                ))?;
+            }
+            #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+            {
+                decode_huffman_4streams_x2(source, [jump1, jump2, jump3], x1, x2, out_slice, seg)?;
+            }
+        } else {
             #[cfg(all(feature = "simd", target_arch = "x86_64"))]
             {
                 archmage::incant!(decode_huffman_4streams(
-                    [stream1, stream2, stream3, stream4],
+                    source,
+                    [jump1, jump2, jump3],
                     &scratch.table,
                     out_slice,
                     seg
-                ))
+                ))?;
             }
             #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
             {
                 decode_huffman_4streams(
-                    [stream1, stream2, stream3, stream4],
+                    source,
+                    [jump1, jump2, jump3],
                     &scratch.table,
                     out_slice,
                     seg,
-                )
+                )?;
             }
-        };
-        if let Err(e) = res {
-            target.truncate(base);
-            return Err(e);
         }
 
         bytes_read += source.len() as u32;
     } else {
         assert!(num_streams == 1);
-        let base = target.len();
-        target.resize(base + regen_size, 0);
-        let out_slice = &mut target[base..base + regen_size];
-        let res = {
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-            {
-                archmage::incant!(decode_huffman_1stream(source, &scratch.table, out_slice))
-            }
-            #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-            {
-                decode_huffman_1stream(source, &scratch.table, out_slice)
-            }
-        };
-        if let Err(e) = res {
-            target.truncate(base);
-            return Err(e);
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            archmage::incant!(decode_huffman_1stream(source, &scratch.table, out_slice))?;
+        }
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        {
+            decode_huffman_1stream(source, &scratch.table, out_slice)?;
         }
         bytes_read += source.len() as u32;
-    }
-
-    if target.len() != regen_size {
-        return Err(DecompressLiteralsError::DecodedLiteralCountMismatch {
-            decoded: target.len(),
-            expected: regen_size,
-        });
     }
 
     Ok(bytes_read)
 }
 
+/// Decompress the provided literals section and source into the provided `target`.
+/// This function is used when the literals section is `Compressed` or `Treeless`
+///
+/// Returns the number of bytes read.
+fn decompress_literals(
+    section: &LiteralsSection,
+    scratch: &mut HuffmanScratch,
+    source: &[u8],
+    target: &mut Vec<u8>,
+) -> Result<u32, DecompressLiteralsError> {
+    let regen_size = section.regenerated_size as usize;
+    let base = target.len();
+    target.resize(base + regen_size, 0);
+    match decompress_literals_into_slice(
+        section,
+        scratch,
+        source,
+        &mut target[base..base + regen_size],
+    ) {
+        Ok(bytes_read) => {
+            if target.len() != regen_size {
+                return Err(DecompressLiteralsError::DecodedLiteralCountMismatch {
+                    decoded: target.len(),
+                    expected: regen_size,
+                });
+            }
+            Ok(bytes_read)
+        }
+        Err(e) => {
+            target.truncate(base);
+            Err(e)
+        }
+    }
+}
+
 #[inline(always)]
-fn init_stream_bits(stream: &[u8]) -> Result<(usize, u8, isize), DecompressLiteralsError> {
+fn init_stream_pad(stream: &[u8]) -> Result<u8, DecompressLiteralsError> {
     let Some(&last) = stream.last() else {
         return Err(DecompressLiteralsError::ExtraPadding { skipped_bits: 9 });
     };
     if last == 0 {
         return Err(DecompressLiteralsError::ExtraPadding { skipped_bits: 9 });
     }
-    let pad = last.leading_zeros() as usize + 1;
-    let total_bits = (stream.len() * 8 - pad) as isize;
-    if stream.len() >= 8 {
-        Ok((stream.len() - 8, pad as u8, total_bits))
-    } else {
-        Ok((0, pad as u8, total_bits))
-    }
+    Ok(last.leading_zeros() as u8 + 1)
 }
 
 #[inline(always)]
@@ -191,8 +248,7 @@ fn load_u64_le(stream: &[u8], idx: usize) -> u64 {
 #[inline(always)]
 fn finish_stream_tail(
     stream: &[u8],
-    table: &[crate::huff0::Entry; 2048],
-    shift: u8,
+    table: &[u16; 2048],
     mut bits_rem: isize,
     out: &mut [u8],
     mut pos: usize,
@@ -205,24 +261,24 @@ fn finish_stream_tail(
         let mut b = load_u64_le(stream, idx) << bit_off;
         // Decode up to 4 symbols while bits_rem stays >= 64 and output fits.
         if pos + 4 <= out.len() && bits_rem >= 64 + 44 {
-            let e0 = table[(b >> shift) as usize & 2047];
-            out[pos] = e0.symbol;
-            b <<= e0.num_bits;
-            let e1 = table[(b >> shift) as usize & 2047];
-            out[pos + 1] = e1.symbol;
-            b <<= e1.num_bits;
-            let e2 = table[(b >> shift) as usize & 2047];
-            out[pos + 2] = e2.symbol;
-            b <<= e2.num_bits;
-            let e3 = table[(b >> shift) as usize & 2047];
-            out[pos + 3] = e3.symbol;
+            let e0 = table[(b >> 53) as usize];
+            b <<= e0 as u8;
+            let e1 = table[(b >> 53) as usize];
+            b <<= e1 as u8;
+            let e2 = table[(b >> 53) as usize];
+            b <<= e2 as u8;
+            let e3 = table[(b >> 53) as usize];
+            out[pos] = (e0 >> 8) as u8;
+            out[pos + 1] = (e1 >> 8) as u8;
+            out[pos + 2] = (e2 >> 8) as u8;
+            out[pos + 3] = (e3 >> 8) as u8;
             pos += 4;
-            bits_rem -= (e0.num_bits + e1.num_bits + e2.num_bits + e3.num_bits) as isize;
+            bits_rem -= (e0 as u8 + e1 as u8 + e2 as u8 + e3 as u8) as isize;
         } else {
-            let e = table[(b >> shift) as usize & 2047];
-            out[pos] = e.symbol;
+            let e = table[(b >> 53) as usize];
+            out[pos] = (e >> 8) as u8;
             pos += 1;
-            bits_rem -= e.num_bits as isize;
+            bits_rem -= (e as u8) as isize;
         }
     }
 
@@ -233,10 +289,10 @@ fn finish_stream_tail(
         buf[..nbytes].copy_from_slice(&stream[..nbytes]);
         let mut b = u64::from_le_bytes(buf) << (64 - bits_rem as usize);
         while bits_rem > 0 && pos < out.len() {
-            let e = table[(b >> shift) as usize & 2047];
-            out[pos] = e.symbol;
+            let e = table[(b >> 53) as usize];
+            out[pos] = (e >> 8) as u8;
             pos += 1;
-            let n = e.num_bits;
+            let n = e as u8;
             b = if n < 64 { b << n } else { 0 };
             bits_rem -= n as isize;
         }
@@ -257,159 +313,341 @@ fn finish_stream_tail(
     Ok(())
 }
 
-/// Decode 4 independent Huffman streams in lockstep (4-way ILP, 4 symbols per
-/// refill per stream = 16 literals/iteration) directly into disjoint output
-/// quarters without intermediate batch buffers.
+/// Decode 4 independent Huffman streams using the 12-bit double-symbol (X2)
+/// table: 4 X2 lookups per refill, all 4 streams interleaved into fixed 8-byte
+/// output windows (`w0..w3: &mut [u8; 8]`) for full 4-way ILP (16–32 literals
+/// per iteration, zero per-store bounds checks, packed `u32` bit counters).
 #[cfg_attr(all(feature = "simd", target_arch = "x86_64"), archmage::autoversion)]
 #[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(always))]
 #[allow(dead_code)]
-fn decode_huffman_4streams(
-    streams: [&[u8]; 4],
-    huff_table: &HuffmanTable,
+fn decode_huffman_4streams_x2(
+    source: &[u8],
+    jumps: [usize; 3],
+    x1_table: &[u16; 2048],
+    x2_table: &[u32; 4096],
     out: &mut [u8],
     seg: usize,
 ) -> Result<(), DecompressLiteralsError> {
-    let table = huff_table.table_entries();
-    let max_bits = huff_table.max_num_bits;
-    let shift = 64 - max_bits;
+    let [j1, j2, j3] = jumps;
+    let s0 = &source[..j1];
+    let s1 = &source[j1..j2];
+    let s2 = &source[j2..j3];
+    let s3 = &source[j3..];
 
-    let (mut i0, mut c0, t0) = init_stream_bits(streams[0])?;
-    let (mut i1, mut c1, t1) = init_stream_bits(streams[1])?;
-    let (mut i2, mut c2, t2) = init_stream_bits(streams[2])?;
-    let (mut i3, mut c3, t3) = init_stream_bits(streams[3])?;
+    let mut c0 = init_stream_pad(s0)?;
+    let mut c1 = init_stream_pad(s1)?;
+    let mut c2 = init_stream_pad(s2)?;
+    let mut c3 = init_stream_pad(s3)?;
 
     let (out0, rest) = out.split_at_mut(seg);
     let (out1, rest) = rest.split_at_mut(seg);
     let (out2, out3) = rest.split_at_mut(seg);
 
-    let s0 = streams[0];
-    let s1 = streams[1];
-    let s2 = streams[2];
-    let s3 = streams[3];
+    let mut r0 = s0;
+    let mut r1 = s1;
+    let mut r2 = s2;
+    let mut r3 = s3;
 
-    let mut p = 0usize;
-    let fast_limit = out3.len();
+    let mut p0 = 0usize;
+    let mut p1 = 0usize;
+    let mut p2 = 0usize;
+    let mut p3 = 0usize;
 
-    if s0.len() >= 8 && s1.len() >= 8 && s2.len() >= 8 && s3.len() >= 8 {
-        while p + 4 <= fast_limit && i0 >= 7 && i1 >= 7 && i2 >= 7 && i3 >= 7 {
-            // Refill all 4 streams once: <= 7 consumed bits => >= 57 valid bits,
-            // enough for 4 symbols (<= 44 bits) without checking again.
-            let a0 = (c0 >> 3) as usize;
-            let a1 = (c1 >> 3) as usize;
-            let a2 = (c2 >> 3) as usize;
-            let a3 = (c3 >> 3) as usize;
-            i0 -= a0;
-            i1 -= a1;
-            i2 -= a2;
-            i3 -= a3;
-            c0 &= 7;
-            c1 &= 7;
-            c2 &= 7;
-            c3 &= 7;
+    let lim012 = seg.saturating_sub(8);
+    let lim3 = out3.len().saturating_sub(8);
 
-            let mut b0 = load_u64_le(s0, i0) << c0;
-            let mut b1 = load_u64_le(s1, i1) << c1;
-            let mut b2 = load_u64_le(s2, i2) << c2;
-            let mut b3 = load_u64_le(s3, i3) << c3;
+    if out3.len() >= 8 {
+        while p0 <= lim012
+            && p1 <= lim012
+            && p2 <= lim012
+            && p3 <= lim3
+            && r0.len() >= 15
+            && r1.len() >= 15
+            && r2.len() >= 15
+            && r3.len() >= 15
+        {
+            let l0 = r0.len() - (((c0 >> 3) & 7) as usize);
+            r0 = &r0[..l0];
+            let sh0 = c0 & 7;
+            let mut b0 = u64::from_le_bytes(r0[l0 - 8..l0].try_into().unwrap()) << sh0;
 
-            // Symbol 0 across all 4 streams
-            let e0 = table[(b0 >> shift) as usize & 2047];
-            let e1 = table[(b1 >> shift) as usize & 2047];
-            let e2 = table[(b2 >> shift) as usize & 2047];
-            let e3 = table[(b3 >> shift) as usize & 2047];
-            out0[p] = e0.symbol;
-            out1[p] = e1.symbol;
-            out2[p] = e2.symbol;
-            out3[p] = e3.symbol;
-            b0 <<= e0.num_bits;
-            b1 <<= e1.num_bits;
-            b2 <<= e2.num_bits;
-            b3 <<= e3.num_bits;
-            c0 += e0.num_bits;
-            c1 += e1.num_bits;
-            c2 += e2.num_bits;
-            c3 += e3.num_bits;
+            let l1 = r1.len() - (((c1 >> 3) & 7) as usize);
+            r1 = &r1[..l1];
+            let sh1 = c1 & 7;
+            let mut b1 = u64::from_le_bytes(r1[l1 - 8..l1].try_into().unwrap()) << sh1;
 
-            // Symbol 1
-            let e0 = table[(b0 >> shift) as usize & 2047];
-            let e1 = table[(b1 >> shift) as usize & 2047];
-            let e2 = table[(b2 >> shift) as usize & 2047];
-            let e3 = table[(b3 >> shift) as usize & 2047];
-            out0[p + 1] = e0.symbol;
-            out1[p + 1] = e1.symbol;
-            out2[p + 1] = e2.symbol;
-            out3[p + 1] = e3.symbol;
-            b0 <<= e0.num_bits;
-            b1 <<= e1.num_bits;
-            b2 <<= e2.num_bits;
-            b3 <<= e3.num_bits;
-            c0 += e0.num_bits;
-            c1 += e1.num_bits;
-            c2 += e2.num_bits;
-            c3 += e3.num_bits;
+            let l2 = r2.len() - (((c2 >> 3) & 7) as usize);
+            r2 = &r2[..l2];
+            let sh2 = c2 & 7;
+            let mut b2 = u64::from_le_bytes(r2[l2 - 8..l2].try_into().unwrap()) << sh2;
 
-            // Symbol 2
-            let e0 = table[(b0 >> shift) as usize & 2047];
-            let e1 = table[(b1 >> shift) as usize & 2047];
-            let e2 = table[(b2 >> shift) as usize & 2047];
-            let e3 = table[(b3 >> shift) as usize & 2047];
-            out0[p + 2] = e0.symbol;
-            out1[p + 2] = e1.symbol;
-            out2[p + 2] = e2.symbol;
-            out3[p + 2] = e3.symbol;
-            b0 <<= e0.num_bits;
-            b1 <<= e1.num_bits;
-            b2 <<= e2.num_bits;
-            b3 <<= e3.num_bits;
-            c0 += e0.num_bits;
-            c1 += e1.num_bits;
-            c2 += e2.num_bits;
-            c3 += e3.num_bits;
+            let l3 = r3.len() - (((c3 >> 3) & 7) as usize);
+            r3 = &r3[..l3];
+            let sh3 = c3 & 7;
+            let mut b3 = u64::from_le_bytes(r3[l3 - 8..l3].try_into().unwrap()) << sh3;
 
-            // Symbol 3
-            let e0 = table[(b0 >> shift) as usize & 2047];
-            let e1 = table[(b1 >> shift) as usize & 2047];
-            let e2 = table[(b2 >> shift) as usize & 2047];
-            let e3 = table[(b3 >> shift) as usize & 2047];
-            out0[p + 3] = e0.symbol;
-            out1[p + 3] = e1.symbol;
-            out2[p + 3] = e2.symbol;
-            out3[p + 3] = e3.symbol;
-            c0 += e0.num_bits;
-            c1 += e1.num_bits;
-            c2 += e2.num_bits;
-            c3 += e3.num_bits;
+            let mut n_pack: u32 =
+                (sh0 as u32) | ((sh1 as u32) << 8) | ((sh2 as u32) << 16) | ((sh3 as u32) << 24);
 
-            p += 4;
+            let w0: &mut [u8; 8] = (&mut out0[p0..p0 + 8]).try_into().unwrap();
+            let w1: &mut [u8; 8] = (&mut out1[p1..p1 + 8]).try_into().unwrap();
+            let w2: &mut [u8; 8] = (&mut out2[p2..p2 + 8]).try_into().unwrap();
+            let w3: &mut [u8; 8] = (&mut out3[p3..p3 + 8]).try_into().unwrap();
+
+            // Round 0: constant index 0..2.
+            let e = x2_table[(b0 >> 52) as usize];
+            b0 <<= e as u8;
+            n_pack = n_pack.wrapping_add(e & 0xFF);
+            w0[0..2].copy_from_slice(&((e >> 8) as u16).to_le_bytes());
+            let mut k0 = 1 + (e >> 31) as usize;
+
+            let e = x2_table[(b1 >> 52) as usize];
+            b1 <<= e as u8;
+            n_pack = n_pack.wrapping_add((e & 0xFF) << 8);
+            w1[0..2].copy_from_slice(&((e >> 8) as u16).to_le_bytes());
+            let mut k1 = 1 + (e >> 31) as usize;
+
+            let e = x2_table[(b2 >> 52) as usize];
+            b2 <<= e as u8;
+            n_pack = n_pack.wrapping_add((e & 0xFF) << 16);
+            w2[0..2].copy_from_slice(&((e >> 8) as u16).to_le_bytes());
+            let mut k2 = 1 + (e >> 31) as usize;
+
+            let e = x2_table[(b3 >> 52) as usize];
+            b3 <<= e as u8;
+            n_pack = n_pack.wrapping_add((e & 0xFF) << 24);
+            w3[0..2].copy_from_slice(&((e >> 8) as u16).to_le_bytes());
+            let mut k3 = 1 + (e >> 31) as usize;
+
+            macro_rules! x2_step4 {
+                ($b:ident, $w:ident, $k:ident, $sh:expr, shift) => {{
+                    let e = x2_table[($b >> 52) as usize];
+                    $b <<= e as u8;
+                    n_pack = n_pack.wrapping_add((e & 0xFF) << $sh);
+                    $w[$k..$k + 2].copy_from_slice(&((e >> 8) as u16).to_le_bytes());
+                    $k += 1 + (e >> 31) as usize;
+                }};
+                ($b:ident, $w:ident, $k:ident, $sh:expr, last) => {{
+                    let e = x2_table[($b >> 52) as usize];
+                    n_pack = n_pack.wrapping_add((e & 0xFF) << $sh);
+                    $w[$k..$k + 2].copy_from_slice(&((e >> 8) as u16).to_le_bytes());
+                    $k += 1 + (e >> 31) as usize;
+                }};
+            }
+
+            // Round 1
+            x2_step4!(b0, w0, k0, 0, shift);
+            x2_step4!(b1, w1, k1, 8, shift);
+            x2_step4!(b2, w2, k2, 16, shift);
+            x2_step4!(b3, w3, k3, 24, shift);
+
+            // Round 2
+            x2_step4!(b0, w0, k0, 0, shift);
+            x2_step4!(b1, w1, k1, 8, shift);
+            x2_step4!(b2, w2, k2, 16, shift);
+            x2_step4!(b3, w3, k3, 24, shift);
+
+            // Round 3
+            x2_step4!(b0, w0, k0, 0, last);
+            x2_step4!(b1, w1, k1, 8, last);
+            x2_step4!(b2, w2, k2, 16, last);
+            x2_step4!(b3, w3, k3, 24, last);
+
+            p0 += k0;
+            p1 += k1;
+            p2 += k2;
+            p3 += k3;
+            c0 = n_pack as u8;
+            c1 = (n_pack >> 8) as u8;
+            c2 = (n_pack >> 16) as u8;
+            c3 = (n_pack >> 24) as u8;
         }
     }
 
-    let r0 = if s0.len() >= 8 {
-        i0 as isize * 8 + (64 - c0 as isize)
-    } else {
-        t0
-    };
-    let r1 = if s1.len() >= 8 {
-        i1 as isize * 8 + (64 - c1 as isize)
-    } else {
-        t1
-    };
-    let r2 = if s2.len() >= 8 {
-        i2 as isize * 8 + (64 - c2 as isize)
-    } else {
-        t2
-    };
-    let r3 = if s3.len() >= 8 {
-        i3 as isize * 8 + (64 - c3 as isize)
-    } else {
-        t3
-    };
+    let rem0 = (r0.len() * 8) as isize - c0 as isize;
+    let rem1 = (r1.len() * 8) as isize - c1 as isize;
+    let rem2 = (r2.len() * 8) as isize - c2 as isize;
+    let rem3 = (r3.len() * 8) as isize - c3 as isize;
 
-    finish_stream_tail(s0, table, shift, r0, out0, p)?;
-    finish_stream_tail(s1, table, shift, r1, out1, p)?;
-    finish_stream_tail(s2, table, shift, r2, out2, p)?;
-    finish_stream_tail(s3, table, shift, r3, out3, p)?;
+    finish_stream_tail(s0, x1_table, rem0, out0, p0)?;
+    finish_stream_tail(s1, x1_table, rem1, out1, p1)?;
+    finish_stream_tail(s2, x1_table, rem2, out2, p2)?;
+    finish_stream_tail(s3, x1_table, rem3, out3, p3)?;
     Ok(())
+}
+
+/// Decode 4 independent Huffman streams (20 literals/iteration: 5 symbols per
+/// refill, 4-way interleaved with packed `u32` bit counters and 1 scratch `e`
+/// at a time for full 4-way ILP, zero bounds checks, and zero `vpinsrw` bloat).
+#[cfg_attr(all(feature = "simd", target_arch = "x86_64"), archmage::autoversion)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(always))]
+#[allow(dead_code)]
+fn decode_huffman_4streams(
+    source: &[u8],
+    jumps: [usize; 3],
+    huff_table: &HuffmanTable,
+    out: &mut [u8],
+    seg: usize,
+) -> Result<(), DecompressLiteralsError> {
+    let table = huff_table.table_entries_u16();
+    let [j1, j2, j3] = jumps;
+
+    let s0 = &source[..j1];
+    let s1 = &source[j1..j2];
+    let s2 = &source[j2..j3];
+    let s3 = &source[j3..];
+
+    let mut c0 = init_stream_pad(s0)?;
+    let mut c1 = init_stream_pad(s1)?;
+    let mut c2 = init_stream_pad(s2)?;
+    let mut c3 = init_stream_pad(s3)?;
+
+    let (out0, rest) = out.split_at_mut(seg);
+    let (out1, rest) = rest.split_at_mut(seg);
+    let (out2, out3) = rest.split_at_mut(seg);
+
+    let mut r0 = s0;
+    let mut r1 = s1;
+    let mut r2 = s2;
+    let mut r3 = s3;
+
+    let n5 = out3.len() / 5;
+    let mut k = 0usize;
+
+    {
+        let (o0_all, _) = out0.as_chunks_mut::<5>();
+        let (o1_all, _) = out1.as_chunks_mut::<5>();
+        let (o2_all, _) = out2.as_chunks_mut::<5>();
+        let (o3_all, _) = out3.as_chunks_mut::<5>();
+        let o0 = &mut o0_all[..n5];
+        let o1 = &mut o1_all[..n5];
+        let o2 = &mut o2_all[..n5];
+        let o3 = &mut o3_all[..n5];
+
+        while k < n5 && r0.len() >= 15 && r1.len() >= 15 && r2.len() >= 15 && r3.len() >= 15 {
+            let l0 = r0.len() - (((c0 >> 3) & 7) as usize);
+            r0 = &r0[..l0];
+            let sh0 = c0 & 7;
+            let mut b0 = u64::from_le_bytes(r0[l0 - 8..l0].try_into().unwrap()) << sh0;
+
+            let l1 = r1.len() - (((c1 >> 3) & 7) as usize);
+            r1 = &r1[..l1];
+            let sh1 = c1 & 7;
+            let mut b1 = u64::from_le_bytes(r1[l1 - 8..l1].try_into().unwrap()) << sh1;
+
+            let l2 = r2.len() - (((c2 >> 3) & 7) as usize);
+            r2 = &r2[..l2];
+            let sh2 = c2 & 7;
+            let mut b2 = u64::from_le_bytes(r2[l2 - 8..l2].try_into().unwrap()) << sh2;
+
+            let l3 = r3.len() - (((c3 >> 3) & 7) as usize);
+            r3 = &r3[..l3];
+            let sh3 = c3 & 7;
+            let mut b3 = u64::from_le_bytes(r3[l3 - 8..l3].try_into().unwrap()) << sh3;
+
+            let mut n_pack: u32 =
+                (sh0 as u32) | ((sh1 as u32) << 8) | ((sh2 as u32) << 16) | ((sh3 as u32) << 24);
+
+            let d0 = &mut o0[k];
+            let d1 = &mut o1[k];
+            let d2 = &mut o2[k];
+            let d3 = &mut o3[k];
+
+            macro_rules! x1_step {
+                ($b:ident, $d:ident, $idx:literal, $shift:expr, shift) => {{
+                    let e = table[($b >> 53) as usize];
+                    $b <<= e as u8;
+                    n_pack = n_pack.wrapping_add(((e as u8) as u32) << $shift);
+                    $d[$idx] = (e >> 8) as u8;
+                }};
+                ($b:ident, $d:ident, $idx:literal, $shift:expr, last) => {{
+                    let e = table[($b >> 53) as usize];
+                    n_pack = n_pack.wrapping_add(((e as u8) as u32) << $shift);
+                    $d[$idx] = (e >> 8) as u8;
+                }};
+            }
+
+            x1_step!(b0, d0, 0, 0, shift);
+            x1_step!(b1, d1, 0, 8, shift);
+            x1_step!(b2, d2, 0, 16, shift);
+            x1_step!(b3, d3, 0, 24, shift);
+
+            x1_step!(b0, d0, 1, 0, shift);
+            x1_step!(b1, d1, 1, 8, shift);
+            x1_step!(b2, d2, 1, 16, shift);
+            x1_step!(b3, d3, 1, 24, shift);
+
+            x1_step!(b0, d0, 2, 0, shift);
+            x1_step!(b1, d1, 2, 8, shift);
+            x1_step!(b2, d2, 2, 16, shift);
+            x1_step!(b3, d3, 2, 24, shift);
+
+            x1_step!(b0, d0, 3, 0, shift);
+            x1_step!(b1, d1, 3, 8, shift);
+            x1_step!(b2, d2, 3, 16, shift);
+            x1_step!(b3, d3, 3, 24, shift);
+
+            x1_step!(b0, d0, 4, 0, last);
+            x1_step!(b1, d1, 4, 8, last);
+            x1_step!(b2, d2, 4, 16, last);
+            x1_step!(b3, d3, 4, 24, last);
+
+            c0 = n_pack as u8;
+            c1 = (n_pack >> 8) as u8;
+            c2 = (n_pack >> 16) as u8;
+            c3 = (n_pack >> 24) as u8;
+            k += 1;
+        }
+    }
+
+    let p = k * 5;
+    let rem0 = (r0.len() * 8) as isize - c0 as isize;
+    let rem1 = (r1.len() * 8) as isize - c1 as isize;
+    let rem2 = (r2.len() * 8) as isize - c2 as isize;
+    let rem3 = (r3.len() * 8) as isize - c3 as isize;
+
+    finish_stream_tail(s0, table, rem0, out0, p)?;
+    finish_stream_tail(s1, table, rem1, out1, p)?;
+    finish_stream_tail(s2, table, rem2, out2, p)?;
+    finish_stream_tail(s3, table, rem3, out3, p)?;
+    Ok(())
+}
+
+/// Decode 5 symbols from a single stream directly into `dst: &mut [u8; 5]`.
+#[inline(always)]
+fn decode_5syms_into(rem: &mut &[u8], c: &mut u8, table: &[u16; 2048], dst: &mut [u8; 5]) {
+    let adv = ((*c >> 3) & 7) as usize;
+    let new_len = rem.len() - adv;
+    *rem = &rem[..new_len];
+    let shift_in = *c & 7;
+    let chunk: &[u8; 8] = rem[new_len - 8..new_len].try_into().unwrap();
+    let mut b = u64::from_le_bytes(*chunk) << shift_in;
+
+    let e0 = table[(b >> 53) as usize];
+    b <<= e0 as u8;
+    dst[0] = (e0 >> 8) as u8;
+
+    let e1 = table[(b >> 53) as usize];
+    b <<= e1 as u8;
+    dst[1] = (e1 >> 8) as u8;
+
+    let e2 = table[(b >> 53) as usize];
+    b <<= e2 as u8;
+    dst[2] = (e2 >> 8) as u8;
+
+    let e3 = table[(b >> 53) as usize];
+    b <<= e3 as u8;
+    dst[3] = (e3 >> 8) as u8;
+
+    let e4 = table[(b >> 53) as usize];
+    dst[4] = (e4 >> 8) as u8;
+
+    *c = shift_in
+        .wrapping_add(e0 as u8)
+        .wrapping_add(e1 as u8)
+        .wrapping_add(e2 as u8)
+        .wrapping_add(e3 as u8)
+        .wrapping_add(e4 as u8);
 }
 
 /// Decode a single Huffman stream directly into `out`.
@@ -421,39 +659,22 @@ fn decode_huffman_1stream(
     huff_table: &HuffmanTable,
     out: &mut [u8],
 ) -> Result<(), DecompressLiteralsError> {
-    let table = huff_table.table_entries();
-    let max_bits = huff_table.max_num_bits;
-    let shift = 64 - max_bits;
-    let (mut idx, mut c, total_bits) = init_stream_bits(stream)?;
-    let mut p = 0usize;
+    let table = huff_table.table_entries_u16();
+    let mut c = init_stream_pad(stream)?;
+    let mut rem = stream;
 
-    if stream.len() >= 8 {
-        while p + 4 <= out.len() && idx >= 7 {
-            let adv = (c >> 3) as usize;
-            idx -= adv;
-            c &= 7;
-            let mut b = load_u64_le(stream, idx) << c;
-
-            let e0 = table[(b >> shift) as usize & 2047];
-            out[p] = e0.symbol;
-            b <<= e0.num_bits;
-            let e1 = table[(b >> shift) as usize & 2047];
-            out[p + 1] = e1.symbol;
-            b <<= e1.num_bits;
-            let e2 = table[(b >> shift) as usize & 2047];
-            out[p + 2] = e2.symbol;
-            b <<= e2.num_bits;
-            let e3 = table[(b >> shift) as usize & 2047];
-            out[p + 3] = e3.symbol;
-            c += e0.num_bits + e1.num_bits + e2.num_bits + e3.num_bits;
-            p += 4;
+    let n5 = out.len() / 5;
+    let mut k = 0usize;
+    {
+        let (chunks, _) = out.as_chunks_mut::<5>();
+        let chunks = &mut chunks[..n5];
+        while k < n5 && rem.len() >= 15 {
+            decode_5syms_into(&mut rem, &mut c, table, &mut chunks[k]);
+            k += 1;
         }
     }
 
-    let rem = if stream.len() >= 8 {
-        idx as isize * 8 + (64 - c as isize)
-    } else {
-        total_bits
-    };
-    finish_stream_tail(stream, table, shift, rem, out, p)
+    let p = k * 5;
+    let bits_rem = (rem.len() * 8) as isize - c as isize;
+    finish_stream_tail(stream, table, bits_rem, out, p)
 }

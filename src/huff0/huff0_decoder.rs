@@ -14,6 +14,12 @@ pub(crate) const MAX_MAX_NUM_BITS: u8 = 11;
 const TABLE_SIZE: usize = 1 << MAX_MAX_NUM_BITS;
 #[allow(dead_code)]
 const TABLE_MASK: usize = TABLE_SIZE - 1;
+/// 12-bit double-symbol (X2) table size (`4096` entries = 16 KiB): captures
+/// `6 + 6 = 12`, `5 + 7 = 12`, and `4 + 8 = 12` symbol pairs that an 11-bit X2
+/// table misses.
+pub(crate) const X2_TABLE_BITS: u8 = 12;
+pub(crate) const X2_TABLE_SIZE: usize = 1 << X2_TABLE_BITS;
+const X2_TABLE_MASK: usize = X2_TABLE_SIZE - 1;
 
 #[allow(dead_code)]
 pub struct HuffmanDecoder<'table> {
@@ -21,12 +27,14 @@ pub struct HuffmanDecoder<'table> {
     /// `&[Entry; TABLE_SIZE]` once at construction proves to LLVM that
     /// all `& TABLE_MASK` indices are in-bounds, eliminating bounds checks
     /// from the entire decode hot path.
-    decode: &'table [Entry; TABLE_SIZE],
+    decode: &'table [u16; TABLE_SIZE],
     /// State is used to index into the table. Width = `max_num_bits`.
     pub state: u64,
     /// Mask for the state register: `(1 << max_num_bits) - 1`.
     /// Cached here to avoid recomputing from the table on every transition.
     state_mask: u64,
+    /// Shift to align `max_num_bits`-wide state to the 11-bit scaled table.
+    pad_shift: u8,
     /// The actual maximum code length from the Huffman table.
     max_num_bits: u8,
 }
@@ -38,13 +46,10 @@ impl<'t> HuffmanDecoder<'t> {
     /// Converts the Vec-backed decode table to a fixed-size array reference,
     /// proving to LLVM that all TABLE_MASK-masked indices are in-bounds.
     pub fn new(table: &'t HuffmanTable) -> HuffmanDecoder<'t> {
-        let decode: &[Entry; TABLE_SIZE] = table
-            .decode
-            .as_slice()
-            .try_into()
-            .expect("decode table must be TABLE_SIZE entries");
+        let decode: &[u16; TABLE_SIZE] = table.table_entries_u16();
         HuffmanDecoder {
             state_mask: (1u64 << table.max_num_bits) - 1,
+            pad_shift: MAX_MAX_NUM_BITS - table.max_num_bits,
             max_num_bits: table.max_num_bits,
             decode,
             state: 0,
@@ -55,9 +60,7 @@ impl<'t> HuffmanDecoder<'t> {
     /// decoded literal.
     #[inline(always)]
     pub fn decode_symbol(&self) -> u8 {
-        // TABLE_MASK is compile-time 2047, decode is [Entry; 2048].
-        // LLVM proves `state & 2047 < 2048` → zero bounds checks.
-        self.decode[self.state as usize & TABLE_MASK].symbol
+        (self.decode[((self.state as usize) << self.pad_shift) & TABLE_MASK] >> 8) as u8
     }
 
     /// Initialize internal state and prepare to decode data. Then, `decode_symbol` can be called
@@ -74,8 +77,8 @@ impl<'t> HuffmanDecoder<'t> {
     /// to read from the new position.
     #[inline(always)]
     pub fn next_state(&mut self, br: &mut BitReaderReversed<'_>) -> u8 {
-        let entry = self.decode[self.state as usize & TABLE_MASK];
-        let num_bits = entry.num_bits;
+        let entry = self.decode[((self.state as usize) << self.pad_shift) & TABLE_MASK];
+        let num_bits = entry as u8;
         let new_bits = br.get_bits(num_bits);
         self.state = ((self.state << num_bits) & self.state_mask) | new_bits;
         num_bits
@@ -86,9 +89,9 @@ impl<'t> HuffmanDecoder<'t> {
     /// Returns the decoded symbol.
     #[inline(always)]
     pub fn decode_and_advance_unchecked(&mut self, br: &mut BitReaderReversed<'_>) -> u8 {
-        let entry = self.decode[self.state as usize & TABLE_MASK];
-        let sym = entry.symbol;
-        let n = entry.num_bits;
+        let entry = self.decode[((self.state as usize) << self.pad_shift) & TABLE_MASK];
+        let sym = (entry >> 8) as u8;
+        let n = entry as u8;
         let new_bits = br.peek_and_advance(n);
         self.state = ((self.state << n) & self.state_mask) | new_bits;
         sym
@@ -97,7 +100,22 @@ impl<'t> HuffmanDecoder<'t> {
 
 /// A Huffman decoding table contains a list of Huffman prefix codes and their associated values
 pub struct HuffmanTable {
-    decode: Vec<Entry>,
+    /// 2048-entry table scaled to full 11-bit width (`MAX_MAX_NUM_BITS`).
+    /// Each packed `u16` stores `num_bits` in bits 0..8 and `symbol` in bits 8..16,
+    /// so `b <<= entry as u8` compiles directly to `shlx` with zero shift/mask on
+    /// the critical dependency chain, and `(bits >> 53)` indexes with zero bounds checks.
+    decode: Vec<u16>,
+    /// Lazily-built 4096-entry (12-bit) double-symbol (X2) table for 4-stream decoding.
+    /// Packed `u32`: bits 0..8 = `total_bits` (1..=12), bits 8..16 = `sym0`,
+    /// bits 16..24 = `sym1`, bit 31 = `1` if two symbols fit in 12 bits (`0` if one).
+    decode_x2: Vec<u32>,
+    x2_ready: bool,
+    /// True when at least 25% of the 12-bit table slots can decode 2 symbols at once,
+    /// so building `decode_x2` pays off on large (>= 4 KiB) 4-stream literal blocks.
+    x2_profitable: bool,
+    /// Minimum code length in this Huffman table (1..=11), used to skip single-symbol
+    /// prefix ranges when building `decode_x2`.
+    min_num_bits: u8,
     /// The weight of a symbol is the number of occurences in a table.
     /// This value is used in constructing a binary tree referred to as
     /// a Huffman tree. Once this tree is constructed, it can be used to build the
@@ -120,6 +138,10 @@ impl HuffmanTable {
     pub fn new() -> HuffmanTable {
         HuffmanTable {
             decode: Vec::new(),
+            decode_x2: Vec::new(),
+            x2_ready: false,
+            x2_profitable: false,
+            min_num_bits: 0,
 
             weights: Vec::with_capacity(256),
             max_num_bits: 0,
@@ -130,20 +152,91 @@ impl HuffmanTable {
         }
     }
 
-    /// Return the fixed-size `TABLE_SIZE` (2048-entry) decode table slice.
+    /// Return the fixed-size `TABLE_SIZE` (2048-entry) packed `u16` decode table slice
+    /// scaled to 11 bits (`entry = num_bits | (symbol << 8)`).
     #[inline(always)]
-    pub(crate) fn table_entries(&self) -> &[Entry; TABLE_SIZE] {
+    pub(crate) fn table_entries_u16(&self) -> &[u16; TABLE_SIZE] {
         self.decode
             .as_slice()
             .try_into()
             .expect("decode table must be TABLE_SIZE entries")
     }
 
+    /// Whether the 12-bit double-symbol (X2) table is worthwhile for this Huffman tree.
+    #[inline(always)]
+    pub(crate) fn is_x2_profitable(&self) -> bool {
+        self.x2_profitable
+    }
+
+    /// Ensure the 4096-entry (12-bit) double-symbol (X2) decode table is built from
+    /// `decode`, returning references to both `(x1, x2)` tables. Built lazily on first
+    /// large 4-stream block and reused across `Treeless` blocks.
+    pub(crate) fn ensure_tables_x1_x2(&mut self) -> (&[u16; TABLE_SIZE], &[u32; X2_TABLE_SIZE]) {
+        if !self.x2_ready {
+            self.build_x2_table();
+        }
+        let x1: &[u16; TABLE_SIZE] = self
+            .decode
+            .as_slice()
+            .try_into()
+            .expect("decode table must be TABLE_SIZE entries");
+        let x2: &[u32; X2_TABLE_SIZE] = self
+            .decode_x2
+            .as_slice()
+            .try_into()
+            .expect("x2 decode table must be X2_TABLE_SIZE entries");
+        (x1, x2)
+    }
+
+    fn build_x2_table(&mut self) {
+        if self.decode_x2.len() < X2_TABLE_SIZE {
+            self.decode_x2.resize(X2_TABLE_SIZE, 0);
+        }
+        let x1: &[u16; TABLE_SIZE] = self
+            .decode
+            .as_slice()
+            .try_into()
+            .expect("decode table must be TABLE_SIZE entries");
+        let x2: &mut [u32; X2_TABLE_SIZE] = self
+            .decode_x2
+            .as_mut_slice()
+            .try_into()
+            .expect("x2 decode table must be X2_TABLE_SIZE entries");
+        let max_first_for_pair = X2_TABLE_BITS.saturating_sub(self.min_num_bits);
+        // Canonical Huffman orders longest codes first, so indices at the start
+        // with `b0 > max_first_for_pair` can never fit a second symbol; skip the
+        // second lookup for all of them.
+        for (idx, dst) in x2.iter_mut().enumerate() {
+            let e0 = x1[idx >> 1];
+            let b0 = e0 as u8;
+            let one = e0 as u32;
+            if b0 > max_first_for_pair {
+                *dst = one;
+            } else {
+                // Remaining `12 - b0` bits aligned to the top of the 11-bit `x1` index.
+                let rem_idx = (idx << ((b0 - 1) as usize)) & TABLE_MASK;
+                let e1 = x1[rem_idx];
+                let tot = b0 + (e1 as u8);
+                let two = (tot as u32)
+                    | ((e0 as u32) & 0xFF00)
+                    | (((e1 >> 8) as u32) << 16)
+                    | (1u32 << 31);
+                *dst = if tot <= X2_TABLE_BITS { two } else { one };
+            }
+        }
+        let _ = X2_TABLE_MASK;
+        self.x2_ready = true;
+    }
+
     /// Completely empty the table then repopulate as a replica
     /// of `other`.
     pub fn reinit_from(&mut self, other: &Self) {
         self.reset();
+        self.decode.clear();
         self.decode.extend_from_slice(&other.decode);
+        self.x2_ready = false;
+        self.x2_profitable = other.x2_profitable;
+        self.min_num_bits = other.min_num_bits;
         self.weights.extend_from_slice(&other.weights);
         self.max_num_bits = other.max_num_bits;
         self.bits.extend_from_slice(&other.bits);
@@ -151,9 +244,11 @@ impl HuffmanTable {
         self.fse_table.reinit_from(&other.fse_table);
     }
 
-    /// Completely empty the table of all data.
+    /// Completely empty the table of all data, keeping backing allocations warm.
     pub fn reset(&mut self) {
-        self.decode.clear();
+        self.x2_ready = false;
+        self.x2_profitable = false;
+        self.min_num_bits = 0;
         self.weights.clear();
         self.max_num_bits = 0;
         self.bits.clear();
@@ -166,8 +261,7 @@ impl HuffmanTable {
     ///
     /// Returns the number of bytes read.
     pub fn build_decoder(&mut self, source: &[u8]) -> Result<u32, HuffmanTableError> {
-        self.decode.clear();
-
+        self.x2_ready = false;
         let bytes_used = self.read_weights(source)?;
         self.build_table_from_weights()?;
         Ok(bytes_used)
@@ -346,15 +440,17 @@ impl HuffmanTable {
     fn build_table_from_weights(&mut self) -> Result<(), HuffmanTableError> {
         use HuffmanTableError as err;
 
-        self.bits.clear();
-        self.bits.resize(self.weights.len() + 1, 0);
+        let num_weights = self.weights.len();
+        if num_weights >= 256 {
+            return Err(err::TooManyWeights { got: num_weights });
+        }
 
         let mut weight_sum: u32 = 0;
-        for w in &self.weights {
-            if *w > MAX_MAX_NUM_BITS {
-                return Err(err::WeightBiggerThanMaxNumBits { got: *w });
+        for &w in &self.weights {
+            if w > MAX_MAX_NUM_BITS {
+                return Err(err::WeightBiggerThanMaxNumBits { got: w });
             }
-            weight_sum += if *w > 0 { 1_u32 << (*w - 1) } else { 0 };
+            weight_sum += if w > 0 { 1_u32 << (w - 1) } else { 0 };
         }
 
         if weight_sum == 0 {
@@ -362,79 +458,83 @@ impl HuffmanTable {
         }
 
         let max_bits = highest_bit_set(weight_sum) as u8;
-        let left_over = (1 << max_bits) - weight_sum;
+        let left_over = (1u32 << max_bits) - weight_sum;
 
-        //left_over must be power of two
+        // left_over must be power of two
         if !left_over.is_power_of_two() {
             return Err(err::LeftoverIsNotAPowerOf2 { got: left_over });
         }
 
         let last_weight = highest_bit_set(left_over) as u8;
-
-        for symbol in 0..self.weights.len() {
-            let bits = if self.weights[symbol] > 0 {
-                max_bits + 1 - self.weights[symbol]
-            } else {
-                0
-            };
-            self.bits[symbol] = bits;
-        }
-
-        self.bits[self.weights.len()] = max_bits + 1 - last_weight;
-        self.max_num_bits = max_bits;
-
         if max_bits > MAX_MAX_NUM_BITS {
             return Err(err::MaxBitsTooHigh { got: max_bits });
         }
 
-        self.bit_ranks.clear();
-        self.bit_ranks.resize((max_bits + 1) as usize, 0);
-        for num_bits in &self.bits {
-            self.bit_ranks[(*num_bits) as usize] += 1;
+        self.max_num_bits = max_bits;
+
+        let num_symbols = num_weights + 1;
+        let mut bits = [0u8; 256];
+        let mut bit_ranks = [0u32; 12];
+        let max_bits_plus_1 = max_bits + 1;
+
+        for (symbol, &w) in self.weights.iter().enumerate() {
+            let b = if w > 0 { max_bits_plus_1 - w } else { 0 };
+            bits[symbol] = b;
+            bit_ranks[b as usize] += 1;
+        }
+        let last_bits = max_bits_plus_1 - last_weight;
+        bits[num_weights] = last_bits;
+        bit_ranks[last_bits as usize] += 1;
+
+        // Compute `min_num_bits` and whether >= 25% of 12-bit table slots can hold
+        // a 2-symbol pair (so lazy X2 table build pays off).
+        let mut min_b = max_bits;
+        for b in 1..=max_bits {
+            if bit_ranks[b as usize] > 0 {
+                min_b = b;
+                break;
+            }
+        }
+        self.min_num_bits = min_b;
+        // X2 only pays off when a large share of the probability mass has short
+        // codes (<= 6 bits) so consecutive pairs frequently fit within 12 bits.
+        let mut short_mass = 0u32;
+        let cap = 6u8.min(max_bits);
+        for b in 1..=cap {
+            short_mass += bit_ranks[b as usize] << (X2_TABLE_BITS - b);
+        }
+        self.x2_profitable = short_mass >= (X2_TABLE_SIZE as u32 / 2);
+
+        // Ensure TABLE_SIZE (2048) backing entries exist once. Fill the full 11-bit
+        // table (2048 entries) regardless of `max_bits` so the decoder can always
+        // index with compile-time constant `bits >> 53` (zero shift register, zero mask).
+        if self.decode.len() < TABLE_SIZE {
+            self.decode.resize(TABLE_SIZE, 0);
         }
 
-        // Always allocate TABLE_SIZE entries so the mask is a compile-time
-        // constant. Only the first `1 << max_bits` entries are meaningful;
-        // the rest are padding (zeroed symbol/num_bits).
-        self.decode.resize(
-            TABLE_SIZE,
-            Entry {
-                symbol: 0,
-                num_bits: 0,
-            },
-        );
-
-        //starting codes for each rank
-        self.rank_indexes.clear();
-        self.rank_indexes.resize((max_bits + 1) as usize, 0);
-
-        self.rank_indexes[max_bits as usize] = 0;
-        for bits in (1..self.rank_indexes.len() as u8).rev() {
-            self.rank_indexes[bits as usize - 1] = self.rank_indexes[bits as usize]
-                + self.bit_ranks[bits as usize] as usize * (1 << (max_bits - bits));
+        // Starting codes for each rank, scaled directly to 11-bit table positions.
+        let mut rank_indexes = [0usize; 12];
+        rank_indexes[max_bits as usize] = 0;
+        for b in (1..=max_bits).rev() {
+            rank_indexes[b as usize - 1] = rank_indexes[b as usize]
+                + (bit_ranks[b as usize] as usize) * (1usize << (MAX_MAX_NUM_BITS - b));
         }
 
-        // rank_indexes[0] should equal `1 << max_bits`, not TABLE_SIZE
         assert!(
-            self.rank_indexes[0] == 1 << max_bits,
+            rank_indexes[0] == TABLE_SIZE,
             "rank_idx[0]: {} should be: {}",
-            self.rank_indexes[0],
-            1 << max_bits
+            rank_indexes[0],
+            TABLE_SIZE
         );
 
-        for symbol in 0..self.bits.len() {
-            let bits_for_symbol = self.bits[symbol];
+        let decode = &mut self.decode[..TABLE_SIZE];
+        for (symbol, &bits_for_symbol) in bits[..num_symbols].iter().enumerate() {
             if bits_for_symbol != 0 {
-                // allocate code for the symbol and set in the table
-                // a code ignores all max_bits - bits[symbol] bits, so it gets
-                // a range that spans all of those in the decoding table
-                let base_idx = self.rank_indexes[bits_for_symbol as usize];
-                let len = 1 << (max_bits - bits_for_symbol);
-                self.rank_indexes[bits_for_symbol as usize] += len;
-                for idx in 0..len {
-                    self.decode[base_idx + idx].symbol = symbol as u8;
-                    self.decode[base_idx + idx].num_bits = bits_for_symbol;
-                }
+                let base_idx = rank_indexes[bits_for_symbol as usize];
+                let len = 1usize << (MAX_MAX_NUM_BITS - bits_for_symbol);
+                rank_indexes[bits_for_symbol as usize] = base_idx + len;
+                let packed = (bits_for_symbol as u16) | ((symbol as u16) << 8);
+                decode[base_idx..base_idx + len].fill(packed);
             }
         }
 
@@ -450,7 +550,9 @@ impl Default for HuffmanTable {
 
 /// A single entry in the table contains the decoded symbol/literal and the
 /// size of the prefix code.
+#[allow(dead_code)]
 #[derive(Copy, Clone, Debug)]
+#[repr(C, align(2))]
 pub struct Entry {
     /// The byte that the prefix code replaces during encoding.
     pub(crate) symbol: u8,
