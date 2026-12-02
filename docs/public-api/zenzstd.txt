@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenzstd.txt 557 lines (supported surface) | zenzstd.features.txt 128 added (features: dict_builder,fuzz_exports,hash,simd,std,unsafe-compress,unsafe-decompress) | zenzstd.internal.txt 24 lines (24 hidden + 0 excluded-feature)
+# files: zenzstd.txt 563 lines (supported surface) | zenzstd.features.txt 128 added (features: dict_builder,fuzz_exports,hash,simd,std,unsafe-compress,unsafe-decompress) | zenzstd.internal.txt 24 lines (24 hidden + 0 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
@@ -15,7 +15,7 @@
 #   pub types (struct/enum/trait/alias)        48
 #   pub consts/statics                          7
 #   free functions                             21
-#   inherent methods                          159
+#   inherent methods                          165
 #   struct fields                             101
 #   enum variants                             152
 #   re-exports                                 11
@@ -24,7 +24,7 @@
 #   auto-trait exceptions                      10
 #
 # per-module pub lines:
-#   (root)                           81
+#   (root)                           87
 #   decoding                        257
 #   dict                             26
 #   encoding                        126
@@ -32,7 +32,7 @@
 #   io_std                            4
 #   stream                           11
 
-## items (506 lines)
+## items (512 lines)
 
 pub mod zenzstd
 pub use Stop
@@ -512,15 +512,21 @@ pub fn Compressor::compress(&mut self, &[u8], &mut [u8], impl enough::Stop) -> c
 pub fn Compressor::compress_bound(usize) -> usize
 pub fn Compressor::compress_into(&mut self, &[u8], &mut alloc::vec::Vec<u8>, impl enough::Stop) -> core::result::Result<usize, CompressError>
 pub fn Compressor::compress_to_vec(&mut self, &[u8], impl enough::Stop) -> core::result::Result<alloc::vec::Vec<u8>, CompressError>
+pub fn Compressor::ldm(&self) -> bool
 pub fn Compressor::level(&self) -> encoding::CompressionLevel
 pub fn Compressor::new(encoding::CompressionLevel) -> Self
 pub fn Compressor::set_checksum(&mut self, bool) -> &mut Self
 pub fn Compressor::set_dictionary(&mut self, encoding::EncoderDictionary) -> &mut Self
+pub fn Compressor::set_ldm(&mut self, bool) -> &mut Self
 pub fn Compressor::set_level(&mut self, encoding::CompressionLevel) -> &mut Self
+pub fn Compressor::set_window_log(&mut self, core::option::Option<u32>) -> &mut Self
+pub fn Compressor::window_log(&self) -> core::option::Option<u32>
 pub fn Compressor::with_checksum(self, bool) -> Self
 pub fn Compressor::with_dictionary(self, encoding::EncoderDictionary) -> Self
 pub fn Compressor::with_formatted_dictionary(self, &[u8]) -> core::result::Result<Self, CompressError>
+pub fn Compressor::with_ldm(self, bool) -> Self
 pub fn Compressor::with_level(self, encoding::CompressionLevel) -> Self
+pub fn Compressor::with_window_log(self, core::option::Option<u32>) -> Self
 #[non_exhaustive] pub struct DecompressOutcome
 pub fn DecompressOutcome::input_consumed(&self) -> usize
 pub fn DecompressOutcome::output_written(&self) -> usize

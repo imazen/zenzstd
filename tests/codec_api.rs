@@ -373,3 +373,138 @@ fn generational_compressor_reuse_across_sizes_levels_and_rle_blocks() {
         }
     }
 }
+
+#[test]
+fn ldm_compresses_distant_duplicates_and_interops_with_c() {
+    // Construct a ~6.2 MiB payload containing two identical 64 KiB pseudo-random
+    // chunks separated by 6 MiB of incompressible noise (3x beyond L3's 2 MiB window).
+    let mut chunk = Vec::with_capacity(64 * 1024);
+    let mut s = 0x517c_c1b7_2722_0a95u64;
+    for _ in 0..(64 * 1024) {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        chunk.push((s >> 33) as u8);
+    }
+
+    let gap_len = 6 * 1024 * 1024 + 17; // intentionally unaligned
+    let mut data = Vec::with_capacity(chunk.len() * 2 + gap_len);
+    data.extend_from_slice(&chunk);
+    for i in 0..gap_len {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add((i as u64) ^ 0x9e37_79b9);
+        data.push((s >> 33) as u8);
+    }
+    data.extend_from_slice(&chunk);
+
+    let mut plain = Compressor::new(CompressionLevel::Default);
+    assert!(!plain.ldm());
+    let plain_comp = plain.compress_to_vec(&data, Unstoppable).unwrap();
+
+    let mut ldm_comp = Compressor::new(CompressionLevel::Default)
+        .with_ldm(true)
+        .with_checksum(true);
+    assert!(ldm_comp.ldm());
+    let with_ldm = ldm_comp.compress_to_vec(&data, Unstoppable).unwrap();
+
+    // LDM must match the full 64 KiB duplicate across the 6 MiB gap, saving > 60 KiB.
+    assert!(
+        with_ldm.len() + 60 * 1024 < plain_comp.len(),
+        "expected LDM to save >60 KiB across 6 MiB gap: plain={} ldm={}",
+        plain_comp.len(),
+        with_ldm.len()
+    );
+
+    let mut dec = Decompressor::new();
+    assert_eq!(dec.decompress_to_vec(&with_ldm, Unstoppable).unwrap(), data);
+    assert_eq!(zstd::stream::decode_all(with_ldm.as_slice()).unwrap(), data);
+
+    // Reuse the same LDM compressor across multiple levels (including fast, lazy, BT)
+    // and varying window_log overrides (both narrower and wider than default).
+    let mut smaller = Vec::with_capacity(600 * 1024);
+    smaller.extend_from_slice(&chunk[..16 * 1024]);
+    smaller.extend(core::iter::repeat_n(0xCCu8, 128 * 1024)); // RLE block in middle
+    smaller.extend_from_slice(&data[64 * 1024..64 * 1024 + 300 * 1024]);
+    smaller.extend_from_slice(&chunk[..16 * 1024]);
+
+    for level in [
+        CompressionLevel::fast(5),
+        CompressionLevel::Level(1),
+        CompressionLevel::Level(3),
+        CompressionLevel::Level(7),
+        CompressionLevel::Level(11),
+        CompressionLevel::Level(14),
+    ] {
+        ldm_comp.set_level(level).set_window_log(None);
+        let c = ldm_comp.compress_to_vec(&smaller, Unstoppable).unwrap();
+        assert_eq!(
+            dec.decompress_to_vec(&c, Unstoppable).unwrap(),
+            smaller,
+            "zen LDM decode failed at {level:?}"
+        );
+        assert_eq!(
+            zstd::stream::decode_all(c.as_slice()).unwrap(),
+            smaller,
+            "C LDM decode failed at {level:?}"
+        );
+    }
+
+    // Explicit narrow window_log (16 = 64 KiB and 10 = 1 KiB < payload len) must
+    // obey RFC 8878 Block_Maximum_Size = min(Window_Size, 128 KiB) for both decoders.
+    for wl in [16u32, 10] {
+        ldm_comp
+            .set_level(CompressionLevel::Default)
+            .set_window_log(Some(wl));
+        assert_eq!(ldm_comp.window_log(), Some(wl));
+        let narrow = ldm_comp.compress_to_vec(&smaller, Unstoppable).unwrap();
+        assert_eq!(
+            dec.decompress_to_vec(&narrow, Unstoppable).unwrap(),
+            smaller,
+            "zen narrow decode failed at window_log={wl}"
+        );
+        assert_eq!(
+            zstd::stream::decode_all(narrow.as_slice()).unwrap(),
+            smaller,
+            "C narrow decode failed at window_log={wl}"
+        );
+    }
+}
+
+#[test]
+fn ldm_wide_20mib_offset_exercises_large_offset_codes_and_c_interop() {
+    // 20 MiB gap + 32 KiB duplicate exercises offset codes >= 24 (total seq bits > 56).
+    let mut block = Vec::with_capacity(32 * 1024);
+    let mut s = 0xa076_1d64_78bd_642fu64;
+    for _ in 0..(32 * 1024) {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        block.push((s >> 33) as u8);
+    }
+    let gap = 20 * 1024 * 1024 + 5;
+    let mut data = vec![0x5Au8; gap + block.len() * 2];
+    data[..block.len()].copy_from_slice(&block);
+    let tail_off = block.len() + gap;
+    data[tail_off..tail_off + block.len()].copy_from_slice(&block);
+
+    let mut comp = Compressor::new(CompressionLevel::fast(5))
+        .with_ldm(true)
+        .with_window_log(Some(25)) // 32 MiB window
+        .with_checksum(true);
+    let compressed = comp.compress_to_vec(&data, Unstoppable).unwrap();
+    // 20 MiB of RLE + 32 KiB first copy + ~few bytes second copy => well under 40 KiB total!
+    assert!(
+        compressed.len() < 40 * 1024,
+        "expected 20 MiB RLE + 32 KiB distant duplicate to compress under 40 KiB, got {}",
+        compressed.len()
+    );
+
+    let mut dec = Decompressor::new();
+    assert_eq!(
+        dec.decompress_to_vec(&compressed, Unstoppable).unwrap(),
+        data
+    );
+    assert_eq!(
+        zstd::stream::decode_all(compressed.as_slice()).unwrap(),
+        data
+    );
+}

@@ -728,6 +728,11 @@ impl MatchState {
         &self.rep_offsets
     }
 
+    /// Mutable access to the repeat offsets (used by LDM sequence merging).
+    pub(crate) fn rep_offsets_mut(&mut self) -> &mut [u32; 3] {
+        &mut self.rep_offsets
+    }
+
     /// Get the current window content (up to `window_size` most recent bytes).
     pub fn window(&self) -> &[u8] {
         let start = self.history.len().saturating_sub(self.window_size);

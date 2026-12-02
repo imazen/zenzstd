@@ -136,50 +136,94 @@ fn compress_fast_core<const MML: u32>(
         return (lit_pos, rep.rep);
     }
 
+    // Immediate rep[1] check on block entry (when dict/history exists at `pos == anchor`).
+    while pos == anchor && pos < end {
+        let rep2 = rep.rep[1] as usize;
+        if rep2 == 0 || rep2 > pos || rep2 > window_size {
+            break;
+        }
+        let rp = pos - rep2;
+        let vp = read_u64_le(src, pos);
+        if (vp as u32) != read_u32_le(src, rp) {
+            break;
+        }
+        let rml = 4 + count_match_u64_inline(&src[pos + 4..], &src[rp + 4..]);
+        let hr = fast_hash_val::<MML>(vp, hash_log) & ht_mask;
+        htable[hr] = buf_base + pos as u32;
+        rep.rep.swap(0, 1);
+        sequences.push(SequenceOut {
+            off_base: 1,
+            lit_len: 0,
+            match_len: rml as u32,
+        });
+        pos += rml;
+        anchor = pos;
+    }
+
     'outer: while pos < end {
         let v = read_u64_le(src, pos);
         let cur4 = v as u32;
         let cur_vpos = buf_base + pos as u32;
         let max_dist = pos.min(window_size) as u32;
 
-        // 1. Check repcode at current position (fast 4-byte pre-check first).
-        let at_anchor = pos == anchor;
-        let rep_off = if at_anchor {
-            rep.rep[1] as usize
-        } else {
-            rep.rep[0] as usize
-        };
-        if rep_off > 0 && rep_off <= pos && rep_off <= window_size {
-            let ref_pos = pos - rep_off;
-            if read_u32_le(src, ref_pos) == cur4 {
-                let mut m_pos = pos;
-                let mut r_pos = ref_pos;
-                let mut rml = 4 + count_match_u64_inline(&src[pos + 4..], &src[ref_pos + 4..]);
-                let min_pos = if at_anchor { anchor } else { anchor + 1 };
-                while m_pos > min_pos && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
-                    m_pos -= 1;
-                    r_pos -= 1;
-                    rml += 1;
+        // 1. Check rep[0] at `pos + 1` (always `> anchor`, matching libzstd's
+        //    `ZSTD_compressBlock_fast`; bytes `[pos+1..pos+5]` are already in `v >> 8`).
+        if pos + 1 < end {
+            let rep0 = rep.rep[0] as usize;
+            if rep0 > 0 && rep0 <= pos + 1 && rep0 <= window_size {
+                let ref_pos = pos + 1 - rep0;
+                if read_u32_le(src, ref_pos) == ((v >> 8) as u32) {
+                    let mut m_pos = pos + 1;
+                    let mut r_pos = ref_pos;
+                    let mut rml = 4 + count_match_u64_inline(&src[m_pos + 4..], &src[r_pos + 4..]);
+                    let min_pos = anchor + 1;
+                    while m_pos > min_pos && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
+                        m_pos -= 1;
+                        r_pos -= 1;
+                        rml += 1;
+                    }
+                    let h0 = fast_hash_val::<MML>(v, hash_log) & ht_mask;
+                    htable[h0] = cur_vpos;
+                    copy_lits_wild(src, anchor, m_pos, lit_out, &mut lit_pos);
+                    // `m_pos >= anchor + 1` so `lit_len >= 1`: rep[0] stays at front.
+                    sequences.push(SequenceOut {
+                        off_base: 1,
+                        lit_len: (m_pos - anchor) as u32,
+                        match_len: rml as u32,
+                    });
+                    let match_end = m_pos + rml;
+                    if step_size < 4 && match_end >= 2 && match_end - 2 < end {
+                        let p2 = match_end - 2;
+                        let h = fast_hash_val::<MML>(read_u64_le(src, p2), hash_log) & ht_mask;
+                        htable[h] = buf_base + p2 as u32;
+                    }
+                    pos = match_end;
+                    anchor = pos;
+                    // Immediate repcode loop (`rep[1]` when `lit_len == 0`).
+                    while pos < end {
+                        let rep2 = rep.rep[1] as usize;
+                        if rep2 == 0 || rep2 > pos || rep2 > window_size {
+                            break;
+                        }
+                        let r_pos = pos - rep2;
+                        let vp = read_u64_le(src, pos);
+                        if (vp as u32) != read_u32_le(src, r_pos) {
+                            break;
+                        }
+                        let rml = 4 + count_match_u64_inline(&src[pos + 4..], &src[r_pos + 4..]);
+                        let hr = fast_hash_val::<MML>(vp, hash_log) & ht_mask;
+                        htable[hr] = buf_base + pos as u32;
+                        rep.rep.swap(0, 1);
+                        sequences.push(SequenceOut {
+                            off_base: 1,
+                            lit_len: 0,
+                            match_len: rml as u32,
+                        });
+                        pos += rml;
+                        anchor = pos;
+                    }
+                    continue 'outer;
                 }
-                copy_lits_wild(src, anchor, m_pos, lit_out, &mut lit_pos);
-                let lit_len = (m_pos - anchor) as u32;
-                if lit_len == 0 {
-                    rep.rep.swap(0, 1);
-                }
-                sequences.push(SequenceOut {
-                    off_base: 1,
-                    lit_len,
-                    match_len: rml as u32,
-                });
-                let match_end = m_pos + rml;
-                if step_size < 4 && match_end < end {
-                    let p2 = match_end - 2;
-                    let h = fast_hash_val::<MML>(read_u64_le(src, p2), hash_log) & ht_mask;
-                    htable[h] = buf_base + p2 as u32;
-                }
-                pos = match_end;
-                anchor = pos;
-                continue 'outer;
             }
         }
 

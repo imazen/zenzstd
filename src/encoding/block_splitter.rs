@@ -75,8 +75,9 @@ impl Fingerprint {
     }
 
     /// Merge another fingerprint into this one (accumulate).
-    fn merge(&mut self, other: &Fingerprint) {
-        for i in 0..HASHTABLESIZE {
+    fn merge(&mut self, other: &Fingerprint, hash_log: u32) {
+        let table_size = 1usize << hash_log;
+        for i in 0..table_size {
             self.events[i] += other.events[i];
         }
         self.nb_events += other.nb_events;
@@ -163,8 +164,9 @@ fn split_params(level: u32) -> (usize, u32) {
 /// - btopt+ (L16-22) -> split level 4
 fn split_level_for_compression_level(level: i32) -> u32 {
     match level {
-        1..=2 => 0,
-        3..=4 => 1,
+        // Fast/DFast (L1-4) use fast stride-43, 8-bit fingerprinting matching
+        // C libzstd's `ZSTD_recordFingerprint_43` (~0.2% CPU, big mixed-data gains).
+        1..=4 => 0,
         5..=7 => 2,
         8..=15 => 3,
         16..=22 => 4,
@@ -199,7 +201,7 @@ fn find_split_point(data: &[u8], split_level: u32) -> usize {
         }
 
         // No split: merge current into past and reduce penalty
-        past.merge(&current);
+        past.merge(&current, hash_log);
         if penalty > 0 {
             penalty -= 1;
         }

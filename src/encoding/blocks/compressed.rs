@@ -5,7 +5,7 @@ use crate::{
     encoding::frame_compressor::CompressState,
     encoding::{Matcher, Sequence},
     fse::fse_encoder::{
-        FSETable, build_table_from_counts, build_table_from_probabilities, normalize_counts_into,
+        FSETable, build_table_from_probabilities, normalize_counts_into,
         table_description_bits_from_probs,
     },
     huff0::huff0_encoder,
@@ -112,6 +112,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
 #[allow(clippy::large_enum_variant)]
 enum FseTableMode<'a> {
     Predefined(&'a FSETable),
+    Rle(u8, FSETable),
     Encoded(FSETable),
     RepeateLast(&'a FSETable),
 }
@@ -120,6 +121,7 @@ impl FseTableMode<'_> {
     pub fn as_ref(&self) -> &FSETable {
         match self {
             Self::Predefined(t) => t,
+            Self::Rle(_, t) => t,
             Self::RepeateLast(t) => t,
             Self::Encoded(t) => t,
         }
@@ -129,7 +131,7 @@ impl FseTableMode<'_> {
     /// when `RepeateLast` keeps the existing `previous` table untouched (zero clone).
     fn into_owned_update(self) -> Option<Option<FSETable>> {
         match self {
-            Self::Encoded(table) => Some(Some(table)),
+            Self::Encoded(table) | Self::Rle(_, table) => Some(Some(table)),
             Self::RepeateLast(_) => None,
             Self::Predefined(_) => Some(None),
         }
@@ -165,10 +167,24 @@ fn choose_table_from_counts<'a>(
     counts_slice: &[usize],
     max_log: u8,
 ) -> FseTableMode<'a> {
-    // Check for single-symbol RLE case — always use encoded with avoid_0_numbit=true
-    let distinct = counts_slice.iter().filter(|&&c| c > 0).count();
+    // Single-symbol case: emit RFC 8878 RLE_Mode (1-byte header, 0 FSE bits/seq),
+    // or Repeat_Mode (0-byte header, 0 FSE bits/seq) if the previous table was
+    // already an RLE table for the exact same symbol!
+    let mut distinct = 0usize;
+    let mut single_sym = 0u8;
+    for (sym, &c) in counts_slice.iter().enumerate() {
+        if c > 0 {
+            distinct += 1;
+            single_sym = sym as u8;
+        }
+    }
     if distinct <= 1 {
-        return FseTableMode::Encoded(build_table_from_counts(counts_slice, max_log, true));
+        if let Some(prev) = previous {
+            if prev.acc_log() == 0 && prev.symbol_probability(single_sym) > 0 {
+                return FseTableMode::RepeateLast(prev);
+            }
+        }
+        return FseTableMode::Rle(single_sym, FSETable::new_rle(single_sym));
     }
 
     // Normalize probabilities on the stack first so we only pay for full
@@ -242,6 +258,14 @@ fn estimate_encoding_cost_from_probs(probs: &[i32], acc_log: u8, counts_slice: &
 /// we return usize::MAX (table cannot encode this data).
 fn estimate_encoding_cost_with_table(table: &FSETable, counts_slice: &[usize]) -> usize {
     let acc_log = table.acc_log();
+    if acc_log == 0 {
+        for (sym, &count) in counts_slice.iter().enumerate() {
+            if count > 0 && table.symbol_probability(sym as u8) == 0 {
+                return usize::MAX;
+            }
+        }
+        return 0;
+    }
     let mut cost_256: u64 = 0;
 
     for (sym, &count) in counts_slice.iter().enumerate() {
@@ -288,6 +312,7 @@ static INVERSE_PROBABILITY_LOG256: [u16; 256] = [
 fn encode_table(mode: &FseTableMode<'_>, writer: &mut BitWriter<&mut Vec<u8>>) {
     match mode {
         FseTableMode::Predefined(_) => {}
+        FseTableMode::Rle(sym, _) => writer.write_bits(*sym, 8),
         FseTableMode::RepeateLast(_) => {}
         FseTableMode::Encoded(table) => table.write_table(writer),
     }
@@ -301,6 +326,7 @@ fn encode_fse_table_modes(
     fn mode_to_bits(mode: &FseTableMode<'_>) -> u8 {
         match mode {
             FseTableMode::Predefined(_) => 0,
+            FseTableMode::Rle(_, _) => 1,
             FseTableMode::Encoded(_) => 2,
             FseTableMode::RepeateLast(_) => 3,
         }
@@ -1232,7 +1258,7 @@ fn compress_literals_with_scratch(
         return None;
     }
 
-    let single_stream = literals.len() < 128;
+    let single_stream = literals.len() < 256;
     let overhead_bits = if single_stream { 24 } else { 64 };
     let raw_budget_bits = literals.len() * 8;
 
@@ -1281,8 +1307,8 @@ fn compress_literals_with_scratch(
     }
 
     let (size_format, size_bits) = match literals.len() {
-        0..128 => (0b00u8, 10),
-        128..1024 => (0b01, 10),
+        0..256 => (0b00u8, 10),
+        256..1024 => (0b01, 10),
         1024..16384 => (0b10, 14),
         16384..262144 => (0b11, 18),
         _ => unimplemented!("too many literals"),
@@ -1368,6 +1394,7 @@ mod tests {
             "Expected predefined table mode for default-like distribution, got {:?}",
             match &mode {
                 FseTableMode::Predefined(_) => "Predefined",
+                FseTableMode::Rle(_, _) => "Rle",
                 FseTableMode::Encoded(_) => "Encoded",
                 FseTableMode::RepeateLast(_) => "RepeateLast",
             }
@@ -1399,6 +1426,7 @@ mod tests {
                 "Expected Encoded for first call, got {:?}",
                 match other {
                     FseTableMode::Predefined(_) => "Predefined",
+                    FseTableMode::Rle(_, _) => "Rle",
                     FseTableMode::Encoded(_) => "Encoded",
                     FseTableMode::RepeateLast(_) => "RepeateLast",
                 }
@@ -1412,6 +1440,7 @@ mod tests {
             "Expected RepeateLast for same distribution, got {:?}",
             match &mode2 {
                 FseTableMode::Predefined(_) => "Predefined",
+                FseTableMode::Rle(_, _) => "Rle",
                 FseTableMode::Encoded(_) => "Encoded",
                 FseTableMode::RepeateLast(_) => "RepeateLast",
             }
@@ -1443,6 +1472,7 @@ mod tests {
             "Expected Encoded for unusual distribution, got {:?}",
             match &mode {
                 FseTableMode::Predefined(_) => "Predefined",
+                FseTableMode::Rle(_, _) => "Rle",
                 FseTableMode::Encoded(_) => "Encoded",
                 FseTableMode::RepeateLast(_) => "RepeateLast",
             }
