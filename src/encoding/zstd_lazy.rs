@@ -1464,9 +1464,14 @@ impl BinaryTree {
 
         let h = hash_ptr(&src[pos..], self.hash_log, min_match as u32);
         let match_index = self.hash_table[h] as usize;
-        self.hash_table[h] = pos as u32;
-
         let bt_low = pos.saturating_sub(self.bt_mask as usize);
+
+        // Sort any unsorted chain entries (from `update_tree` / `prefill_binary_tree`)
+        // before traversing the tree as a sorted BST; must run before overwriting
+        // `self.hash_table[h]` with `pos`.
+        self.sort_unsorted_chain(src, match_index, search_depth, window_low, bt_low);
+
+        self.hash_table[h] = pos as u32;
 
         let (smaller_idx, larger_idx) = self.children_idx(pos as u32);
         let mut smaller_slot = smaller_idx;
