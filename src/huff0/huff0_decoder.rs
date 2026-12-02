@@ -5,6 +5,10 @@ use crate::decoding::errors::HuffmanTableError;
 use crate::fse::{FSEDecoder, FSETable};
 use alloc::vec::Vec;
 
+#[cfg(feature = "simd")]
+#[allow(unused_imports)]
+use archmage::prelude::*;
+
 /// The Zstandard specification limits the maximum length of a code to 11 bits.
 pub(crate) const MAX_MAX_NUM_BITS: u8 = 11;
 
@@ -107,15 +111,19 @@ pub struct HuffmanTable {
     decode: Vec<u16>,
     /// Lazily-built 4096-entry (12-bit) double-symbol (X2) table for 4-stream decoding.
     /// Packed `u32`: bits 0..8 = `total_bits` (1..=12), bits 8..16 = `sym0`,
-    /// bits 16..24 = `sym1`, bit 31 = `1` if two symbols fit in 12 bits (`0` if one).
+    /// bits 16..24 = `sym1` (0 when single-symbol), bits 24..32 = output bit count
+    /// (`8` for 1 symbol, `16` for 2 symbols).
     decode_x2: Vec<u32>,
     x2_ready: bool,
-    /// True when at least 25% of the 12-bit table slots can decode 2 symbols at once,
-    /// so building `decode_x2` pays off on large (>= 4 KiB) 4-stream literal blocks.
+    /// True when at least half of the 12-bit table slots can decode 2 symbols at once,
+    /// so building `decode_x2` pays off on large 4-stream literal blocks.
     x2_profitable: bool,
     /// Minimum code length in this Huffman table (1..=11), used to skip single-symbol
     /// prefix ranges when building `decode_x2`.
     min_num_bits: u8,
+    /// Starting 11-bit `decode` table index for each code length `b` (`rank_start_x1[b]`
+    /// is the exact boundary where codes of length `> b` end and codes `<= b` begin).
+    rank_start_x1: [usize; 12],
     /// The weight of a symbol is the number of occurences in a table.
     /// This value is used in constructing a binary tree referred to as
     /// a Huffman tree. Once this tree is constructed, it can be used to build the
@@ -142,6 +150,7 @@ impl HuffmanTable {
             x2_ready: false,
             x2_profitable: false,
             min_num_bits: 0,
+            rank_start_x1: [0; 12],
 
             weights: Vec::with_capacity(256),
             max_num_bits: 0,
@@ -202,27 +211,21 @@ impl HuffmanTable {
             .as_mut_slice()
             .try_into()
             .expect("x2 decode table must be X2_TABLE_SIZE entries");
+        let max_bits = self.max_num_bits;
         let max_first_for_pair = X2_TABLE_BITS.saturating_sub(self.min_num_bits);
-        // Canonical Huffman orders longest codes first, so indices at the start
-        // with `b0 > max_first_for_pair` can never fit a second symbol; skip the
-        // second lookup for all of them.
-        for (idx, dst) in x2.iter_mut().enumerate() {
-            let e0 = x1[idx >> 1];
-            let b0 = e0 as u8;
-            let one = e0 as u32;
-            if b0 > max_first_for_pair {
-                *dst = one;
-            } else {
-                // Remaining `12 - b0` bits aligned to the top of the 11-bit `x1` index.
-                let rem_idx = (idx << ((b0 - 1) as usize)) & TABLE_MASK;
-                let e1 = x1[rem_idx];
-                let tot = b0 + (e1 as u8);
-                let two = (tot as u32)
-                    | ((e0 as u32) & 0xFF00)
-                    | (((e1 >> 8) as u32) << 16)
-                    | (1u32 << 31);
-                *dst = if tot <= X2_TABLE_BITS { two } else { one };
-            }
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            archmage::incant!(fill_x2_table_inner(
+                x1,
+                x2,
+                &self.rank_start_x1,
+                max_bits,
+                max_first_for_pair
+            ));
+        }
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        {
+            fill_x2_table_inner(x1, x2, &self.rank_start_x1, max_bits, max_first_for_pair);
         }
         let _ = X2_TABLE_MASK;
         self.x2_ready = true;
@@ -237,6 +240,7 @@ impl HuffmanTable {
         self.x2_ready = false;
         self.x2_profitable = other.x2_profitable;
         self.min_num_bits = other.min_num_bits;
+        self.rank_start_x1 = other.rank_start_x1;
         self.weights.extend_from_slice(&other.weights);
         self.max_num_bits = other.max_num_bits;
         self.bits.extend_from_slice(&other.bits);
@@ -526,6 +530,7 @@ impl HuffmanTable {
             rank_indexes[0],
             TABLE_SIZE
         );
+        self.rank_start_x1 = rank_indexes;
 
         let decode = &mut self.decode[..TABLE_SIZE];
         for (symbol, &bits_for_symbol) in bits[..num_symbols].iter().enumerate() {
@@ -558,6 +563,52 @@ pub struct Entry {
     pub(crate) symbol: u8,
     /// The number of bits the prefix code occupies.
     pub(crate) num_bits: u8,
+}
+
+/// Populate the 4096-entry 12-bit X2 table from the 2048-entry 11-bit X1 table
+/// using canonical-rank spans so single-symbol ranges compile to wide SIMD fills.
+#[cfg_attr(all(feature = "simd", target_arch = "x86_64"), archmage::autoversion)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(always))]
+#[allow(dead_code)]
+fn fill_x2_table_inner(
+    x1: &[u16; TABLE_SIZE],
+    x2: &mut [u32; X2_TABLE_SIZE],
+    rank_start_x1: &[usize; 12],
+    max_bits: u8,
+    max_first_for_pair: u8,
+) {
+    let mut i1 = 0usize;
+    while i1 < TABLE_SIZE {
+        let e0 = x1[i1];
+        let b0 = e0 as u8;
+        let span1 = 1usize << (MAX_MAX_NUM_BITS - b0);
+        let start2 = i1 << 1;
+        let span2 = span1 << 1;
+        let one = (e0 as u32) | (8u32 << 24);
+        if b0 > max_first_for_pair {
+            x2[start2..start2 + span2].fill(one);
+        } else {
+            let max_b1 = X2_TABLE_BITS - b0;
+            let cutoff = if max_b1 >= max_bits {
+                0
+            } else {
+                rank_start_x1[max_b1 as usize]
+            };
+            let step = 1usize << (b0 - 1);
+            let first_pair = cutoff.div_ceil(step).min(span2);
+            if first_pair > 0 {
+                x2[start2..start2 + first_pair].fill(one);
+            }
+            let base_two = (b0 as u32) | ((e0 as u32) & 0xFF00) | (16u32 << 24);
+            let mut rem = first_pair * step;
+            for dst in &mut x2[start2 + first_pair..start2 + span2] {
+                let e1 = x1[rem & TABLE_MASK];
+                *dst = (base_two + (e1 as u8 as u32)) | (((e1 >> 8) as u32) << 16);
+                rem += step;
+            }
+        }
+        i1 += span1;
+    }
 }
 
 /// Assert that the provided value is greater than zero, and returns the
