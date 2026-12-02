@@ -3,11 +3,10 @@
 use alloc::vec::Vec;
 
 use crate::common::MAX_BLOCK_SIZE;
-use crate::encoding::Matcher;
 use crate::encoding::block_header::BlockHeader;
 use crate::encoding::block_splitter;
 use crate::encoding::compress_params::encoder_params_for_level;
-use crate::encoding::frame_compressor::CompressState;
+use crate::encoding::frame_compressor::EntropyScratch;
 use crate::encoding::ldm::{LdmMatch, LdmState};
 use crate::encoding::zstd_match::{MatchState, RepCodes, SequenceOut, compress_block_zstd};
 
@@ -15,8 +14,8 @@ use crate::encoding::zstd_match::{MatchState, RepCodes, SequenceOut, compress_bl
 /// (`&input[..block_end]`) starting at `block_start`, avoiding any copy into
 /// `MatchState`'s internal history buffer.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compress_level_slice<M: Matcher>(
-    state: &mut CompressState<M>,
+pub(crate) fn compress_level_slice(
+    state: &mut EntropyScratch,
     last_block: bool,
     full_prefix: &[u8],
     block_start: usize,
@@ -78,8 +77,8 @@ pub(crate) fn compress_level_slice<M: Matcher>(
 /// merges the sequences in strict order; when no LDM matches are found, falls
 /// through to [`compress_level_slice`] with zero extra buffer copies.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compress_level_slice_ldm<M: Matcher>(
-    state: &mut CompressState<M>,
+pub(crate) fn compress_level_slice_ldm(
+    state: &mut EntropyScratch,
     last_block: bool,
     full_prefix: &[u8],
     block_start: usize,
@@ -218,8 +217,8 @@ pub(crate) fn compress_level_slice_ldm<M: Matcher>(
 /// `dict_content` and `dict_rep_offsets` are only used for the first block
 /// when a dictionary is active; for cross-block history, use `match_state`.
 #[allow(clippy::too_many_arguments)]
-pub fn compress_level<M: Matcher>(
-    state: &mut CompressState<M>,
+pub(crate) fn compress_level(
+    state: &mut EntropyScratch,
     last_block: bool,
     uncompressed_data: &[u8],
     level: i32,
@@ -325,8 +324,9 @@ pub fn compress_level<M: Matcher>(
 }
 
 /// Entropy-encode (and optionally post-split for L13+) a matched block into `output`.
-fn encode_block_after_match<M: Matcher>(
-    state: &mut CompressState<M>,
+#[inline(never)]
+fn encode_block_after_match(
+    state: &mut EntropyScratch,
     last_block: bool,
     uncompressed_data: &[u8],
     level: i32,
@@ -436,8 +436,9 @@ fn encode_block_after_match<M: Matcher>(
 /// Encode a single compressed block from literals and sequences directly into `output`.
 /// Patches the 3-byte block header in place or truncates and falls back to a raw block
 /// if compression doesn't save space (eliminates the full-block copy from scratch).
-fn encode_single_block<M: Matcher>(
-    state: &mut CompressState<M>,
+#[inline(never)]
+fn encode_single_block(
+    state: &mut EntropyScratch,
     last_block: bool,
     uncompressed_data: &[u8],
     literals: &[u8],

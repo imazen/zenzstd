@@ -76,6 +76,7 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
 
     /// Like [`Self::try_encode4x`], reusing `scratch` across all 4 streams and
     /// across blocks without re-zeroing.
+    #[inline(never)]
     pub fn try_encode4x_with_scratch(
         &mut self,
         data: &[u8],
@@ -173,6 +174,7 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         }
     }
 
+    #[inline(never)]
     fn write_table(&mut self) -> bool {
         let (weights_buf, len) = self.weights();
         // Do not encode the last symbol's weight; the decoder infers it from Kraft sum.
@@ -210,8 +212,11 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
 /// Reverse-encode a single Huffman stream into `out` using a 4-symbol unrolled
 /// bit accumulator, returning the number of bytes written (`<= out.len()`).
 /// Compiled with BMI2/AVX2 via `#[archmage::autoversion]` when `simd` is enabled.
-#[cfg_attr(feature = "simd", archmage::autoversion)]
-#[cfg_attr(not(feature = "simd"), inline(never))]
+#[cfg_attr(
+    all(feature = "simd", target_arch = "x86_64"),
+    archmage::autoversion(v3)
+)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
 fn huff_encode_stream_to_buf(codes: &[(u16, u8); 256], data: &[u8], out: &mut [u8]) -> usize {
     let mut acc: u64 = 0;
     let mut bits: u32 = 0;
@@ -299,23 +304,47 @@ impl HuffmanTable {
         Self::build_from_counts_u32(&counts32[..counts.len()])
     }
 
-    /// Build a frequency-optimal length-limited (`<= 11` bits) canonical
-    /// Huffman table directly from symbol counts with zero heap allocations.
-    pub(crate) fn build_from_counts_u32(counts: &[u32]) -> Self {
+    /// Compact Ciura-gap Shellsort for small `u64` arrays (`<= 256`), kept
+    /// out-of-line so LLVM never unrolls gap passes or pulls `slice::sort`.
+    #[inline(never)]
+    fn sort_u64_small(arr: &mut [u64]) {
+        const GAPS: [usize; 6] = [132, 57, 23, 10, 4, 1];
+        let n = arr.len();
+        let mut gi = 0usize;
+        while gi < GAPS.len() {
+            let gap = GAPS[gi];
+            let mut i = gap;
+            while i < n {
+                let v = arr[i];
+                let mut j = i;
+                while j >= gap && arr[j - gap] > v {
+                    arr[j] = arr[j - gap];
+                    j -= gap;
+                }
+                arr[j] = v;
+                i += 1;
+            }
+            gi += 1;
+        }
+    }
+
+    /// Build sorted packed `(count << 8) | sym` leaves and unconstrained
+    /// two-queue Huffman tree depths (shared between `build_from_counts_u32`
+    /// and `build_optimal_from_counts_u32`).
+    #[inline(never)]
+    fn build_unconstrained_huffman(counts: &[u32]) -> ([u64; 256], usize, [u8; 512]) {
         assert!(counts.len() <= 256);
-        let mut leaves = [(0u64, 0u8); 256];
+        let mut leaves = [0u64; 256];
         let mut n = 0usize;
         for (sym, &c) in counts.iter().enumerate() {
             if c > 0 {
-                leaves[n] = (c as u64, sym as u8);
+                leaves[n] = ((c as u64) << 8) | (sym as u64);
                 n += 1;
             }
         }
         assert!(n >= 2, "Huffman table requires at least 2 distinct symbols");
 
-        // Sort active symbols ascending by (count, symbol) so leaves form a
-        // non-decreasing queue for linear-time two-queue Huffman construction.
-        leaves[..n].sort_unstable_by_key(|&(c, s)| (c, s));
+        Self::sort_u64_small(&mut leaves[..n]);
 
         // Two-queue Huffman tree construction over 2*n - 1 nodes (0..n = leaves,
         // n..2*n-1 = internal nodes). Both queues stay monotonically sorted.
@@ -325,27 +354,29 @@ impl HuffmanTable {
         let mut int_idx = n;
 
         for p in n..(2 * n - 1) {
-            let (a, wa) =
-                if leaf_idx < n && (int_idx == p || leaves[leaf_idx].0 <= node_weight[int_idx]) {
-                    let idx = leaf_idx;
-                    leaf_idx += 1;
-                    (idx, leaves[idx].0)
-                } else {
-                    let idx = int_idx;
-                    int_idx += 1;
-                    (idx, node_weight[idx])
-                };
+            let (a, wa) = if leaf_idx < n
+                && (int_idx == p || (leaves[leaf_idx] >> 8) <= node_weight[int_idx])
+            {
+                let idx = leaf_idx;
+                leaf_idx += 1;
+                (idx, leaves[idx] >> 8)
+            } else {
+                let idx = int_idx;
+                int_idx += 1;
+                (idx, node_weight[idx])
+            };
 
-            let (b, wb) =
-                if leaf_idx < n && (int_idx == p || leaves[leaf_idx].0 <= node_weight[int_idx]) {
-                    let idx = leaf_idx;
-                    leaf_idx += 1;
-                    (idx, leaves[idx].0)
-                } else {
-                    let idx = int_idx;
-                    int_idx += 1;
-                    (idx, node_weight[idx])
-                };
+            let (b, wb) = if leaf_idx < n
+                && (int_idx == p || (leaves[leaf_idx] >> 8) <= node_weight[int_idx])
+            {
+                let idx = leaf_idx;
+                leaf_idx += 1;
+                (idx, leaves[idx] >> 8)
+            } else {
+                let idx = int_idx;
+                int_idx += 1;
+                (idx, node_weight[idx])
+            };
 
             node_weight[p] = wa + wb;
             parent[a] = p as u16;
@@ -359,6 +390,27 @@ impl HuffmanTable {
             depth[i] = depth[parent[i] as usize] + 1;
         }
 
+        (leaves, n, depth)
+    }
+
+    #[inline(never)]
+    fn finish_from_sym_bits(sym_bits: &[u8; 256], len: usize, max_bits: usize) -> Self {
+        let mut weights = [0u8; 256];
+        for sym in 0..len {
+            let nb = sym_bits[sym];
+            if nb > 0 {
+                weights[sym] = (max_bits as u8) + 1 - nb;
+            }
+        }
+        Self::build_from_weights_u8(&weights[..len], max_bits as u8)
+    }
+
+    /// Build a frequency-optimal length-limited (`<= 11` bits) canonical
+    /// Huffman table directly from symbol counts with zero heap allocations.
+    #[inline(never)]
+    pub(crate) fn build_from_counts_u32(counts: &[u32]) -> Self {
+        let (leaves, n, depth) = Self::build_unconstrained_huffman(counts);
+
         let raw_max = depth[0] as usize;
         let mut sym_bits = [0u8; 256];
         let max_bits: usize;
@@ -366,7 +418,7 @@ impl HuffmanTable {
         if raw_max <= MAX_HUFF_BITS {
             max_bits = raw_max;
             for i in 0..n {
-                sym_bits[leaves[i].1 as usize] = depth[i];
+                sym_bits[(leaves[i] & 0xFF) as usize] = depth[i];
             }
         } else {
             // Length-limit to MAX_HUFF_BITS (11) while maintaining exact Kraft sum 2^11.
@@ -413,23 +465,14 @@ impl HuffmanTable {
             let mut leaf_pos = 0usize;
             for b in (1..=MAX_HUFF_BITS).rev() {
                 for _ in 0..bl_count[b] {
-                    sym_bits[leaves[leaf_pos].1 as usize] = b as u8;
+                    sym_bits[(leaves[leaf_pos] & 0xFF) as usize] = b as u8;
                     leaf_pos += 1;
                 }
             }
             debug_assert_eq!(leaf_pos, n);
         }
 
-        // Convert bit lengths directly into zstd canonical codes in O(256).
-        let mut weights = [0u8; 256];
-        let len = counts.len();
-        for sym in 0..len {
-            let nb = sym_bits[sym];
-            if nb > 0 {
-                weights[sym] = (max_bits as u8) + 1 - nb;
-            }
-        }
-        Self::build_from_weights_u8(&weights[..len], max_bits as u8)
+        Self::finish_from_sym_bits(&sym_bits, counts.len(), max_bits)
     }
 
     /// Build a globally optimal length-limited (`<= 11` bits) canonical Huffman
@@ -438,55 +481,9 @@ impl HuffmanTable {
     /// Used for dictionary training where all 256 byte values have non-zero
     /// floor counts and exact length-limited optimality avoids pushing real
     /// medium-frequency symbols down to 11 bits.
+    #[inline(never)]
     pub(crate) fn build_optimal_from_counts_u32(counts: &[u32]) -> Self {
-        assert!(counts.len() <= 256);
-        let mut leaves = [(0u64, 0u8); 256];
-        let mut n = 0usize;
-        for (sym, &c) in counts.iter().enumerate() {
-            if c > 0 {
-                leaves[n] = (c as u64, sym as u8);
-                n += 1;
-            }
-        }
-        assert!(n >= 2, "Huffman table requires at least 2 distinct symbols");
-        leaves[..n].sort_unstable_by_key(|&(c, s)| (c, s));
-
-        // First compute unconstrained Huffman depths; if already <= 11 bits,
-        // the unconstrained tree is already globally optimal.
-        let mut node_weight = [0u64; 512];
-        let mut parent = [0u16; 512];
-        let mut leaf_idx = 0usize;
-        let mut int_idx = n;
-        for p in n..(2 * n - 1) {
-            let (a, wa) =
-                if leaf_idx < n && (int_idx == p || leaves[leaf_idx].0 <= node_weight[int_idx]) {
-                    let idx = leaf_idx;
-                    leaf_idx += 1;
-                    (idx, leaves[idx].0)
-                } else {
-                    let idx = int_idx;
-                    int_idx += 1;
-                    (idx, node_weight[idx])
-                };
-            let (b, wb) =
-                if leaf_idx < n && (int_idx == p || leaves[leaf_idx].0 <= node_weight[int_idx]) {
-                    let idx = leaf_idx;
-                    leaf_idx += 1;
-                    (idx, leaves[idx].0)
-                } else {
-                    let idx = int_idx;
-                    int_idx += 1;
-                    (idx, node_weight[idx])
-                };
-            node_weight[p] = wa + wb;
-            parent[a] = p as u16;
-            parent[b] = p as u16;
-        }
-        let root = 2 * n - 2;
-        let mut depth = [0u8; 512];
-        for i in (0..root).rev() {
-            depth[i] = depth[parent[i] as usize] + 1;
-        }
+        let (leaves, n, depth) = Self::build_unconstrained_huffman(counts);
 
         let raw_max = depth[0] as usize;
         let mut sym_bits = [0u8; 256];
@@ -495,7 +492,7 @@ impl HuffmanTable {
         if raw_max <= MAX_HUFF_BITS {
             max_bits = raw_max;
             for i in 0..n {
-                sym_bits[leaves[i].1 as usize] = depth[i];
+                sym_bits[(leaves[i] & 0xFF) as usize] = depth[i];
             }
         } else {
             max_bits = MAX_HUFF_BITS;
@@ -505,7 +502,7 @@ impl HuffmanTable {
             let mut is_leaf = [[false; 512]; MAX_HUFF_BITS];
 
             for i in 0..n {
-                prev_w[i] = leaves[i].0;
+                prev_w[i] = leaves[i] >> 8;
                 is_leaf[0][i] = true;
             }
             let mut prev_len = n;
@@ -520,8 +517,9 @@ impl HuffmanTable {
                 let mut pi = 0usize;
                 let mut out_len = 0usize;
                 while li < n && pi < num_pkgs {
-                    if leaves[li].0 < pkg_w[pi] {
-                        cur_w[out_len] = leaves[li].0;
+                    let lw = leaves[li] >> 8;
+                    if lw < pkg_w[pi] {
+                        cur_w[out_len] = lw;
                         level_flags[out_len] = true;
                         li += 1;
                     } else {
@@ -532,7 +530,7 @@ impl HuffmanTable {
                     out_len += 1;
                 }
                 while li < n {
-                    cur_w[out_len] = leaves[li].0;
+                    cur_w[out_len] = leaves[li] >> 8;
                     level_flags[out_len] = true;
                     li += 1;
                     out_len += 1;
@@ -569,19 +567,11 @@ impl HuffmanTable {
 
             for i in 0..n {
                 debug_assert!(leaf_bits[i] >= 1 && leaf_bits[i] <= MAX_HUFF_BITS as u8);
-                sym_bits[leaves[i].1 as usize] = leaf_bits[i];
+                sym_bits[(leaves[i] & 0xFF) as usize] = leaf_bits[i];
             }
         }
 
-        let mut weights = [0u8; 256];
-        let len = counts.len();
-        for sym in 0..len {
-            let nb = sym_bits[sym];
-            if nb > 0 {
-                weights[sym] = (max_bits as u8) + 1 - nb;
-            }
-        }
-        Self::build_from_weights_u8(&weights[..len], max_bits as u8)
+        Self::finish_from_sym_bits(&sym_bits, counts.len(), max_bits)
     }
 
     #[cfg(any(test, feature = "fuzz_exports"))]

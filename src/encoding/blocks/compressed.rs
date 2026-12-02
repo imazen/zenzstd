@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use crate::{
     bit_io::BitWriter,
-    encoding::frame_compressor::CompressState,
+    encoding::frame_compressor::{CompressState, EntropyScratch},
     encoding::{Matcher, Sequence},
     fse::fse_encoder::{
         FSETable, build_table_from_probabilities, normalize_counts_into,
@@ -37,10 +37,12 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
 
     let mut writer = BitWriter::from(output);
     if literals_vec.len() >= 32 {
-        if let Some(table) =
-            compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer)
-        {
-            state.last_huff_table.replace(table);
+        if let Some(table) = compress_literals(
+            &literals_vec,
+            state.entropy.last_huff_table.as_ref(),
+            &mut writer,
+        ) {
+            state.entropy.last_huff_table.replace(table);
         }
     } else {
         raw_literals(&literals_vec, &mut writer);
@@ -54,22 +56,21 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         encode_seqnum(sequences.len(), &mut writer);
 
         // Choose the tables
-        // TODO store previously used tables
         let ll_mode = choose_table(
-            state.fse_tables.ll_previous.as_ref(),
-            &state.fse_tables.ll_default,
+            state.entropy.fse_tables.ll_previous.as_ref(),
+            &state.entropy.fse_tables.ll_default,
             sequences.iter().map(|seq| encode_literal_length(seq.ll).0),
             9,
         );
         let ml_mode = choose_table(
-            state.fse_tables.ml_previous.as_ref(),
-            &state.fse_tables.ml_default,
+            state.entropy.fse_tables.ml_previous.as_ref(),
+            &state.entropy.fse_tables.ml_default,
             sequences.iter().map(|seq| encode_match_len(seq.ml).0),
             9,
         );
         let of_mode = choose_table(
-            state.fse_tables.of_previous.as_ref(),
-            &state.fse_tables.of_default,
+            state.entropy.fse_tables.of_previous.as_ref(),
+            &state.entropy.fse_tables.of_default,
             sequences.iter().map(|seq| encode_offset(seq.of).0),
             8,
         );
@@ -96,13 +97,13 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         let ml_new = ml_mode.into_owned_update();
         let of_new = of_mode.into_owned_update();
         if let Some(opt) = ll_new {
-            state.fse_tables.ll_previous = opt;
+            state.entropy.fse_tables.ll_previous = opt;
         }
         if let Some(opt) = ml_new {
-            state.fse_tables.ml_previous = opt;
+            state.entropy.fse_tables.ml_previous = opt;
         }
         if let Some(opt) = of_new {
-            state.fse_tables.of_previous = opt;
+            state.entropy.fse_tables.of_previous = opt;
         }
     }
     writer.flush();
@@ -468,8 +469,11 @@ fn flush_seq_bytes(out: &mut [u8], p: &mut usize, acc: &mut u64, bits: &mut u32)
 /// Encode sequences using pre-computed packed codes `(ll | (ml << 8) | (of << 16))`
 /// and a persistent never-shrinking `scratch` buffer (zero per-block `memset`,
 /// zero redundant `ilog2`/code lookups, zero bounds checks on extra-bit tables).
-#[cfg_attr(feature = "simd", archmage::autoversion)]
-#[cfg_attr(not(feature = "simd"), inline(never))]
+#[cfg_attr(
+    all(feature = "simd", target_arch = "x86_64"),
+    archmage::autoversion(v3)
+)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
 fn encode_sequences_out_precomputed(
     sequences: &[crate::encoding::zstd_match::SequenceOut],
     seq_codes: &[u32],
@@ -900,8 +904,11 @@ pub(crate) fn count_sequence_codes(
 /// Single-pass histogram + pre-computation of packed sequence codes
 /// `ll | (ml << 8) | (of << 16)` so reverse FSE encoding never recomputes
 /// `ll_code`/`ml_code`/`ilog2`.
-#[cfg_attr(feature = "simd", archmage::autoversion)]
-#[cfg_attr(not(feature = "simd"), inline)]
+#[cfg_attr(
+    all(feature = "simd", target_arch = "x86_64"),
+    archmage::autoversion(v3)
+)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
 fn count_sequence_codes_into(
     sequences_out: &[crate::encoding::zstd_match::SequenceOut],
     seq_codes: &mut Vec<u32>,
@@ -945,7 +952,7 @@ pub fn encode_compressed_block<M: crate::encoding::Matcher>(
     let _ = encode_compressed_block_checked(
         literals_vec,
         sequences_out,
-        state,
+        &mut state.entropy,
         output,
         usize::MAX,
         false,
@@ -961,10 +968,11 @@ pub fn encode_compressed_block<M: crate::encoding::Matcher>(
 /// When `fast_huff` is `true` (negative fast levels), reuses the previous
 /// block's Huffman table (Treeless) immediately if it achieves solid savings,
 /// avoiding per-block Huffman tree construction while keeping ratio parity.
-pub(crate) fn encode_compressed_block_checked<M: crate::encoding::Matcher>(
+#[inline(never)]
+pub(crate) fn encode_compressed_block_checked(
     literals_vec: &[u8],
     sequences_out: &[crate::encoding::zstd_match::SequenceOut],
-    state: &mut crate::encoding::frame_compressor::CompressState<M>,
+    state: &mut EntropyScratch,
     output: &mut Vec<u8>,
     raw_limit: usize,
     fast_huff: bool,
@@ -1227,6 +1235,7 @@ fn compress_literals(
     compress_literals_with_scratch(literals, last_table, writer, &mut scratch, false)
 }
 
+#[inline(never)]
 fn compress_literals_with_scratch(
     literals: &[u8],
     last_table: Option<&huff0_encoder::HuffmanTable>,

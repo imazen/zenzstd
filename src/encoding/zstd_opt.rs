@@ -563,6 +563,7 @@ pub fn compress_btopt_dict(
 /// and are NOT cleared — when `combined` is the caller's frame-long history
 /// buffer, dict-region positions are already inserted and `next_to_update`
 /// cursors carry over between blocks.
+#[inline(never)]
 pub fn compress_btopt_dict_ext(
     combined: &[u8],
     dict_len: usize,
@@ -638,6 +639,7 @@ fn compress_optimal_generic_with_stats(
     )
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn compress_optimal_core(
     src: &[u8],

@@ -30,7 +30,6 @@
 //! assert_eq!(restored, refs[0]);
 //! ```
 
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -40,7 +39,7 @@ use crate::decoding::dictionary::MAGIC_NUM;
 use crate::encoding::blocks::count_sequence_codes;
 use crate::encoding::compress_params::encoder_params_for_level;
 use crate::encoding::zstd_match::{MatchState, RepCodes, SequenceOut};
-use crate::encoding::{CompressionLevel, EncoderDictionary, compress_to_vec_with_dict};
+use crate::encoding::{CompressionLevel, EncoderDictionary};
 use crate::fse::fse_encoder::{FSETable, build_dict_table_from_counts};
 use crate::huff0::huff0_encoder::HuffmanTable;
 
@@ -514,6 +513,7 @@ struct DmerIndex {
 }
 
 impl DmerIndex {
+    #[inline(never)]
     fn build(corpus: &Corpus, d: usize) -> Self {
         let f = (corpus.data.len().max(256).next_power_of_two().ilog2() + 2).clamp(12, 18);
         let table_len = 1usize << f;
@@ -629,6 +629,7 @@ struct Segment {
 }
 
 /// Select dictionary content bytes using FastCover segmented d-mer selection.
+#[inline(never)]
 fn select_content(corpus: &Corpus, index: &DmerIndex, k: usize, content_budget: usize) -> Vec<u8> {
     let data_len = corpus.data.len();
     if data_len == 0 || content_budget == 0 {
@@ -703,13 +704,26 @@ fn select_content(corpus: &Corpus, index: &DmerIndex, k: usize, content_budget: 
     // Order segments ascending by score density (score / len) — Smith's rule —
     // so the highest-density segments sit at the END of the dictionary content,
     // receiving the smallest match offsets and cheapest FSE offset codes.
-    segments.sort_by(|a, b| {
+    // Compact Ciura-gap Shellsort avoids pulling `slice::sort::stable` (~4.4 KiB WASM).
+    let seg_less = |a: Segment, b: Segment| -> bool {
         let len_a = (a.end - a.start) as u128;
         let len_b = (b.end - b.start) as u128;
         let lhs = u128::from(a.score) * len_b;
         let rhs = u128::from(b.score) * len_a;
-        lhs.cmp(&rhs).then_with(|| a.start.cmp(&b.start))
-    });
+        lhs < rhs || (lhs == rhs && (a.start < b.start || (a.start == b.start && a.end < b.end)))
+    };
+    let n_seg = segments.len();
+    for &gap in &[701usize, 301, 132, 57, 23, 10, 4, 1] {
+        for i in gap..n_seg {
+            let v = segments[i];
+            let mut j = i;
+            while j >= gap && seg_less(v, segments[j - gap]) {
+                segments[j] = segments[j - gap];
+                j -= gap;
+            }
+            segments[j] = v;
+        }
+    }
 
     // Assemble content keeping the highest-density suffix within `content_budget`.
     let total_seg_bytes: usize = segments.iter().map(|s| s.end - s.start).sum();
@@ -740,6 +754,7 @@ fn select_content(corpus: &Corpus, index: &DmerIndex, k: usize, content_budget: 
 /// Scan all sample slices overlapping `[ep_start, ep_end)` with a width-`k`
 /// sliding window, pick the highest-scoring active-dmer window, trim dead edges,
 /// and zero out the selected d-mers' frequencies.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn select_best_segment_in_epoch(
     corpus: &Corpus,
@@ -909,6 +924,7 @@ fn trial_compression_level(level: CompressionLevel) -> CompressionLevel {
 }
 
 /// Measure total compressed byte length of `trial_samples` using `dict_bytes`.
+#[inline(never)]
 fn evaluate_dict_size(
     dict_bytes: &[u8],
     trial_samples: &[&[u8]],
@@ -917,10 +933,18 @@ fn evaluate_dict_size(
     let Ok(enc_dict) = EncoderDictionary::from_formatted(dict_bytes) else {
         return usize::MAX;
     };
+    let mut comp = crate::Compressor::new(level)
+        .with_checksum(false)
+        .with_dictionary(enc_dict);
+    let mut scratch = Vec::new();
     let mut total = 0usize;
     for &sample in trial_samples {
-        let compressed = compress_to_vec_with_dict(sample, level, &enc_dict);
-        total = total.saturating_add(compressed.len());
+        scratch.clear();
+        if let Ok(n) = comp.compress_into(sample, &mut scratch, enough::Unstoppable) {
+            total = total.saturating_add(n);
+        } else {
+            return usize::MAX;
+        }
     }
     total
 }
@@ -928,6 +952,7 @@ fn evaluate_dict_size(
 /// Train Huffman literal weights, FSE sequence tables (OF, ML, LL), and repeat
 /// offsets against `content`, then serialize an RFC 8878 formatted dictionary
 /// strictly bounded by `max_dict_size`.
+#[inline(never)]
 fn finalize_dictionary(
     content: &[u8],
     samples: &[&[u8]],
@@ -946,7 +971,7 @@ fn finalize_dictionary(
     let mut ll_counts = [0usize; DICT_LL_SYMBOLS];
     let mut ml_counts = [0usize; DICT_ML_SYMBOLS];
     let mut of_counts = [0usize; DICT_OF_SYMBOLS];
-    let mut offset_freq: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut offset_hits: Vec<u64> = Vec::new();
 
     let mut lit_buf = Vec::new();
     let mut seq_buf: Vec<SequenceOut> = Vec::new();
@@ -1007,8 +1032,7 @@ fn finalize_dictionary(
                             2..=4 => 4,
                             _ => 1,
                         };
-                        let entry = offset_freq.entry(real_off).or_insert(0);
-                        *entry = entry.saturating_add(weight);
+                        offset_hits.push((u64::from(real_off) << 32) | u64::from(weight));
                     }
                     rep.update(seq.off_base, seq.lit_len);
                     sample_seq_idx += 1;
@@ -1059,7 +1083,7 @@ fn finalize_dictionary(
     // Standard Zstd defaults `[1, 4, 8]` match universal 1/4/8-byte strides
     // (RLE, RGBA pixels, u64 words) and avoid evicting short strides for
     // single-group offsets; only promote a custom offset if it dominates.
-    let rep_offsets = select_rep_offsets(&offset_freq, final_content.len(), samples.len());
+    let rep_offsets = select_rep_offsets(&mut offset_hits, final_content.len(), samples.len());
 
     // Assemble payload after the 8-byte (magic + dict_id) header so automatic
     // dictionary ID deterministically fingerprints the full dictionary payload.
@@ -1100,6 +1124,7 @@ fn optimal_dict_fse_log(total_seqs: usize, n_syms: usize, max_log: u8) -> u8 {
 /// Serialize Huffman + FSE (OF, ML, LL) dictionary tables while guaranteeing
 /// the Huffman weight header fits in `< 128` bytes and the full header leaves
 /// room for dictionary content inside `max_dict_size`.
+#[inline(never)]
 fn serialize_entropy_tables(
     lit_counts: &mut [u32; 256],
     of_counts: &[usize; DICT_OF_SYMBOLS],
@@ -1165,6 +1190,7 @@ fn serialize_entropy_tables(
 
 /// Build and serialize a 256-symbol Huffman table, damping counts if the weight
 /// description ever hits or exceeds the 127-byte Zstd FSE weight-header limit.
+#[inline(never)]
 fn build_huff_table_bytes(lit_counts: &mut [u32; 256]) -> Vec<u8> {
     for _ in 0..32 {
         let table = HuffmanTable::build_optimal_from_counts_u32(lit_counts);
@@ -1196,30 +1222,72 @@ fn serialize_fse(table: &FSETable) -> Vec<u8> {
 /// Defaults to clamped Zstd `[1, 4, 8]` (matching universal 1/4/8-byte strides)
 /// and only promotes an observed opening offset when it occurs frequently across
 /// samples (`>= 50%` of samples' weighted opening score).
-fn select_rep_offsets(
-    offset_freq: &BTreeMap<u32, u32>,
-    content_len: usize,
-    num_samples: usize,
-) -> [u32; 3] {
+#[inline(never)]
+fn select_rep_offsets(offset_hits: &mut [u64], content_len: usize, num_samples: usize) -> [u32; 3] {
     let limit = content_len.max(1) as u32;
     let min_promote_weight = (num_samples.max(4) as u32).saturating_mul(8);
 
-    let mut ranked: Vec<(u32, u32)> = offset_freq
-        .iter()
-        .filter(|&(&off, &cnt)| off >= 1 && off <= limit && cnt >= min_promote_weight)
-        .map(|(&off, &cnt)| (off, cnt))
-        .collect();
+    // Compact heapsort on packed `(off << 32) | weight` keys: O(n log n)
+    // worst-case with zero `BTreeMap` or `slice::sort` codegen bloat.
+    let n = offset_hits.len();
+    if n > 1 {
+        let sift_down = |a: &mut [u64], mut root: usize, end: usize| loop {
+            let mut child = root * 2 + 1;
+            if child >= end {
+                break;
+            }
+            if child + 1 < end && a[child] < a[child + 1] {
+                child += 1;
+            }
+            if a[root] < a[child] {
+                a.swap(root, child);
+                root = child;
+            } else {
+                break;
+            }
+        };
+        for start in (0..n / 2).rev() {
+            sift_down(offset_hits, start, n);
+        }
+        for end in (1..n).rev() {
+            offset_hits.swap(0, end);
+            sift_down(offset_hits, 0, end);
+        }
+    }
 
-    // Sort by frequency descending, breaking ties by smaller offset ascending.
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Track the top 3 `(weight, off)` by `(weight desc, off asc)` directly in a
+    // single linear pass over the sorted runs.
+    let mut top: [(u32, u32); 3] = [(0, 0); 3];
+    let mut i = 0usize;
+    while i < n {
+        let off = (offset_hits[i] >> 32) as u32;
+        let mut total = 0u32;
+        while i < n && (offset_hits[i] >> 32) as u32 == off {
+            total = total.saturating_add(offset_hits[i] as u32);
+            i += 1;
+        }
+        if off >= 1 && off <= limit && total >= min_promote_weight {
+            let better = |cand: (u32, u32), cur: (u32, u32)| -> bool {
+                cur.0 == 0 || cand.0 > cur.0 || (cand.0 == cur.0 && cand.1 < cur.1)
+            };
+            let cand = (total, off);
+            if better(cand, top[0]) {
+                top[2] = top[1];
+                top[1] = top[0];
+                top[0] = cand;
+            } else if better(cand, top[1]) {
+                top[2] = top[1];
+                top[1] = cand;
+            } else if better(cand, top[2]) {
+                top[2] = cand;
+            }
+        }
+    }
 
     let mut chosen = [0u32; 3];
     let mut count = 0usize;
-    for &(off, _) in &ranked {
-        if count >= 3 {
-            break;
-        }
-        if !chosen[..count].contains(&off) {
+    for &(w, off) in &top {
+        if w > 0 && !chosen[..count].contains(&off) {
             chosen[count] = off;
             count += 1;
         }

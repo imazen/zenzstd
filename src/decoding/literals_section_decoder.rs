@@ -72,6 +72,7 @@ pub(crate) fn decode_literals_into_scratch(
 
 /// Decompress the provided literals section and source into `out_slice` (whose length
 /// must equal `section.regenerated_size`).
+#[inline(never)]
 fn decompress_literals_into_slice(
     section: &LiteralsSection,
     scratch: &mut HuffmanScratch,
@@ -207,7 +208,7 @@ fn load_u64_le(stream: &[u8], idx: usize) -> u64 {
 
 /// Finish decoding the remaining tail of a single Huffman stream into `out`,
 /// verifying exact consumption of all remaining bits and exact output length.
-#[inline(always)]
+#[inline(never)]
 fn finish_stream_tail(
     stream: &[u8],
     table: &[u16; 2048],
@@ -278,8 +279,11 @@ fn finish_stream_tail(
 /// Decode 4 independent Huffman streams in lockstep using the 12-bit double-symbol
 /// (X2) table: full 4-way L1d ILP, 4 X2 lookups per refill accumulated into `u64`
 /// registers (4 single 8-byte stores per iteration, zero inner bounds checks).
-#[cfg_attr(all(feature = "simd", target_arch = "x86_64"), archmage::autoversion)]
-#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(always))]
+#[cfg_attr(
+    all(feature = "simd", target_arch = "x86_64"),
+    archmage::autoversion(v3)
+)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
 fn decode_huffman_4streams_x2(
     source: &[u8],
     jumps: [usize; 3],
@@ -439,8 +443,11 @@ fn decode_huffman_4streams_x2(
 /// Decode 4 independent Huffman streams in lockstep using the 11-bit X1 table
 /// (5 symbols per refill packed into 4 single 8-byte stores, full 4-way L1d ILP,
 /// split `nb01`/`nb23` bit counters to avoid vectorization overhead).
-#[cfg_attr(all(feature = "simd", target_arch = "x86_64"), archmage::autoversion)]
-#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(always))]
+#[cfg_attr(
+    all(feature = "simd", target_arch = "x86_64"),
+    archmage::autoversion(v3)
+)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
 fn decode_huffman_4streams(
     source: &[u8],
     jumps: [usize; 3],
@@ -615,8 +622,11 @@ fn decode_5syms_into(rem: &mut &[u8], c: &mut u8, table: &[u16; 2048], dst: &mut
 }
 
 /// Decode a single Huffman stream directly into `out`.
-#[cfg_attr(all(feature = "simd", target_arch = "x86_64"), archmage::autoversion)]
-#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(always))]
+#[cfg_attr(
+    all(feature = "simd", target_arch = "x86_64"),
+    archmage::autoversion(v3)
+)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
 fn decode_huffman_1stream(
     stream: &[u8],
     huff_table: &HuffmanTable,

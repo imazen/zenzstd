@@ -6,36 +6,16 @@ use crate::common::MAX_BLOCK_SIZE;
 use crate::encoding::block_header::BlockHeader;
 use crate::encoding::block_splitter;
 use crate::encoding::compress_params::encoder_params_for_level;
-use crate::encoding::frame_compressor::{CompressState, FseTables};
+use crate::encoding::frame_compressor::EntropyScratch;
 use crate::encoding::frame_header::FrameHeader;
 use crate::encoding::ldm::{LdmMatch, LdmState, MAX_LDM_WINDOW_LOG, MIN_WINDOW_LOG};
 use crate::encoding::levels::zstd_levels::{
     compress_level, compress_level_slice, compress_level_slice_ldm,
 };
 use crate::encoding::zstd_match::MatchState;
-use crate::encoding::{CompressionLevel, EncoderDictionary, Matcher, Sequence};
+use crate::encoding::{CompressionLevel, EncoderDictionary};
 use crate::error::CompressError;
 use crate::xxhash64::XxHash64;
-
-/// Zero-sized placeholder `Matcher` so [`Compressor`] can reuse [`CompressState`]
-/// and [`compress_level`] without allocating the legacy 128 KiB `MatchGeneratorDriver`.
-struct NoopMatcher;
-
-impl Matcher for NoopMatcher {
-    fn get_next_space(&mut self) -> Vec<u8> {
-        Vec::new()
-    }
-    fn get_last_space(&mut self) -> &[u8] {
-        &[]
-    }
-    fn commit_space(&mut self, _space: Vec<u8>) {}
-    fn skip_matching(&mut self) {}
-    fn start_matching(&mut self, _handle_sequence: impl for<'a> FnMut(Sequence<'a>)) {}
-    fn reset(&mut self, _level: CompressionLevel) {}
-    fn window_size(&self) -> u64 {
-        0
-    }
-}
 
 /// Reusable Zstandard compressor with configurable level, content checksum,
 /// dictionary, and cooperative cancellation.
@@ -61,7 +41,7 @@ pub struct Compressor {
     ldm: bool,
     window_log: Option<u32>,
     dictionary: Option<EncoderDictionary>,
-    state: CompressState<NoopMatcher>,
+    state: EntropyScratch,
     match_state: Option<MatchState>,
     ldm_state: Option<LdmState>,
     ldm_matches: Vec<LdmMatch>,
@@ -84,15 +64,7 @@ impl Compressor {
             ldm: false,
             window_log: None,
             dictionary: None,
-            state: CompressState {
-                matcher: NoopMatcher,
-                last_huff_table: None,
-                fse_tables: FseTables::new(),
-                block_scratch: Vec::new(),
-                lit_buf: Vec::new(),
-                seq_buf: Vec::new(),
-                seq_codes: Vec::new(),
-            },
+            state: EntropyScratch::new(),
             match_state: None,
             ldm_state: None,
             ldm_matches: Vec::new(),
@@ -319,17 +291,7 @@ impl Compressor {
         }
 
         // Seed or clear per-frame entropy table history.
-        if let Some(dict) = self.dictionary.as_ref() {
-            self.state.last_huff_table = dict.huff_table.clone();
-            self.state.fse_tables.ll_previous = dict.fse_ll.clone();
-            self.state.fse_tables.ml_previous = dict.fse_ml.clone();
-            self.state.fse_tables.of_previous = dict.fse_of.clone();
-        } else {
-            self.state.last_huff_table = None;
-            self.state.fse_tables.ll_previous = None;
-            self.state.fse_tables.ml_previous = None;
-            self.state.fse_tables.of_previous = None;
-        }
+        self.state.reset_for_dict(self.dictionary.as_ref());
 
         let src_len_u64 = input.len() as u64;
         let dict_id = self.dictionary.as_ref().map(|d| d.id as u64);

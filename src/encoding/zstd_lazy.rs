@@ -42,22 +42,61 @@ fn read_u64_le(src: &[u8], pos: usize) -> u64 {
 }
 
 /// Compute `(row_index, tag_byte)` for a `RowHashTable` from an already-loaded `u64`.
-///
-/// The top `row_log` bits select the 16-entry row, and the next 7 bits (with MSB
-/// set to `1`, range `0x80..=0xFF`) form the SIMD comparison tag so empty `0x00`
-/// slots never produce false tag matches.
+/// Precomputed `(shift, prime)` for `row_hash_and_tag` from `min_match` (4..=7).
+/// Avoids const-generic duplication across MML while keeping the exact same
+/// 2-instruction `(val << shift).wrapping_mul(prime)` hash.
 #[inline(always)]
-fn row_hash_and_tag<const MML: u32>(val: u64, row_log: u32) -> (usize, u8) {
-    let full = match MML {
-        5 => (val << 24).wrapping_mul(PRIME_5),
-        6 => (val << 16).wrapping_mul(PRIME_6),
-        7 => (val << 8).wrapping_mul(PRIME_7),
+fn row_hash_params(min_match: u32) -> (u32, u64) {
+    match min_match {
+        5 => (24, PRIME_5),
+        6 => (16, PRIME_6),
+        7 => (8, PRIME_7),
         // 4-byte key shifted into top 32 bits for full 64-bit avalanche into row + tag.
-        _ => (val << 32).wrapping_mul(PRIME_5),
-    };
-    let row = (full >> (64 - row_log)) as usize;
-    let tag = 0x80u8 | (((full >> (57 - row_log)) & 0x7F) as u8);
+        _ => (32, PRIME_5),
+    }
+}
+
+/// Compute `(row_index, tag_byte)` from an already-loaded `u64` with hoisted shifts.
+#[inline(always)]
+fn row_hash_and_tag_fast(
+    val: u64,
+    row_shift: u32,
+    tag_shift: u32,
+    mml_shift: u32,
+    mml_prime: u64,
+) -> (usize, u8) {
+    let full = (val << mml_shift).wrapping_mul(mml_prime);
+    let row = (full >> row_shift) as usize;
+    let tag = 0x80u8 | (((full >> tag_shift) & 0x7F) as u8);
     (row, tag)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn row_insert_raw(
+    heads: &mut [u8],
+    tags: &mut [[u8; 16]],
+    entries: &mut [[u32; 16]],
+    row_mask: usize,
+    row_shift: u32,
+    tag_shift: u32,
+    chunks_shift: u32,
+    slot_mask: usize,
+    src: &[u8],
+    pos: usize,
+    buf_base: u32,
+    mml_shift: u32,
+    mml_prime: u64,
+) {
+    let v = read_u64_le(src, pos);
+    let (row, tag) = row_hash_and_tag_fast(v, row_shift, tag_shift, mml_shift, mml_prime);
+    let row_idx = row & row_mask;
+    let slot = (heads[row_idx].wrapping_sub(1) as usize) & slot_mask;
+    heads[row_idx] = slot as u8;
+    let chunk = (row_idx << chunks_shift) | (slot >> 4);
+    let lane = slot & 15;
+    tags[chunk][lane] = tag;
+    entries[chunk][lane] = buf_base + pos as u32;
 }
 
 /// 16-, 32-, or 64-way SIMD row-based hash table for Greedy/Lazy/Lazy2 (`search_log <= 6`).
@@ -131,58 +170,6 @@ impl RowHashTable {
         self.next_to_update = self.next_to_update.saturating_sub(drop);
     }
 
-    #[inline(always)]
-    fn insert_at<const MML: u32, const CHUNKS: usize>(
-        &mut self,
-        src: &[u8],
-        pos: usize,
-        buf_base: u32,
-    ) {
-        let row_mask_slots = (CHUNKS * 16 - 1) as u8;
-        let v = read_u64_le(src, pos);
-        let (row, tag) = row_hash_and_tag::<MML>(v, self.row_log);
-        let row_idx = row & (self.heads.len() - 1);
-        let slot = self.heads[row_idx].wrapping_sub(1) & row_mask_slots;
-        self.heads[row_idx] = slot;
-        let chunk = row_idx * CHUNKS + ((slot as usize) >> 4);
-        let lane = (slot as usize) & 15;
-        self.tags[chunk][lane] = tag;
-        self.entries[chunk][lane] = buf_base + pos as u32;
-    }
-
-    fn prefill_dict_chunks<const CHUNKS: usize>(
-        &mut self,
-        src: &[u8],
-        dict_len: usize,
-        min_match: u32,
-        buf_base: u32,
-    ) {
-        let end = dict_len.saturating_sub(7);
-        match min_match {
-            5 => {
-                for p in 0..end {
-                    self.insert_at::<5, CHUNKS>(src, p, buf_base);
-                }
-            }
-            6 => {
-                for p in 0..end {
-                    self.insert_at::<6, CHUNKS>(src, p, buf_base);
-                }
-            }
-            7.. => {
-                for p in 0..end {
-                    self.insert_at::<7, CHUNKS>(src, p, buf_base);
-                }
-            }
-            _ => {
-                for p in 0..end {
-                    self.insert_at::<4, CHUNKS>(src, p, buf_base);
-                }
-            }
-        }
-        self.next_to_update = dict_len;
-    }
-
     pub(crate) fn prefill_dict(
         &mut self,
         src: &[u8],
@@ -190,108 +177,153 @@ impl RowHashTable {
         min_match: u32,
         buf_base: u32,
     ) {
-        match self.chunks {
-            1 => self.prefill_dict_chunks::<1>(src, dict_len, min_match, buf_base),
-            2 => self.prefill_dict_chunks::<2>(src, dict_len, min_match, buf_base),
-            _ => self.prefill_dict_chunks::<4>(src, dict_len, min_match, buf_base),
+        let (mml_shift, mml_prime) = row_hash_params(min_match);
+        let row_mask = self.heads.len() - 1;
+        let row_shift = 64 - self.row_log;
+        let tag_shift = 57 - self.row_log;
+        let chunks_shift = self.chunks.trailing_zeros().min(2);
+        let slot_mask = (16usize << chunks_shift) - 1;
+        let end = dict_len.saturating_sub(7);
+        for p in 0..end {
+            row_insert_raw(
+                &mut self.heads,
+                &mut self.tags,
+                &mut self.entries,
+                row_mask,
+                row_shift,
+                tag_shift,
+                chunks_shift,
+                slot_mask,
+                src,
+                p,
+                buf_base,
+                mml_shift,
+                mml_prime,
+            );
         }
+        self.next_to_update = dict_len;
     }
 }
 
-/// Search `row_table` at `pos` using `matcher` (16-, 32-, or 64-way SIMD tag comparison),
-/// inserting `pos` into the row right after searching while the cache line is hot.
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "wasm32"
+    )
+))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn search_row<const MML: u32, const CHUNKS: usize, M: TagMatcher>(
+fn row_insert_const<const CHUNKS: usize>(
+    heads: &mut [u8],
+    tags: &mut [[u8; 16]],
+    entries: &mut [[u32; 16]],
+    row_mask: usize,
+    row_shift: u32,
+    tag_shift: u32,
+    src: &[u8],
+    pos: usize,
+    buf_base: u32,
+    mml_shift: u32,
+    mml_prime: u64,
+) {
+    let slot_mask = CHUNKS * 16 - 1;
+    let v = read_u64_le(src, pos);
+    let (row, tag) = row_hash_and_tag_fast(v, row_shift, tag_shift, mml_shift, mml_prime);
+    let row_idx = row & row_mask;
+    let slot = (heads[row_idx].wrapping_sub(1) as usize) & slot_mask;
+    heads[row_idx] = slot as u8;
+    let chunk = row_idx * CHUNKS + (slot >> 4);
+    let lane = slot & 15;
+    tags[chunk][lane] = tag;
+    entries[chunk][lane] = buf_base + pos as u32;
+}
+
+/// Search `row_table` at `pos` using `matcher` (compile-time 16-, 32-, or 64-way
+/// SIMD tag comparison), inserting `pos` into the row right after searching while
+/// the cache line is hot.
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "wasm32"
+    )
+))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn search_row_const<const CHUNKS: usize, M: TagMatcher>(
     matcher: M,
     src: &[u8],
     pos: usize,
     buf_base: u32,
-    row_table: &mut RowHashTable,
+    heads: &mut [u8],
+    tags: &mut [[u8; 16]],
+    entries: &mut [[u32; 16]],
+    row_mask: usize,
+    row_shift: u32,
+    tag_shift: u32,
+    next_to_update: &mut usize,
     rep: &RepCodes,
     lit_len: u32,
     depth_mask: u64,
     window_size: usize,
+    min_match: usize,
+    mml_shift: u32,
+    mml_prime: u64,
     min_useful_len: usize,
     lazy_skipping: bool,
 ) -> Option<MatchCandidate> {
-    let min_match = MML as usize;
     let src_len = src.len();
     if pos + 8 > src_len {
         return None;
     }
 
+    let slot_mask = CHUNKS * 16 - 1;
+
     // Single `u64` load shared across repcode checks, row hash, and head comparison.
     let v = read_u64_le(src, pos);
     let target4 = v as u32;
 
-    // 1. Inlined repcode checks (all 3 repcodes, reusing `target4`).
-    let mut best: Option<MatchCandidate> = None;
-    let primary_off = if lit_len == 0 { rep.rep[1] } else { rep.rep[0] } as usize;
-    if primary_off > 0 && primary_off <= pos && primary_off <= window_size {
-        let ref_pos = pos - primary_off;
-        if read_u32_le(src, ref_pos) == target4 {
-            let ml = 4 + count_match(&src[pos + 4..], &src[ref_pos + 4..]);
-            if ml >= min_match {
-                let mc = MatchCandidate {
-                    off_base: 1,
-                    match_len: ml as u32,
-                };
-                if ml >= 128 {
-                    row_table.next_to_update = row_table.next_to_update.max(pos + 1);
-                    return Some(mc);
-                }
-                best = Some(mc);
-            }
-        }
-    }
-    let secondary_off = if lit_len == 0 { rep.rep[2] } else { rep.rep[1] } as usize;
-    if secondary_off > 0 && secondary_off <= pos && secondary_off <= window_size {
-        let ref_pos = pos - secondary_off;
-        if read_u32_le(src, ref_pos) == target4 {
-            let ml = 4 + count_match(&src[pos + 4..], &src[ref_pos + 4..]);
-            if ml >= min_match && best.is_none_or(|b| ml > b.match_len as usize) {
-                let mc = MatchCandidate {
-                    off_base: 2,
-                    match_len: ml as u32,
-                };
-                if ml >= 128 {
-                    row_table.next_to_update = row_table.next_to_update.max(pos + 1);
-                    return Some(mc);
-                }
-                best = Some(mc);
-            }
-        }
-    }
-    let third_off = if lit_len == 0 {
-        rep.rep[0].wrapping_sub(1)
+    // 1. Check all 3 repcodes using one branchless `lit_len == 0` select and
+    //    one shared compact `count_match` site.
+    let rep_offs = if lit_len == 0 {
+        [rep.rep[1], rep.rep[2], rep.rep[0].wrapping_sub(1)]
     } else {
-        rep.rep[2]
-    } as usize;
-    if third_off > 0 && third_off <= pos && third_off <= window_size {
-        let ref_pos = pos - third_off;
-        if read_u32_le(src, ref_pos) == target4 {
-            let ml = 4 + count_match(&src[pos + 4..], &src[ref_pos + 4..]);
-            if ml >= min_match && best.is_none_or(|b| ml > b.match_len as usize) {
-                let mc = MatchCandidate {
-                    off_base: 3,
-                    match_len: ml as u32,
-                };
-                if ml >= 128 {
-                    row_table.next_to_update = row_table.next_to_update.max(pos + 1);
-                    return Some(mc);
+        rep.rep
+    };
+    let mut best: Option<MatchCandidate> = None;
+    for (rep_idx, &off_u32) in rep_offs.iter().enumerate() {
+        let off = off_u32 as usize;
+        if off > 0 && off <= pos && off <= window_size {
+            let ref_pos = pos - off;
+            if read_u32_le(src, ref_pos) == target4 {
+                let ml = 4 + count_match(&src[pos + 4..], &src[ref_pos + 4..]);
+                if ml >= min_match && best.is_none_or(|b| ml > b.match_len as usize) {
+                    let mc = MatchCandidate {
+                        off_base: (rep_idx as u32) + 1,
+                        match_len: ml as u32,
+                    };
+                    if ml >= 128 {
+                        *next_to_update = (*next_to_update).max(pos + 1);
+                        return Some(mc);
+                    }
+                    best = Some(mc);
                 }
-                best = Some(mc);
             }
         }
     }
 
     // 2. Catch up uninserted positions up to `pos`.
-    let mut idx = row_table.next_to_update;
+    let mut idx = *next_to_update;
     if idx < pos {
         if lazy_skipping {
             if idx + 8 <= src_len {
-                row_table.insert_at::<MML, CHUNKS>(src, idx, buf_base);
+                row_insert_const::<CHUNKS>(
+                    heads, tags, entries, row_mask, row_shift, tag_shift, src, idx, buf_base,
+                    mml_shift, mml_prime,
+                );
             }
         } else {
             // Cap catch-up window after long skips so we never stall.
@@ -300,40 +332,36 @@ fn search_row<const MML: u32, const CHUNKS: usize, M: TagMatcher>(
             }
             let catch_end = pos.min(src_len.saturating_sub(7));
             while idx < catch_end {
-                row_table.insert_at::<MML, CHUNKS>(src, idx, buf_base);
+                row_insert_const::<CHUNKS>(
+                    heads, tags, entries, row_mask, row_shift, tag_shift, src, idx, buf_base,
+                    mml_shift, mml_prime,
+                );
                 idx += 1;
             }
         }
     }
 
     // 3. SIMD 16/32/64-tag compare on the hot row using already-loaded `v`.
-    let row_slots = CHUNKS * 16;
-    let slot_mask = row_slots - 1;
-    let (row, tag) = row_hash_and_tag::<MML>(v, row_table.row_log);
-    let row_mask = row_table.heads.len() - 1;
+    let (row, tag) = row_hash_and_tag_fast(v, row_shift, tag_shift, mml_shift, mml_prime);
     let row_idx = row & row_mask;
     let base_chunk = row_idx * CHUNKS;
 
-    let head = (row_table.heads[row_idx] as usize) & slot_mask;
-    let mut rot_mask: u64 = match CHUNKS {
-        1 => {
-            let m0 = matcher.match16(&row_table.tags[base_chunk], tag);
-            (m0.rotate_right(head as u32) as u64) & depth_mask
-        }
-        2 => {
-            let m0 = matcher.match16(&row_table.tags[base_chunk], tag) as u32;
-            let m1 = matcher.match16(&row_table.tags[base_chunk + 1], tag) as u32;
-            let raw = m0 | (m1 << 16);
-            (raw.rotate_right(head as u32) as u64) & depth_mask
-        }
-        _ => {
-            let m0 = matcher.match16(&row_table.tags[base_chunk], tag) as u64;
-            let m1 = matcher.match16(&row_table.tags[base_chunk + 1], tag) as u64;
-            let m2 = matcher.match16(&row_table.tags[base_chunk + 2], tag) as u64;
-            let m3 = matcher.match16(&row_table.tags[base_chunk + 3], tag) as u64;
-            let raw = m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
-            raw.rotate_right(head as u32) & depth_mask
-        }
+    let head = (heads[row_idx] as usize) & slot_mask;
+    let mut rot_mask: u64 = if CHUNKS == 1 {
+        let m0 = matcher.match16(&tags[base_chunk], tag);
+        (m0.rotate_right(head as u32) as u64) & depth_mask
+    } else if CHUNKS == 2 {
+        let m0 = matcher.match16(&tags[base_chunk], tag) as u32;
+        let m1 = matcher.match16(&tags[base_chunk + 1], tag) as u32;
+        let raw = m0 | (m1 << 16);
+        (raw.rotate_right(head as u32) as u64) & depth_mask
+    } else {
+        let m0 = matcher.match16(&tags[base_chunk], tag) as u64;
+        let m1 = matcher.match16(&tags[base_chunk + 1], tag) as u64;
+        let m2 = matcher.match16(&tags[base_chunk + 2], tag) as u64;
+        let m3 = matcher.match16(&tags[base_chunk + 3], tag) as u64;
+        let raw = m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+        raw.rotate_right(head as u32) & depth_mask
     };
 
     let mut req_len = match best {
@@ -347,7 +375,9 @@ fn search_row<const MML: u32, const CHUNKS: usize, M: TagMatcher>(
     if rot_mask != 0 && pos + req_len <= src_len {
         let mut tail_off = req_len - 4;
         let mut tail4 = read_u32_le(src, pos + tail_off);
-        let row_chunks = &row_table.entries[base_chunk..base_chunk + CHUNKS];
+        let row_chunks: &[[u32; 16]; CHUNKS] = (&entries[base_chunk..base_chunk + CHUNKS])
+            .try_into()
+            .unwrap();
 
         while rot_mask != 0 {
             let rel = rot_mask.trailing_zeros() as usize;
@@ -388,38 +418,33 @@ fn search_row<const MML: u32, const CHUNKS: usize, M: TagMatcher>(
 
     // 4. Insert `pos` into the same already-hot row.
     let new_slot = head.wrapping_sub(1) & slot_mask;
-    row_table.heads[row_idx] = new_slot as u8;
+    heads[row_idx] = new_slot as u8;
     let ins_chunk = base_chunk + (new_slot >> 4);
     let ins_lane = new_slot & 15;
-    row_table.tags[ins_chunk][ins_lane] = tag;
-    row_table.entries[ins_chunk][ins_lane] = cur_vpos;
-    row_table.next_to_update = pos + 1;
+    tags[ins_chunk][ins_lane] = tag;
+    entries[ins_chunk][ins_lane] = cur_vpos;
+    *next_to_update = pos + 1;
 
     best
 }
 
-/// Minimum match length required for a candidate at `pos + 1` to beat `cur` under `is_better_lazy`.
-#[inline(always)]
-fn lazy_min_useful_len(cur: &MatchCandidate, min_match: usize) -> usize {
-    // Need `other.ml * 4 - offset_cost > cur.gain() + 4`, with `offset_cost >= 1`
-    // => `other.ml * 4 >= cur.gain() + 6` => `other.ml >= (cur.gain() + 9) / 4`.
-    ((cur.gain() + 9) / 4).max(min_match as i64) as usize
-}
-
-/// Minimum match length required for a candidate at `pos + 2` to beat `cur` in Lazy2.
-#[inline(always)]
-fn lazy2_min_useful_len(cur: &MatchCandidate, min_match: usize) -> usize {
-    // Need `other.ml * 4 - offset_cost > cur.gain() + 6`, with `offset_cost >= 1`
-    // => `other.ml * 4 >= cur.gain() + 8` => `other.ml >= (cur.gain() + 11) / 4`.
-    ((cur.gain() + 11) / 4).max(min_match as i64) as usize
-}
-
-/// Generic SIMD row-hash compressor for Greedy (`lazy_level = 0`), Lazy (`1`),
-/// and Lazy2 (`2`), const-specialized on `MML` (`4` or `5`), `CHUNKS` (`1`/`2`/`4`),
-/// and `TagMatcher`.
+/// Const-`CHUNKS` SIMD row-hash compression kernel shared across `min_match`
+/// and `lazy_level` (0=Greedy, 1=Lazy, 2=Lazy2).
+///
+/// Specializing on `CHUNKS` (1, 2, 4) eliminates bounds checks and multiplies
+/// inside the hot SIMD row search, while routing `pos`, `pos+1`, and `pos+2`
+/// through one lexical `search_row_const` call cuts codegen 3x (~11 KiB vs 35 KiB).
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "wasm32"
+    )
+))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn compress_row_t<const MML: u32, const CHUNKS: usize, M: TagMatcher>(
+fn compress_row_chunks_t<const CHUNKS: usize, M: TagMatcher>(
     matcher: M,
     src: &[u8],
     dict_len: usize,
@@ -438,6 +463,8 @@ fn compress_row_t<const MML: u32, const CHUNKS: usize, M: TagMatcher>(
     literals.reserve(src_len);
     sequences.reserve(src_len / 32 + 4);
 
+    let min_match = if params.min_match == 5 { 5 } else { 4 };
+    let (mml_shift, mml_prime) = row_hash_params(min_match as u32);
     let window_size = params.window_size();
     let max_slots = CHUNKS * 16;
     let depth = params.search_depth().min(max_slots);
@@ -453,92 +480,103 @@ fn compress_row_t<const MML: u32, const CHUNKS: usize, M: TagMatcher>(
     };
     let lazy_stop_len: u32 = if lazy_level <= 1 { 64 } else { 128 };
 
+    let row_shift = 64 - row_table.row_log;
+    let tag_shift = 57 - row_table.row_log;
+    let row_mask = row_table.heads.len() - 1;
+    let heads: &mut [u8] = row_table.heads.as_mut_slice();
+    let tags: &mut [[u8; 16]] = row_table.tags.as_mut_slice();
+    let entries: &mut [[u32; 16]] = row_table.entries.as_mut_slice();
+    let mut next_to_update = row_table.next_to_update.max(dict_len);
+
     let mut rep = RepCodes { rep: *initial_rep };
     let mut anchor = dict_len;
     let mut pos = dict_len;
     let end = src.len().saturating_sub(8);
-    row_table.next_to_update = row_table.next_to_update.max(dict_len);
     let mut lazy_skipping = false;
 
     while pos < end {
-        let ll = (pos - anchor) as u32;
-        let m0 = match search_row::<MML, CHUNKS, M>(
-            matcher,
-            src,
-            pos,
-            buf_base,
-            row_table,
-            &rep,
-            ll,
-            depth_mask,
-            window_size,
-            MML as usize,
-            lazy_skipping,
-        ) {
-            Some(m) => m,
-            None => {
-                let step = ((pos - anchor) >> 7) + 1;
-                pos += step;
-                lazy_skipping = step > K_LAZY_SKIPPING_STEP;
+        let mut best_pos = pos;
+        let mut best_match: Option<MatchCandidate> = None;
+        let mut probe_pos = pos;
+        let mut probe_stage: u8 = 0; // 0 = initial, 1 = lazy (+1), 2 = lazy2 (+2)
+        let mut probe_min_len = min_match;
+        let mut probe_skip = lazy_skipping;
+
+        loop {
+            let probe_ll = (probe_pos - anchor) as u32;
+            let found = search_row_const::<CHUNKS, _>(
+                matcher,
+                src,
+                probe_pos,
+                buf_base,
+                heads,
+                tags,
+                entries,
+                row_mask,
+                row_shift,
+                tag_shift,
+                &mut next_to_update,
+                &rep,
+                probe_ll,
+                depth_mask,
+                window_size,
+                min_match,
+                mml_shift,
+                mml_prime,
+                probe_min_len,
+                probe_skip,
+            );
+            if probe_stage == 0 {
+                let Some(m0) = found else {
+                    let step = ((pos - anchor) >> 7) + 1;
+                    pos += step;
+                    lazy_skipping = step > K_LAZY_SKIPPING_STEP;
+                    break;
+                };
+                best_pos = pos;
+                best_match = Some(m0);
+            } else if probe_stage == 1 {
+                let cur = best_match.unwrap();
+                if let Some(m1) = found
+                    && cur.is_better_lazy(&m1)
+                {
+                    best_pos += 1;
+                    best_match = Some(m1);
+                } else if lazy_level >= 2 && cur.match_len < 32 && best_pos + 2 < end {
+                    probe_stage = 2;
+                    probe_pos = best_pos + 2;
+                    probe_min_len = lazy2_min_useful_len(&cur, min_match);
+                    probe_skip = false;
+                    continue;
+                } else {
+                    break;
+                }
+            } else {
+                let cur = best_match.unwrap();
+                if let Some(m2) = found
+                    && m2.gain() > cur.gain() + 6
+                {
+                    best_pos += 2;
+                    best_match = Some(m2);
+                } else {
+                    break;
+                }
+            }
+
+            let cur = best_match.unwrap();
+            if lazy_level >= 1 && cur.match_len < lazy_stop_len && best_pos + 1 < end {
+                probe_stage = 1;
+                probe_pos = best_pos + 1;
+                probe_min_len = lazy_min_useful_len(&cur, min_match);
+                probe_skip = false;
                 continue;
             }
-        };
-
-        let mut best_pos = pos;
-        let mut best_match = m0;
-
-        // True looping Lazy / Lazy2 advancement (matching C libzstd): whenever a
-        // better match is found at `best_pos + 1` (or `best_pos + 2` for Lazy2),
-        // advance `best_pos` and keep searching until a local peak is reached.
-        if lazy_level >= 1 {
-            while best_match.match_len < lazy_stop_len && best_pos + 1 < end {
-                let ll1 = (best_pos + 1 - anchor) as u32;
-                let min_l1 = lazy_min_useful_len(&best_match, MML as usize);
-                if let Some(m1) = search_row::<MML, CHUNKS, M>(
-                    matcher,
-                    src,
-                    best_pos + 1,
-                    buf_base,
-                    row_table,
-                    &rep,
-                    ll1,
-                    depth_mask,
-                    window_size,
-                    min_l1,
-                    false,
-                ) {
-                    if best_match.is_better_lazy(&m1) {
-                        best_pos += 1;
-                        best_match = m1;
-                        continue;
-                    }
-                }
-                if lazy_level >= 2 && best_match.match_len < 32 && best_pos + 2 < end {
-                    let ll2 = (best_pos + 2 - anchor) as u32;
-                    let min_l2 = lazy2_min_useful_len(&best_match, MML as usize);
-                    if let Some(m2) = search_row::<MML, CHUNKS, M>(
-                        matcher,
-                        src,
-                        best_pos + 2,
-                        buf_base,
-                        row_table,
-                        &rep,
-                        ll2,
-                        depth_mask,
-                        window_size,
-                        min_l2,
-                        false,
-                    ) {
-                        if m2.gain() > best_match.gain() + 6 {
-                            best_pos += 2;
-                            best_match = m2;
-                            continue;
-                        }
-                    }
-                }
-                break;
-            }
+            break;
         }
+
+        let Some(best_match) = best_match else {
+            continue;
+        };
 
         // Backward match extension up to `anchor` (keeping repcode `lit_len > 0` invariant).
         let mut m_pos = best_pos;
@@ -581,34 +619,410 @@ fn compress_row_t<const MML: u32, const CHUNKS: usize, M: TagMatcher>(
         );
 
         let me = m_pos + ml;
-        // Bounded post-match row update: index up to `post_match_eager` positions
-        // inside the match plus 1 near match end so future blocks match into the body.
         let limit = me.min(end);
-        let start = row_table.next_to_update;
+        let start = next_to_update;
         if start < limit {
             let eager_end = (start + post_match_eager).min(limit);
             for p in start..eager_end {
-                row_table.insert_at::<MML, CHUNKS>(src, p, buf_base);
+                row_insert_const::<CHUNKS>(
+                    heads, tags, entries, row_mask, row_shift, tag_shift, src, p, buf_base,
+                    mml_shift, mml_prime,
+                );
             }
             if limit >= eager_end + 2 {
-                row_table.insert_at::<MML, CHUNKS>(src, limit - 2, buf_base);
+                row_insert_const::<CHUNKS>(
+                    heads,
+                    tags,
+                    entries,
+                    row_mask,
+                    row_shift,
+                    tag_shift,
+                    src,
+                    limit - 2,
+                    buf_base,
+                    mml_shift,
+                    mml_prime,
+                );
             }
         }
-        row_table.next_to_update = me;
+        next_to_update = me;
 
         pos = me;
         anchor = pos;
         lazy_skipping = false;
     }
 
+    row_table.next_to_update = next_to_update;
     if anchor < src.len() {
         literals.extend_from_slice(&src[anchor..]);
     }
 }
 
+/// Compact runtime-`chunks` scalar fallback (never instantiated on AVX2/NEON/WASM128
+/// hot paths; avoids 3x codegen duplication for the cold pre-2013 scalar tier).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn compress_row_impl_scalar(
+    src: &[u8],
+    dict_len: usize,
+    buf_base: u32,
+    params: &CompressionParams,
+    row_table: &mut RowHashTable,
+    initial_rep: &[u32; 3],
+    lazy_level: u8,
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) {
+    literals.clear();
+    sequences.clear();
+
+    let src_len = src.len() - dict_len;
+    literals.reserve(src_len);
+    sequences.reserve(src_len / 32 + 4);
+
+    let min_match = if params.min_match == 5 { 5 } else { 4 };
+    let (mml_shift, mml_prime) = row_hash_params(min_match as u32);
+    let window_size = params.window_size();
+    let chunks_shift = row_table.chunks.trailing_zeros().min(2);
+    let chunks = 1usize << chunks_shift;
+    let max_slots = 16usize << chunks_shift;
+    let slot_mask = max_slots - 1;
+    let depth = params.search_depth().min(max_slots);
+    let depth_mask: u64 = if depth >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << depth) - 1
+    };
+    let post_match_eager: usize = match lazy_level {
+        0 => 2,
+        1 => 3,
+        _ => 4,
+    };
+    let lazy_stop_len: u32 = if lazy_level <= 1 { 64 } else { 128 };
+
+    let row_shift = 64 - row_table.row_log;
+    let tag_shift = 57 - row_table.row_log;
+    let row_mask = row_table.heads.len() - 1;
+    let heads: &mut [u8] = row_table.heads.as_mut_slice();
+    let tags: &mut [[u8; 16]] = row_table.tags.as_mut_slice();
+    let entries: &mut [[u32; 16]] = row_table.entries.as_mut_slice();
+    let mut next_to_update = row_table.next_to_update.max(dict_len);
+
+    let mut rep = RepCodes { rep: *initial_rep };
+    let mut anchor = dict_len;
+    let mut pos = dict_len;
+    let end = src.len().saturating_sub(8);
+    let mut lazy_skipping = false;
+
+    while pos < end {
+        let mut best_pos = pos;
+        let mut best_match: Option<MatchCandidate> = None;
+        let mut probe_pos = pos;
+        let mut probe_stage: u8 = 0;
+        let mut probe_min_len = min_match;
+        let mut probe_skip = lazy_skipping;
+
+        loop {
+            let found = if probe_pos + 8 > src.len() {
+                None
+            } else {
+                let probe_ll = (probe_pos - anchor) as u32;
+                let v = read_u64_le(src, probe_pos);
+                let target4 = v as u32;
+                let rep_offs = if probe_ll == 0 {
+                    [rep.rep[1], rep.rep[2], rep.rep[0].wrapping_sub(1)]
+                } else {
+                    rep.rep
+                };
+                let mut best: Option<MatchCandidate> = None;
+                let mut early = false;
+                for (rep_idx, &off_u32) in rep_offs.iter().enumerate() {
+                    let off = off_u32 as usize;
+                    if off > 0 && off <= probe_pos && off <= window_size {
+                        let ref_pos = probe_pos - off;
+                        if read_u32_le(src, ref_pos) == target4 {
+                            let ml = 4 + count_match(&src[probe_pos + 4..], &src[ref_pos + 4..]);
+                            if ml >= min_match && best.is_none_or(|b| ml > b.match_len as usize) {
+                                let mc = MatchCandidate {
+                                    off_base: (rep_idx as u32) + 1,
+                                    match_len: ml as u32,
+                                };
+                                best = Some(mc);
+                                if ml >= 128 {
+                                    next_to_update = next_to_update.max(probe_pos + 1);
+                                    early = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !early {
+                    let mut idx = next_to_update;
+                    if idx < probe_pos {
+                        if probe_skip {
+                            if idx + 8 <= src.len() {
+                                row_insert_raw(
+                                    heads,
+                                    tags,
+                                    entries,
+                                    row_mask,
+                                    row_shift,
+                                    tag_shift,
+                                    chunks_shift,
+                                    slot_mask,
+                                    src,
+                                    idx,
+                                    buf_base,
+                                    mml_shift,
+                                    mml_prime,
+                                );
+                            }
+                        } else {
+                            if probe_pos - idx > 64 {
+                                idx = probe_pos - 64;
+                            }
+                            let catch_end = probe_pos.min(src.len().saturating_sub(7));
+                            while idx < catch_end {
+                                row_insert_raw(
+                                    heads,
+                                    tags,
+                                    entries,
+                                    row_mask,
+                                    row_shift,
+                                    tag_shift,
+                                    chunks_shift,
+                                    slot_mask,
+                                    src,
+                                    idx,
+                                    buf_base,
+                                    mml_shift,
+                                    mml_prime,
+                                );
+                                idx += 1;
+                            }
+                        }
+                    }
+                    let (row, tag) =
+                        row_hash_and_tag_fast(v, row_shift, tag_shift, mml_shift, mml_prime);
+                    let row_idx = row & row_mask;
+                    let base_chunk = row_idx << chunks_shift;
+                    let head = (heads[row_idx] as usize) & slot_mask;
+                    let mut raw = 0u64;
+                    for c in 0..chunks {
+                        raw |= (ScalarTagMatcher.match16(&tags[base_chunk + c], tag) as u64)
+                            << (c * 16);
+                    }
+                    let mut rot_mask = match chunks_shift {
+                        0 => ((raw as u16).rotate_right(head as u32) as u64) & depth_mask,
+                        1 => ((raw as u32).rotate_right(head as u32) as u64) & depth_mask,
+                        _ => raw.rotate_right(head as u32) & depth_mask,
+                    };
+                    let mut req_len = match best {
+                        Some(b) => (b.match_len as usize) + 1,
+                        None => probe_min_len.max(min_match),
+                    };
+                    let cur_vpos = buf_base + probe_pos as u32;
+                    let max_dist = probe_pos.min(window_size) as u32;
+                    if rot_mask != 0 && probe_pos + req_len <= src.len() {
+                        let mut tail_off = req_len - 4;
+                        let mut tail4 = read_u32_le(src, probe_pos + tail_off);
+                        while rot_mask != 0 {
+                            let rel = rot_mask.trailing_zeros() as usize;
+                            rot_mask &= rot_mask - 1;
+                            let slot = (head + rel) & slot_mask;
+                            let cand_v = entries[base_chunk | (slot >> 4)][slot & 15];
+                            let dist = cur_vpos.wrapping_sub(cand_v);
+                            if dist.wrapping_sub(1) >= max_dist {
+                                break;
+                            }
+                            let cand = probe_pos - dist as usize;
+                            if read_u32_le(src, cand + tail_off) != tail4
+                                || read_u32_le(src, cand) != target4
+                            {
+                                continue;
+                            }
+                            let ml = 4 + count_match(&src[probe_pos + 4..], &src[cand + 4..]);
+                            if ml >= req_len {
+                                best = Some(MatchCandidate {
+                                    off_base: dist + 3,
+                                    match_len: ml as u32,
+                                });
+                                req_len = ml + 1;
+                                if ml >= 128 || probe_pos + req_len > src.len() {
+                                    break;
+                                }
+                                tail_off = req_len - 4;
+                                tail4 = read_u32_le(src, probe_pos + tail_off);
+                            }
+                        }
+                    }
+                    let new_slot = head.wrapping_sub(1) & slot_mask;
+                    heads[row_idx] = new_slot as u8;
+                    let ins_chunk = base_chunk | (new_slot >> 4);
+                    tags[ins_chunk][new_slot & 15] = tag;
+                    entries[ins_chunk][new_slot & 15] = cur_vpos;
+                    next_to_update = probe_pos + 1;
+                }
+                best
+            };
+
+            if probe_stage == 0 {
+                let Some(m0) = found else {
+                    let step = ((pos - anchor) >> 7) + 1;
+                    pos += step;
+                    lazy_skipping = step > K_LAZY_SKIPPING_STEP;
+                    break;
+                };
+                best_pos = pos;
+                best_match = Some(m0);
+            } else if probe_stage == 1 {
+                let cur = best_match.unwrap();
+                if let Some(m1) = found
+                    && cur.is_better_lazy(&m1)
+                {
+                    best_pos += 1;
+                    best_match = Some(m1);
+                } else if lazy_level >= 2 && cur.match_len < 32 && best_pos + 2 < end {
+                    probe_stage = 2;
+                    probe_pos = best_pos + 2;
+                    probe_min_len = lazy2_min_useful_len(&cur, min_match);
+                    probe_skip = false;
+                    continue;
+                } else {
+                    break;
+                }
+            } else {
+                let cur = best_match.unwrap();
+                if let Some(m2) = found
+                    && m2.gain() > cur.gain() + 6
+                {
+                    best_pos += 2;
+                    best_match = Some(m2);
+                } else {
+                    break;
+                }
+            }
+
+            let cur = best_match.unwrap();
+            if lazy_level >= 1 && cur.match_len < lazy_stop_len && best_pos + 1 < end {
+                probe_stage = 1;
+                probe_pos = best_pos + 1;
+                probe_min_len = lazy_min_useful_len(&cur, min_match);
+                probe_skip = false;
+                continue;
+            }
+            break;
+        }
+
+        let Some(best_match) = best_match else {
+            continue;
+        };
+
+        let mut m_pos = best_pos;
+        let mut ml = best_match.match_len as usize;
+        if best_match.off_base >= 4 {
+            let real_off = (best_match.off_base - 3) as usize;
+            let mut r_pos = m_pos - real_off;
+            while m_pos > anchor && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
+                m_pos -= 1;
+                r_pos -= 1;
+                ml += 1;
+            }
+        } else {
+            let orig_ll = (best_pos - anchor) as u32;
+            let real_off = rep.get_offset((best_match.off_base - 1) as usize, orig_ll) as usize;
+            if real_off > 0 && real_off <= m_pos {
+                let mut r_pos = m_pos - real_off;
+                let min_pos = if best_pos > anchor {
+                    anchor + 1
+                } else {
+                    anchor
+                };
+                while m_pos > min_pos && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
+                    m_pos -= 1;
+                    r_pos -= 1;
+                    ml += 1;
+                }
+            }
+        }
+
+        emit_match_fast(
+            src,
+            literals,
+            sequences,
+            &mut rep,
+            anchor,
+            m_pos,
+            best_match.off_base,
+            ml as u32,
+        );
+
+        let me = m_pos + ml;
+        let limit = me.min(end);
+        let start = next_to_update;
+        if start < limit {
+            let eager_end = (start + post_match_eager).min(limit);
+            for p in start..eager_end {
+                row_insert_raw(
+                    heads,
+                    tags,
+                    entries,
+                    row_mask,
+                    row_shift,
+                    tag_shift,
+                    chunks_shift,
+                    slot_mask,
+                    src,
+                    p,
+                    buf_base,
+                    mml_shift,
+                    mml_prime,
+                );
+            }
+            if limit >= eager_end + 2 {
+                row_insert_raw(
+                    heads,
+                    tags,
+                    entries,
+                    row_mask,
+                    row_shift,
+                    tag_shift,
+                    chunks_shift,
+                    slot_mask,
+                    src,
+                    limit - 2,
+                    buf_base,
+                    mml_shift,
+                    mml_prime,
+                );
+            }
+        }
+        next_to_update = me;
+
+        pos = me;
+        anchor = pos;
+        lazy_skipping = false;
+    }
+
+    row_table.next_to_update = next_to_update;
+    if anchor < src.len() {
+        literals.extend_from_slice(&src[anchor..]);
+    }
+}
+
+/// Dispatch `CHUNKS` (`1`, `2`, `4`) inside a single SIMD tier function.
+#[cfg(all(
+    feature = "simd",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "wasm32"
+    )
+))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn compress_row_dispatch_inner<M: TagMatcher>(
+fn compress_row_impl_t<M: TagMatcher>(
     matcher: M,
     src: &[u8],
     dict_len: usize,
@@ -620,8 +1034,8 @@ fn compress_row_dispatch_inner<M: TagMatcher>(
     literals: &mut Vec<u8>,
     sequences: &mut Vec<SequenceOut>,
 ) {
-    match (params.min_match, row_table.chunks) {
-        (5, 1) => compress_row_t::<5, 1, M>(
+    match row_table.chunks {
+        1 => compress_row_chunks_t::<1, _>(
             matcher,
             src,
             dict_len,
@@ -633,7 +1047,7 @@ fn compress_row_dispatch_inner<M: TagMatcher>(
             literals,
             sequences,
         ),
-        (5, 2) => compress_row_t::<5, 2, M>(
+        2 => compress_row_chunks_t::<2, _>(
             matcher,
             src,
             dict_len,
@@ -645,43 +1059,7 @@ fn compress_row_dispatch_inner<M: TagMatcher>(
             literals,
             sequences,
         ),
-        (5, _) => compress_row_t::<5, 4, M>(
-            matcher,
-            src,
-            dict_len,
-            buf_base,
-            params,
-            row_table,
-            initial_rep,
-            lazy_level,
-            literals,
-            sequences,
-        ),
-        (_, 1) => compress_row_t::<4, 1, M>(
-            matcher,
-            src,
-            dict_len,
-            buf_base,
-            params,
-            row_table,
-            initial_rep,
-            lazy_level,
-            literals,
-            sequences,
-        ),
-        (_, 2) => compress_row_t::<4, 2, M>(
-            matcher,
-            src,
-            dict_len,
-            buf_base,
-            params,
-            row_table,
-            initial_rep,
-            lazy_level,
-            literals,
-            sequences,
-        ),
-        (_, _) => compress_row_t::<4, 4, M>(
+        _ => compress_row_chunks_t::<4, _>(
             matcher,
             src,
             dict_len,
@@ -711,7 +1089,7 @@ fn compress_row_impl_v3(
     literals: &mut Vec<u8>,
     sequences: &mut Vec<SequenceOut>,
 ) {
-    compress_row_dispatch_inner(
+    compress_row_impl_t(
         token,
         src,
         dict_len,
@@ -740,7 +1118,7 @@ fn compress_row_impl_neon(
     literals: &mut Vec<u8>,
     sequences: &mut Vec<SequenceOut>,
 ) {
-    compress_row_dispatch_inner(
+    compress_row_impl_t(
         token,
         src,
         dict_len,
@@ -755,6 +1133,7 @@ fn compress_row_impl_neon(
 }
 
 #[cfg(all(feature = "simd", target_arch = "wasm32"))]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn compress_row_impl_wasm128(
     token: archmage::Wasm128Token,
@@ -768,7 +1147,7 @@ fn compress_row_impl_wasm128(
     literals: &mut Vec<u8>,
     sequences: &mut Vec<SequenceOut>,
 ) {
-    compress_row_dispatch_inner(
+    compress_row_impl_t(
         token,
         src,
         dict_len,
@@ -782,35 +1161,24 @@ fn compress_row_impl_wasm128(
     );
 }
 
-#[cfg(feature = "simd")]
-#[allow(clippy::too_many_arguments)]
-fn compress_row_impl_scalar(
-    _token: archmage::ScalarToken,
-    src: &[u8],
-    dict_len: usize,
-    buf_base: u32,
-    params: &CompressionParams,
-    row_table: &mut RowHashTable,
-    initial_rep: &[u32; 3],
-    lazy_level: u8,
-    literals: &mut Vec<u8>,
-    sequences: &mut Vec<SequenceOut>,
-) {
-    compress_row_dispatch_inner(
-        ScalarTagMatcher,
-        src,
-        dict_len,
-        buf_base,
-        params,
-        row_table,
-        initial_rep,
-        lazy_level,
-        literals,
-        sequences,
-    );
+/// Minimum match length required for a candidate at `pos + 1` to beat `cur` under `is_better_lazy`.
+#[inline(always)]
+fn lazy_min_useful_len(cur: &MatchCandidate, min_match: usize) -> usize {
+    // Need `other.ml * 4 - offset_cost > cur.gain() + 4`, with `offset_cost >= 1`
+    // => `other.ml * 4 >= cur.gain() + 6` => `other.ml >= (cur.gain() + 9) / 4`.
+    ((cur.gain() + 9) / 4).max(min_match as i64) as usize
 }
 
-/// Entry point for SIMD 16-way row-hash compression (`lazy_level`: 0=Greedy, 1=Lazy, 2=Lazy2).
+/// Minimum match length required for a candidate at `pos + 2` to beat `cur` in Lazy2.
+#[inline(always)]
+fn lazy2_min_useful_len(cur: &MatchCandidate, min_match: usize) -> usize {
+    // Need `other.ml * 4 - offset_cost > cur.gain() + 6`, with `offset_cost >= 1`
+    // => `other.ml * 4 >= cur.gain() + 8` => `other.ml >= (cur.gain() + 11) / 4`.
+    ((cur.gain() + 11) / 4).max(min_match as i64) as usize
+}
+
+/// Entry point for SIMD 16/32/64-way row-hash compression (`lazy_level`: 0=Greedy, 1=Lazy, 2=Lazy2).
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compress_row_dict_ext_into(
     src: &[u8],
@@ -825,8 +1193,11 @@ pub(crate) fn compress_row_dict_ext_into(
 ) {
     #[cfg(feature = "simd")]
     {
-        archmage::incant!(
-            compress_row_impl(
+        use archmage::SimdToken as _;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(tok) = archmage::X64V3Token::summon() {
+            compress_row_impl_v3(
+                tok,
                 src,
                 dict_len,
                 buf_base,
@@ -836,25 +1207,53 @@ pub(crate) fn compress_row_dict_ext_into(
                 lazy_level,
                 literals,
                 sequences,
-            ),
-            [v3, neon, wasm128, scalar]
-        );
+            );
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(tok) = archmage::NeonToken::summon() {
+            compress_row_impl_neon(
+                tok,
+                src,
+                dict_len,
+                buf_base,
+                params,
+                row_table,
+                initial_rep,
+                lazy_level,
+                literals,
+                sequences,
+            );
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(tok) = archmage::Wasm128Token::summon() {
+            compress_row_impl_wasm128(
+                tok,
+                src,
+                dict_len,
+                buf_base,
+                params,
+                row_table,
+                initial_rep,
+                lazy_level,
+                literals,
+                sequences,
+            );
+            return;
+        }
     }
-    #[cfg(not(feature = "simd"))]
-    {
-        compress_row_dispatch_inner(
-            ScalarTagMatcher,
-            src,
-            dict_len,
-            buf_base,
-            params,
-            row_table,
-            initial_rep,
-            lazy_level,
-            literals,
-            sequences,
-        );
-    }
+    compress_row_impl_scalar(
+        src,
+        dict_len,
+        buf_base,
+        params,
+        row_table,
+        initial_rep,
+        lazy_level,
+        literals,
+        sequences,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1876,6 +2275,7 @@ pub fn compress_btlazy2_dict(
 /// persistent history buffer, dict-region positions are already inserted and
 /// `next_to_update` carries over, so blocks cost O(block) instead of
 /// O(window) apiece.
+#[inline(never)]
 pub fn compress_btlazy2_dict_ext(
     combined: &[u8],
     dict_len: usize,
