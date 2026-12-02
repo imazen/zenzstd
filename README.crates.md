@@ -13,7 +13,22 @@ The decoder builds on the well-maintained [`ruzstd`](https://crates.io/crates/ru
 zenzstd = "0.1.0"
 ```
 
-The `stream` module mirrors the `zstd` crate's one-shot helpers (requires the default `std` feature):
+The one-shot helpers compress or decompress a whole buffer in a single call (available with or without `std`):
+
+```rust
+use zenzstd::CompressionLevel;
+
+let data: &[u8] = b"the quick brown fox jumps over the lazy dog, again and again";
+let compressed = zenzstd::compress(data, CompressionLevel::Default);
+
+// Mandatory output ceiling (64 KiB) guards against decompression bombs.
+let restored = zenzstd::decompress(&compressed, 64 * 1024).unwrap();
+assert_eq!(restored, data);
+```
+
+`decompress` supports multi-frame and RFC 8878 skippable streams, verifies XXH64 content checksums and declared `Frame_Content_Size`, and returns a typed `DecompressError` (`InvalidInput`, `OutputSizeExceeded`, `ChecksumMismatch`, `Decompressor`, `Cancelled`; implements `Display` and `core::error::Error` in `no_std`). Use `zenzstd::decompress_with_stop(&compressed, cap, &stop)` for cooperative cancellation.
+
+For `std::io` readers and writers, the `stream` module mirrors the `zstd` crate's helpers (requires the default `std` feature):
 
 ```rust
 use zenzstd::stream;

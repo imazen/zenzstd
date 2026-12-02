@@ -6,33 +6,33 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenzstd.txt 475 lines (supported surface) | zenzstd.features.txt 127 added (features: dict_builder,fuzz_exports,hash,simd,std,unsafe-compress,unsafe-decompress) | zenzstd.internal.txt 16 lines (16 hidden + 0 excluded-feature)
+# files: zenzstd.txt 499 lines (supported surface) | zenzstd.features.txt 127 added (features: dict_builder,fuzz_exports,hash,simd,std,unsafe-compress,unsafe-decompress) | zenzstd.internal.txt 16 lines (16 hidden + 0 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
 #
 #   pub modules                                10
-#   pub types (struct/enum/trait/alias)        41
+#   pub types (struct/enum/trait/alias)        43
 #   pub consts/statics                          3
-#   free functions                             19
-#   inherent methods                          128
-#   struct fields                              91
-#   enum variants                             131
+#   free functions                             22
+#   inherent methods                          129
+#   struct fields                              96
+#   enum variants                             143
 #   re-exports                                  8
-#   trait roster entries (type × trait)       135
+#   trait roster entries (type × trait)       139
 #   auto-trait-complete types                  29
-#   auto-trait exceptions                       9
+#   auto-trait exceptions                      10
 #
 # per-module pub lines:
-#   (root)                            7
-#   decoding                        254
+#   (root)                           26
+#   decoding                        257
 #   dict                             26
-#   encoding                        125
+#   encoding                        126
 #   io                                4
 #   io_std                            4
 #   stream                           11
 
-## items (431 lines)
+## items (453 lines)
 
 pub mod zenzstd
 pub mod decoding
@@ -142,6 +142,9 @@ pub decoding::errors::FSETableError::TooManySymbols
 pub decoding::errors::FSETableError::TooManySymbols::got: usize
 #[non_exhaustive] pub enum decoding::errors::FrameDecoderError
 pub decoding::errors::FrameDecoderError::Cancelled(enough::reason::StopReason)
+pub decoding::errors::FrameDecoderError::ContentSizeMismatch
+pub decoding::errors::FrameDecoderError::ContentSizeMismatch::actual: core::option::Option<u64>
+pub decoding::errors::FrameDecoderError::ContentSizeMismatch::declared: u64
 pub decoding::errors::FrameDecoderError::DictNotProvided
 pub decoding::errors::FrameDecoderError::DictNotProvided::dict_id: u32
 pub decoding::errors::FrameDecoderError::DictionaryDecodeError(decoding::errors::DictionaryDecodeError)
@@ -361,7 +364,6 @@ pub encoding::zstd_match::SequenceOut::match_len: u32
 pub encoding::zstd_match::SequenceOut::off_base: u32
 pub fn encoding::zstd_match::compress_block_zstd(&[u8], &encoding::compress_params::CompressionParams) -> encoding::zstd_match::CompressedBlock
 pub fn encoding::zstd_match::compress_block_zstd_with_dict(&[u8], &encoding::compress_params::CompressionParams, &[u8], &[u32; 3]) -> encoding::zstd_match::CompressedBlock
-pub enum encoding::CompressionLevel
 pub encoding::CompressionLevel::Best
 pub encoding::CompressionLevel::Better
 pub encoding::CompressionLevel::Default
@@ -465,9 +467,30 @@ pub fn stream::decode_all<R: std::io::Read>(R) -> std::io::error::Result<alloc::
 pub fn stream::decode_all_unbounded<R: std::io::Read>(R) -> std::io::error::Result<alloc::vec::Vec<u8>>
 pub fn stream::decode_all_with_max<R: std::io::Read>(R, core::option::Option<usize>) -> std::io::error::Result<alloc::vec::Vec<u8>>
 pub fn stream::encode_all<R: std::io::Read>(R, i32) -> std::io::error::Result<alloc::vec::Vec<u8>>
+pub enum CompressionLevel [also: encoding]
+pub CompressionLevel::Best
+pub CompressionLevel::Better
+pub CompressionLevel::Default
+pub CompressionLevel::Fastest
+pub CompressionLevel::Level(i32)
+pub CompressionLevel::Uncompressed
+pub fn encoding::CompressionLevel::to_level(self) -> i32
+#[non_exhaustive] pub enum DecompressError
+pub DecompressError::Cancelled(enough::reason::StopReason)
+pub DecompressError::ChecksumMismatch
+pub DecompressError::ChecksumMismatch::expected: u32
+pub DecompressError::ChecksumMismatch::got: u32
+pub DecompressError::Decompressor(decoding::errors::FrameDecoderError)
+pub DecompressError::InvalidInput(decoding::errors::FrameDecoderError)
+pub DecompressError::OutputSizeExceeded
+pub DecompressError::OutputSizeExceeded::max_output_size: usize
+pub fn compress(&[u8], encoding::CompressionLevel) -> alloc::vec::Vec<u8>
+pub fn decompress(&[u8], usize) -> core::result::Result<alloc::vec::Vec<u8>, DecompressError>
+pub fn decompress_with_stop(&[u8], usize, &dyn enough::Stop) -> core::result::Result<alloc::vec::Vec<u8>, DecompressError>
 
-## trait impls (34 types)
+## trait impls (35 types)
 
+DecompressError: Debug, Display, Error, From<enough::reason::StopReason>
 decoding::FrameDecoder: Default, Read
 decoding::StreamingDecoder<READ, DEC>: Read
 decoding::errors::BlockHeaderReadError: Debug, Display, Error, From<decoding::errors::BlockSizeError>, From<decoding::errors::BlockTypeError>, From<std::io::error::Error>
@@ -506,6 +529,7 @@ encoding::zstd_match::SequenceOut: Clone, Copy, Debug, Eq, PartialEq
 ## auto traits
 
 29 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+DecompressError: !RefUnwindSafe !UnwindSafe
 decoding::FrameDecoder: !RefUnwindSafe !UnwindSafe
 decoding::StreamingDecoder<READ, DEC>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
 decoding::errors::BlockHeaderReadError: !RefUnwindSafe !UnwindSafe

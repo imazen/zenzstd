@@ -7,6 +7,7 @@ breaking changes bump the minor version.
 ## [Unreleased]
 
 ### Added
+- One-shot crate-root helpers: `compress(data, level)`, `decompress(data, max_output_size)`, `decompress_with_stop(data, max_output_size, stop)`, `CompressionLevel` re-export, and `DecompressError` (`InvalidInput`, `OutputSizeExceeded`, `ChecksumMismatch`, `Decompressor`, `Cancelled`; unconditional `core::error::Error`). Drives `FrameDecoder` directly (O(1) declared-size bomb rejection, bounded zero-copy direct-to-slice fast path, lazy-window streaming fallback), supports multi-frame and skippable streams, and verifies XXH64 content checksums and declared `Frame_Content_Size`.
 - `examples/byte_identity.rs` — a byte-identity harness for encoder refactors.
   Compresses a 12,842-case grid (12 content kinds x 38 sizes x 27 levels, plus
   the streaming encoder at five write chunkings and the raw-dictionary encoder),
