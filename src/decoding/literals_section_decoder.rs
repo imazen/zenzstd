@@ -313,10 +313,9 @@ fn finish_stream_tail(
     Ok(())
 }
 
-/// Decode 4 independent Huffman streams using the 12-bit double-symbol (X2)
-/// table: 4 X2 lookups per refill, all 4 streams interleaved into fixed 8-byte
-/// output windows (`w0..w3: &mut [u8; 8]`) for full 4-way ILP (16–32 literals
-/// per iteration, zero per-store bounds checks, packed `u32` bit counters).
+/// Decode 4 independent Huffman streams in lockstep using the 12-bit double-symbol
+/// (X2) table: full 4-way L1d ILP, 4 X2 lookups per refill accumulated into `u64`
+/// registers (4 single 8-byte stores per iteration, zero inner bounds checks).
 #[cfg_attr(all(feature = "simd", target_arch = "x86_64"), archmage::autoversion)]
 #[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(always))]
 #[allow(dead_code)]
@@ -386,81 +385,81 @@ fn decode_huffman_4streams_x2(
             let sh3 = c3 & 7;
             let mut b3 = u64::from_le_bytes(r3[l3 - 8..l3].try_into().unwrap()) << sh3;
 
-            let mut n_pack: u32 =
-                (sh0 as u32) | ((sh1 as u32) << 8) | ((sh2 as u32) << 16) | ((sh3 as u32) << 24);
+            let mut nb01: u32 = (sh0 as u32) | ((sh1 as u32) << 16);
+            let mut nb23: u32 = (sh2 as u32) | ((sh3 as u32) << 16);
 
-            let w0: &mut [u8; 8] = (&mut out0[p0..p0 + 8]).try_into().unwrap();
-            let w1: &mut [u8; 8] = (&mut out1[p1..p1 + 8]).try_into().unwrap();
-            let w2: &mut [u8; 8] = (&mut out2[p2..p2 + 8]).try_into().unwrap();
-            let w3: &mut [u8; 8] = (&mut out3[p3..p3 + 8]).try_into().unwrap();
-
-            // Round 0: constant index 0..2.
+            // Round 0
             let e = x2_table[(b0 >> 52) as usize];
             b0 <<= e as u8;
-            n_pack = n_pack.wrapping_add(e & 0xFF);
-            w0[0..2].copy_from_slice(&((e >> 8) as u16).to_le_bytes());
-            let mut k0 = 1 + (e >> 31) as usize;
+            nb01 = nb01.wrapping_add(e & 0xFF);
+            let mut acc0 = ((e >> 8) as u16) as u64;
+            let mut osh0 = e >> 24;
 
             let e = x2_table[(b1 >> 52) as usize];
             b1 <<= e as u8;
-            n_pack = n_pack.wrapping_add((e & 0xFF) << 8);
-            w1[0..2].copy_from_slice(&((e >> 8) as u16).to_le_bytes());
-            let mut k1 = 1 + (e >> 31) as usize;
+            nb01 = nb01.wrapping_add((e & 0xFF) << 16);
+            let mut acc1 = ((e >> 8) as u16) as u64;
+            let mut osh1 = e >> 24;
 
             let e = x2_table[(b2 >> 52) as usize];
             b2 <<= e as u8;
-            n_pack = n_pack.wrapping_add((e & 0xFF) << 16);
-            w2[0..2].copy_from_slice(&((e >> 8) as u16).to_le_bytes());
-            let mut k2 = 1 + (e >> 31) as usize;
+            nb23 = nb23.wrapping_add(e & 0xFF);
+            let mut acc2 = ((e >> 8) as u16) as u64;
+            let mut osh2 = e >> 24;
 
             let e = x2_table[(b3 >> 52) as usize];
             b3 <<= e as u8;
-            n_pack = n_pack.wrapping_add((e & 0xFF) << 24);
-            w3[0..2].copy_from_slice(&((e >> 8) as u16).to_le_bytes());
-            let mut k3 = 1 + (e >> 31) as usize;
+            nb23 = nb23.wrapping_add((e & 0xFF) << 16);
+            let mut acc3 = ((e >> 8) as u16) as u64;
+            let mut osh3 = e >> 24;
 
-            macro_rules! x2_step4 {
-                ($b:ident, $w:ident, $k:ident, $sh:expr, shift) => {{
+            macro_rules! x2_acc {
+                ($b:ident, $acc:ident, $osh:ident, $nb:ident, $sh:expr, shift) => {{
                     let e = x2_table[($b >> 52) as usize];
                     $b <<= e as u8;
-                    n_pack = n_pack.wrapping_add((e & 0xFF) << $sh);
-                    $w[$k..$k + 2].copy_from_slice(&((e >> 8) as u16).to_le_bytes());
-                    $k += 1 + (e >> 31) as usize;
+                    $nb = $nb.wrapping_add((e & 0xFF) << $sh);
+                    $acc |= (((e >> 8) as u16) as u64) << $osh;
+                    $osh += e >> 24;
                 }};
-                ($b:ident, $w:ident, $k:ident, $sh:expr, last) => {{
+                ($b:ident, $acc:ident, $osh:ident, $nb:ident, $sh:expr, last) => {{
                     let e = x2_table[($b >> 52) as usize];
-                    n_pack = n_pack.wrapping_add((e & 0xFF) << $sh);
-                    $w[$k..$k + 2].copy_from_slice(&((e >> 8) as u16).to_le_bytes());
-                    $k += 1 + (e >> 31) as usize;
+                    $nb = $nb.wrapping_add((e & 0xFF) << $sh);
+                    $acc |= (((e >> 8) as u16) as u64) << $osh;
+                    $osh += e >> 24;
                 }};
             }
 
             // Round 1
-            x2_step4!(b0, w0, k0, 0, shift);
-            x2_step4!(b1, w1, k1, 8, shift);
-            x2_step4!(b2, w2, k2, 16, shift);
-            x2_step4!(b3, w3, k3, 24, shift);
+            x2_acc!(b0, acc0, osh0, nb01, 0, shift);
+            x2_acc!(b1, acc1, osh1, nb01, 16, shift);
+            x2_acc!(b2, acc2, osh2, nb23, 0, shift);
+            x2_acc!(b3, acc3, osh3, nb23, 16, shift);
 
             // Round 2
-            x2_step4!(b0, w0, k0, 0, shift);
-            x2_step4!(b1, w1, k1, 8, shift);
-            x2_step4!(b2, w2, k2, 16, shift);
-            x2_step4!(b3, w3, k3, 24, shift);
+            x2_acc!(b0, acc0, osh0, nb01, 0, shift);
+            x2_acc!(b1, acc1, osh1, nb01, 16, shift);
+            x2_acc!(b2, acc2, osh2, nb23, 0, shift);
+            x2_acc!(b3, acc3, osh3, nb23, 16, shift);
 
             // Round 3
-            x2_step4!(b0, w0, k0, 0, last);
-            x2_step4!(b1, w1, k1, 8, last);
-            x2_step4!(b2, w2, k2, 16, last);
-            x2_step4!(b3, w3, k3, 24, last);
+            x2_acc!(b0, acc0, osh0, nb01, 0, last);
+            x2_acc!(b1, acc1, osh1, nb01, 16, last);
+            x2_acc!(b2, acc2, osh2, nb23, 0, last);
+            x2_acc!(b3, acc3, osh3, nb23, 16, last);
 
-            p0 += k0;
-            p1 += k1;
-            p2 += k2;
-            p3 += k3;
-            c0 = n_pack as u8;
-            c1 = (n_pack >> 8) as u8;
-            c2 = (n_pack >> 16) as u8;
-            c3 = (n_pack >> 24) as u8;
+            out0[p0..p0 + 8].copy_from_slice(&acc0.to_le_bytes());
+            out1[p1..p1 + 8].copy_from_slice(&acc1.to_le_bytes());
+            out2[p2..p2 + 8].copy_from_slice(&acc2.to_le_bytes());
+            out3[p3..p3 + 8].copy_from_slice(&acc3.to_le_bytes());
+
+            p0 += (osh0 >> 3) as usize;
+            p1 += (osh1 >> 3) as usize;
+            p2 += (osh2 >> 3) as usize;
+            p3 += (osh3 >> 3) as usize;
+            c0 = nb01 as u8;
+            c1 = (nb01 >> 16) as u8;
+            c2 = nb23 as u8;
+            c3 = (nb23 >> 16) as u8;
         }
     }
 
@@ -476,9 +475,9 @@ fn decode_huffman_4streams_x2(
     Ok(())
 }
 
-/// Decode 4 independent Huffman streams (20 literals/iteration: 5 symbols per
-/// refill, 4-way interleaved with packed `u32` bit counters and 1 scratch `e`
-/// at a time for full 4-way ILP, zero bounds checks, and zero `vpinsrw` bloat).
+/// Decode 4 independent Huffman streams in lockstep using the 11-bit X1 table
+/// (5 symbols per refill packed into 4 single 8-byte stores, full 4-way L1d ILP,
+/// split `nb01`/`nb23` bit counters to avoid vectorization overhead).
 #[cfg_attr(all(feature = "simd", target_arch = "x86_64"), archmage::autoversion)]
 #[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(always))]
 #[allow(dead_code)]
@@ -511,20 +510,11 @@ fn decode_huffman_4streams(
     let mut r2 = s2;
     let mut r3 = s3;
 
-    let n5 = out3.len() / 5;
-    let mut k = 0usize;
+    let mut p = 0usize;
+    let lim = out3.len().saturating_sub(8);
 
-    {
-        let (o0_all, _) = out0.as_chunks_mut::<5>();
-        let (o1_all, _) = out1.as_chunks_mut::<5>();
-        let (o2_all, _) = out2.as_chunks_mut::<5>();
-        let (o3_all, _) = out3.as_chunks_mut::<5>();
-        let o0 = &mut o0_all[..n5];
-        let o1 = &mut o1_all[..n5];
-        let o2 = &mut o2_all[..n5];
-        let o3 = &mut o3_all[..n5];
-
-        while k < n5 && r0.len() >= 15 && r1.len() >= 15 && r2.len() >= 15 && r3.len() >= 15 {
+    if out3.len() >= 8 {
+        while p <= lim && r0.len() >= 15 && r1.len() >= 15 && r2.len() >= 15 && r3.len() >= 15 {
             let l0 = r0.len() - (((c0 >> 3) & 7) as usize);
             r0 = &r0[..l0];
             let sh0 = c0 & 7;
@@ -545,62 +535,76 @@ fn decode_huffman_4streams(
             let sh3 = c3 & 7;
             let mut b3 = u64::from_le_bytes(r3[l3 - 8..l3].try_into().unwrap()) << sh3;
 
-            let mut n_pack: u32 =
-                (sh0 as u32) | ((sh1 as u32) << 8) | ((sh2 as u32) << 16) | ((sh3 as u32) << 24);
+            let mut nb01: u32 = (sh0 as u32) | ((sh1 as u32) << 16);
+            let mut nb23: u32 = (sh2 as u32) | ((sh3 as u32) << 16);
 
-            let d0 = &mut o0[k];
-            let d1 = &mut o1[k];
-            let d2 = &mut o2[k];
-            let d3 = &mut o3[k];
+            let e = table[(b0 >> 53) as usize];
+            b0 <<= e as u8;
+            nb01 = nb01.wrapping_add((e as u8) as u32);
+            let mut acc0 = (e >> 8) as u64;
 
-            macro_rules! x1_step {
-                ($b:ident, $d:ident, $idx:literal, $shift:expr, shift) => {{
+            let e = table[(b1 >> 53) as usize];
+            b1 <<= e as u8;
+            nb01 = nb01.wrapping_add(((e as u8) as u32) << 16);
+            let mut acc1 = (e >> 8) as u64;
+
+            let e = table[(b2 >> 53) as usize];
+            b2 <<= e as u8;
+            nb23 = nb23.wrapping_add((e as u8) as u32);
+            let mut acc2 = (e >> 8) as u64;
+
+            let e = table[(b3 >> 53) as usize];
+            b3 <<= e as u8;
+            nb23 = nb23.wrapping_add(((e as u8) as u32) << 16);
+            let mut acc3 = (e >> 8) as u64;
+
+            macro_rules! x1_acc {
+                ($b:ident, $acc:ident, $nb:ident, $nsh:expr, $bsh:expr, shift) => {{
                     let e = table[($b >> 53) as usize];
                     $b <<= e as u8;
-                    n_pack = n_pack.wrapping_add(((e as u8) as u32) << $shift);
-                    $d[$idx] = (e >> 8) as u8;
+                    $nb = $nb.wrapping_add(((e as u8) as u32) << $nsh);
+                    $acc |= ((e >> 8) as u64) << $bsh;
                 }};
-                ($b:ident, $d:ident, $idx:literal, $shift:expr, last) => {{
+                ($b:ident, $acc:ident, $nb:ident, $nsh:expr, $bsh:expr, last) => {{
                     let e = table[($b >> 53) as usize];
-                    n_pack = n_pack.wrapping_add(((e as u8) as u32) << $shift);
-                    $d[$idx] = (e >> 8) as u8;
+                    $nb = $nb.wrapping_add(((e as u8) as u32) << $nsh);
+                    $acc |= ((e >> 8) as u64) << $bsh;
                 }};
             }
 
-            x1_step!(b0, d0, 0, 0, shift);
-            x1_step!(b1, d1, 0, 8, shift);
-            x1_step!(b2, d2, 0, 16, shift);
-            x1_step!(b3, d3, 0, 24, shift);
+            x1_acc!(b0, acc0, nb01, 0, 8, shift);
+            x1_acc!(b1, acc1, nb01, 16, 8, shift);
+            x1_acc!(b2, acc2, nb23, 0, 8, shift);
+            x1_acc!(b3, acc3, nb23, 16, 8, shift);
 
-            x1_step!(b0, d0, 1, 0, shift);
-            x1_step!(b1, d1, 1, 8, shift);
-            x1_step!(b2, d2, 1, 16, shift);
-            x1_step!(b3, d3, 1, 24, shift);
+            x1_acc!(b0, acc0, nb01, 0, 16, shift);
+            x1_acc!(b1, acc1, nb01, 16, 16, shift);
+            x1_acc!(b2, acc2, nb23, 0, 16, shift);
+            x1_acc!(b3, acc3, nb23, 16, 16, shift);
 
-            x1_step!(b0, d0, 2, 0, shift);
-            x1_step!(b1, d1, 2, 8, shift);
-            x1_step!(b2, d2, 2, 16, shift);
-            x1_step!(b3, d3, 2, 24, shift);
+            x1_acc!(b0, acc0, nb01, 0, 24, shift);
+            x1_acc!(b1, acc1, nb01, 16, 24, shift);
+            x1_acc!(b2, acc2, nb23, 0, 24, shift);
+            x1_acc!(b3, acc3, nb23, 16, 24, shift);
 
-            x1_step!(b0, d0, 3, 0, shift);
-            x1_step!(b1, d1, 3, 8, shift);
-            x1_step!(b2, d2, 3, 16, shift);
-            x1_step!(b3, d3, 3, 24, shift);
+            x1_acc!(b0, acc0, nb01, 0, 32, last);
+            x1_acc!(b1, acc1, nb01, 16, 32, last);
+            x1_acc!(b2, acc2, nb23, 0, 32, last);
+            x1_acc!(b3, acc3, nb23, 16, 32, last);
 
-            x1_step!(b0, d0, 4, 0, last);
-            x1_step!(b1, d1, 4, 8, last);
-            x1_step!(b2, d2, 4, 16, last);
-            x1_step!(b3, d3, 4, 24, last);
+            out0[p..p + 8].copy_from_slice(&acc0.to_le_bytes());
+            out1[p..p + 8].copy_from_slice(&acc1.to_le_bytes());
+            out2[p..p + 8].copy_from_slice(&acc2.to_le_bytes());
+            out3[p..p + 8].copy_from_slice(&acc3.to_le_bytes());
 
-            c0 = n_pack as u8;
-            c1 = (n_pack >> 8) as u8;
-            c2 = (n_pack >> 16) as u8;
-            c3 = (n_pack >> 24) as u8;
-            k += 1;
+            c0 = nb01 as u8;
+            c1 = (nb01 >> 16) as u8;
+            c2 = nb23 as u8;
+            c3 = (nb23 >> 16) as u8;
+            p += 5;
         }
     }
 
-    let p = k * 5;
     let rem0 = (r0.len() * 8) as isize - c0 as isize;
     let rem1 = (r1.len() * 8) as isize - c1 as isize;
     let rem2 = (r2.len() * 8) as isize - c2 as isize;

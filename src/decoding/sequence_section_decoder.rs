@@ -1077,9 +1077,9 @@ fn decode_seq_over56(
 
 /// Stage 1: decode up to `batch.len()` sequences from the reversed bitstream
 /// into `batch` using single-load `u64`-packed entries in `PackedSeqTables`,
-/// SWAR `extra_sum`/`state_sum`, fast skip when `(ll_eb | ml_eb) == 0`,
-/// and a by-value `#[cold]` helper for `total > 56` so `src_rem` and
-/// `bits_consumed` stay strictly in registers.
+/// SWAR `extra_sum`/`state_sum`, branchless extra-bit extraction, and a
+/// by-value `#[cold]` helper for `total > 56` so `src_rem` and `bits_consumed`
+/// stay strictly in registers.
 #[cfg_attr(feature = "simd", archmage::autoversion)]
 #[cfg_attr(not(feature = "simd"), inline(never))]
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -1093,20 +1093,22 @@ fn decode_seq_batch_fast(
     batch: &mut [DecodedSeq],
 ) -> (usize, u64) {
     let mut src_rem = *src_rem_io;
-    let mut bits_consumed = *bits_consumed_io;
+    let mut bits_consumed = *bits_consumed_io as usize;
     let mut ll_st = *ll_st_io;
     let mut ml_st = *ml_st_io;
     let mut of_st = *of_st_io;
     let mut packed_sums = 0u64;
-    let mut count = batch.len();
+    let batch_len = batch.len();
+    let mut count = batch_len;
+    let mut it = batch.iter_mut();
 
-    for (idx, slot) in batch.iter_mut().enumerate() {
+    while let Some(slot) = it.next() {
         if src_rem.len() < 24 {
-            count = idx;
+            count = batch_len - 1 - it.len();
             break;
         }
         // Unconditional fast reload: <= 7 consumed bits => >= 57 valid bits.
-        let adv = ((bits_consumed >> 3) & 7) as usize;
+        let adv = (bits_consumed >> 3) & 7;
         src_rem = &src_rem[..src_rem.len() - adv];
         bits_consumed &= 7;
         let container = load_tail_u64(src_rem);
@@ -1120,11 +1122,11 @@ fn decode_seq_batch_fast(
         let sum_e = ll_e.wrapping_add(ml_e).wrapping_add(of_e);
         let extra_sum = sum_e as u8;
         let state_sum = (sum_e >> 8) as u8;
-        let total = extra_sum + state_sum;
+        let total = (extra_sum + state_sum) as usize;
 
         let (ll, ml, of);
         if total <= 56 {
-            let shift = (64u8.wrapping_sub(bits_consumed).wrapping_sub(total)) & 63;
+            let shift = 64usize.wrapping_sub(bits_consumed).wrapping_sub(total) & 63;
             let mut w = container >> shift;
             let of_st_add = pop_lsb(&mut w, (of_e >> 8) as u8);
             let ml_st_add = pop_lsb(&mut w, (ml_e >> 8) as u8);
@@ -1135,19 +1137,12 @@ fn decode_seq_batch_fast(
             ml_st = ((ml_e >> 16) as u16) as usize + ml_st_add as usize;
             of_st = ((of_e >> 16) as u16) as usize + of_st_add as usize;
 
-            if ((ll_e | ml_e) as u8) == 0 {
-                let obits = low_bits(w, of_e as u8);
-                ll = (ll_e >> 32) as u32;
-                ml = (ml_e >> 32) as u32;
-                of = (of_e >> 32) as u32 + obits as u32;
-            } else {
-                let ll_add = pop_lsb(&mut w, ll_e as u8);
-                let ml_add = pop_lsb(&mut w, ml_e as u8);
-                let obits = low_bits(w, of_e as u8);
-                ll = (ll_e >> 32) as u32 + ll_add as u32;
-                ml = (ml_e >> 32) as u32 + ml_add as u32;
-                of = (of_e >> 32) as u32 + obits as u32;
-            }
+            let ll_add = pop_lsb(&mut w, ll_e as u8);
+            let ml_add = pop_lsb(&mut w, ml_e as u8);
+            let obits = low_bits(w, of_e as u8);
+            ll = (ll_e >> 32) as u32 + ll_add as u32;
+            ml = (ml_e >> 32) as u32 + ml_add as u32;
+            of = (of_e >> 32) as u32 + obits as u32;
         } else {
             let (c_ll, c_ml, c_of, c_ll_st, c_ml_st, c_of_st, new_len, new_bc) = decode_seq_over56(
                 ll_e,
@@ -1156,11 +1151,11 @@ fn decode_seq_batch_fast(
                 extra_sum,
                 state_sum,
                 src_rem,
-                bits_consumed,
+                bits_consumed as u8,
                 container,
             );
             src_rem = &src_rem[..new_len];
-            bits_consumed = new_bc;
+            bits_consumed = new_bc as usize;
             ll = c_ll;
             ml = c_ml;
             of = c_of;
@@ -1174,7 +1169,7 @@ fn decode_seq_batch_fast(
     }
 
     *src_rem_io = src_rem;
-    *bits_consumed_io = bits_consumed;
+    *bits_consumed_io = bits_consumed as u8;
     *ll_st_io = ll_st;
     *ml_st_io = ml_st;
     *of_st_io = of_st;
@@ -1182,8 +1177,9 @@ fn decode_seq_batch_fast(
 }
 
 /// Stage 2a (specialized for direct-to-slice within-window batches: `window_base == 0`,
-/// `above_window == false`): eliminates window_base / above_window checks and minimizes
-/// live registers to eliminate stack spills.
+/// `above_window == false`): packs `(off2, off3)` into a single `u64`, uses pointer-style
+/// slice iteration, and unifies literal + match execution (including inlined `rep1`) so
+/// every hot path stays in GP registers without stack spills.
 #[cfg_attr(feature = "simd", archmage::autoversion)]
 #[cfg_attr(not(feature = "simd"), inline(never))]
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -1203,12 +1199,13 @@ fn execute_batch_fast_direct_in_window(
     let mut p = *pos;
     let mut lp = *lit_pos;
     let mut o1 = *off1;
-    let mut o2 = *off2;
-    let mut o3 = *off3;
+    let mut o23: u64 = (*off2 as u64) | ((*off3 as u64) << 32);
     let safe_out_end = out.len() - 48;
     let lit_safe_end = literals_buf.len() - 16;
+    let batch_len = batch.len();
+    let mut it = batch.iter();
 
-    for (i, &seq) in batch.iter().enumerate() {
+    while let Some(&seq) = it.next() {
         let ll = seq.ll as usize;
         let ml = seq.ml as usize;
         let raw_of = seq.of;
@@ -1217,46 +1214,16 @@ fn execute_batch_fast_direct_in_window(
             *pos = p;
             *lit_pos = lp;
             *off1 = o1;
-            *off2 = o2;
-            *off3 = o3;
-            return Err(i);
+            *off2 = o23 as u32;
+            *off3 = (o23 >> 32) as u32;
+            return Err(batch_len - 1 - it.len());
         }
 
-        // 1. Fast fused path for the dominant case (ll <= 16): keeps `p <= out.len() - 48`
-        // provable without merging with the `ll > 16` branch, so LLVM eliminates both
-        // `out[src..src+16]` and `out[p_after..p_after+16]` bounds checks.
-        if ll <= 16 {
+        // 1. Copy literals into `out[p..p + ll]`. Both branches guarantee `p_after <= out.len() - 32`.
+        let p_after = if ll <= 16 {
             let lit16: [u8; 16] = literals_buf[lp..lp + 16].try_into().unwrap();
             out[p..p + 16].copy_from_slice(&lit16);
-            let p_after = p + ll; // <= out.len() - 32
-            lp += ll;
-            if raw_of > 3 {
-                let actual_u32 = raw_of - 3;
-                let actual_off = actual_u32 as usize;
-                if let Some(src) = p_after.checked_sub(actual_off) {
-                    if actual_off >= 16 && ml <= 16 && src <= safe_out_end {
-                        let m16: [u8; 16] = out[src..src + 16].try_into().unwrap();
-                        out[p_after..p_after + 16].copy_from_slice(&m16);
-                        o3 = o2;
-                        o2 = o1;
-                        o1 = actual_u32;
-                        p = p_after + ml;
-                        continue;
-                    }
-                    if actual_off >= 16 && ml <= 32 && src <= safe_out_end {
-                        let m0: [u8; 16] = out[src..src + 16].try_into().unwrap();
-                        out[p_after..p_after + 16].copy_from_slice(&m0);
-                        let m1: [u8; 16] = out[src + 16..src + 32].try_into().unwrap();
-                        out[p_after + 16..p_after + 32].copy_from_slice(&m1);
-                        o3 = o2;
-                        o2 = o1;
-                        o1 = actual_u32;
-                        p = p_after + ml;
-                        continue;
-                    }
-                }
-            }
-            p = p_after;
+            p + ll
         } else {
             let p_end = p + ll;
             let lp_end = lp + ll;
@@ -1264,9 +1231,9 @@ fn execute_batch_fast_direct_in_window(
                 *pos = p;
                 *lit_pos = lp;
                 *off1 = o1;
-                *off2 = o2;
-                *off3 = o3;
-                return Err(i);
+                *off2 = o23 as u32;
+                *off3 = (o23 >> 32) as u32;
+                return Err(batch_len - 1 - it.len());
             }
             let safe16 = out.len() - 16;
             let mut d = p;
@@ -1277,116 +1244,144 @@ fn execute_batch_fast_direct_in_window(
                 d += 16;
                 s += 16;
             }
-            p = p_end;
-            lp = lp_end;
-        }
+            p_end
+        };
+        lp += ll;
 
-        // 2. Fast straight-line path for real offsets (> 3) — zero repcode branches,
-        // zero extra next_o1/o2/o3 live variables.
+        // 2. Fast path for explicit offsets (> 3): keeps only `o1`/`o23` live (no
+        // `next_o1`/`next_o23` temporaries) so `ml` and `actual_off` stay in GP registers.
         if raw_of > 3 {
             let actual_u32 = raw_of - 3;
             let actual_off = actual_u32 as usize;
-            let Some(src) = p.checked_sub(actual_off) else {
-                *pos = p - ll;
+            let Some(src) = p_after.checked_sub(actual_off) else {
+                *pos = p;
                 *lit_pos = lp - ll;
                 *off1 = o1;
-                *off2 = o2;
-                *off3 = o3;
-                return Err(i);
+                *off2 = o23 as u32;
+                *off3 = (o23 >> 32) as u32;
+                return Err(batch_len - 1 - it.len());
             };
-            if actual_off >= 16 && ml <= 16 {
-                let tmp: [u8; 16] = out[src..src + 16].try_into().unwrap();
-                out[p..p + 16].copy_from_slice(&tmp);
-                o3 = o2;
-                o2 = o1;
-                o1 = actual_u32;
-                p += ml;
-                continue;
-            }
-            if actual_off >= 16 && ml <= 32 {
-                let tmp0: [u8; 16] = out[src..src + 16].try_into().unwrap();
-                out[p..p + 16].copy_from_slice(&tmp0);
-                let tmp1: [u8; 16] = out[src + 16..src + 32].try_into().unwrap();
-                out[p + 16..p + 32].copy_from_slice(&tmp1);
-                o3 = o2;
-                o2 = o1;
-                o1 = actual_u32;
-                p += ml;
-                continue;
-            }
-            let end = p + ml;
-            let safe16 = out.len() - 16;
-            if end > safe16 {
-                *pos = p - ll;
-                *lit_pos = lp - ll;
-                *off1 = o1;
-                *off2 = o2;
-                *off3 = o3;
-                return Err(i);
-            }
             if actual_off >= 16 {
+                if ml <= 16 {
+                    let m16: [u8; 16] = out[src..src + 16].try_into().unwrap();
+                    out[p_after..p_after + 16].copy_from_slice(&m16);
+                    o23 = (o1 as u64) | (o23 << 32);
+                    o1 = actual_u32;
+                    p = p_after + ml;
+                    continue;
+                }
+                if ml <= 32 {
+                    let m0: [u8; 16] = out[src..src + 16].try_into().unwrap();
+                    out[p_after..p_after + 16].copy_from_slice(&m0);
+                    let m1: [u8; 16] = out[src + 16..src + 32].try_into().unwrap();
+                    out[p_after + 16..p_after + 32].copy_from_slice(&m1);
+                    o23 = (o1 as u64) | (o23 << 32);
+                    o1 = actual_u32;
+                    p = p_after + ml;
+                    continue;
+                }
+                let end = p_after + ml;
+                let safe16 = out.len() - 16;
+                if end > safe16 {
+                    *pos = p;
+                    *lit_pos = lp - ll;
+                    *off1 = o1;
+                    *off2 = o23 as u32;
+                    *off3 = (o23 >> 32) as u32;
+                    return Err(batch_len - 1 - it.len());
+                }
                 let mut s = src;
-                let mut d = p;
+                let mut d = p_after;
                 while d < end && d <= safe16 && s <= safe16 {
                     let tmp: [u8; 16] = out[s..s + 16].try_into().unwrap();
                     out[d..d + 16].copy_from_slice(&tmp);
                     s += 16;
                     d += 16;
                 }
-            } else {
-                copy_match_small_offset_wild(out, src, p, actual_off, ml);
+                o23 = (o1 as u64) | (o23 << 32);
+                o1 = actual_u32;
+                p = end;
+                continue;
             }
-            o3 = o2;
-            o2 = o1;
+            let end = p_after + ml;
+            let safe16 = out.len() - 16;
+            if end > safe16 {
+                *pos = p;
+                *lit_pos = lp - ll;
+                *off1 = o1;
+                *off2 = o23 as u32;
+                *off3 = (o23 >> 32) as u32;
+                return Err(batch_len - 1 - it.len());
+            }
+            copy_match_small_offset_wild(out, src, p_after, actual_off, ml);
+            o23 = (o1 as u64) | (o23 << 32);
             o1 = actual_u32;
             p = end;
             continue;
         }
 
-        // Repcode path (raw_of in 1..=3)
-        let mut no1 = o1;
-        let mut no2 = o2;
-        let mut no3 = o3;
-        let actual_u32 = resolve_offset_rep(raw_of, seq.ll, &mut no1, &mut no2, &mut no3);
-        if actual_u32 == 0 {
-            *pos = p - ll;
+        // 3. Repcode path (`raw_of in 1..=3`), with `rep1` (`raw_of == 1 && ll > 0`) inlined.
+        let (actual_off, next_o1, next_o23) = if raw_of == 1 && seq.ll != 0 {
+            (o1 as usize, o1, o23)
+        } else {
+            let mut no1 = o1;
+            let mut no2 = o23 as u32;
+            let mut no3 = (o23 >> 32) as u32;
+            let actual_u32 = resolve_offset_rep(raw_of, seq.ll, &mut no1, &mut no2, &mut no3);
+            if actual_u32 == 0 {
+                *pos = p;
+                *lit_pos = lp - ll;
+                *off1 = o1;
+                *off2 = o23 as u32;
+                *off3 = (o23 >> 32) as u32;
+                return Err(batch_len - 1 - it.len());
+            }
+            (
+                actual_u32 as usize,
+                no1,
+                (no2 as u64) | ((no3 as u64) << 32),
+            )
+        };
+
+        let Some(src) = p_after.checked_sub(actual_off) else {
+            *pos = p;
             *lit_pos = lp - ll;
             *off1 = o1;
-            *off2 = o2;
-            *off3 = o3;
-            return Err(i);
-        }
-        let actual_off = actual_u32 as usize;
-        let Some(src) = p.checked_sub(actual_off) else {
-            *pos = p - ll;
-            *lit_pos = lp - ll;
-            *off1 = o1;
-            *off2 = o2;
-            *off3 = o3;
-            return Err(i);
+            *off2 = o23 as u32;
+            *off3 = (o23 >> 32) as u32;
+            return Err(batch_len - 1 - it.len());
         };
         if actual_off >= 16 && ml <= 16 {
-            let tmp: [u8; 16] = out[src..src + 16].try_into().unwrap();
-            out[p..p + 16].copy_from_slice(&tmp);
-            o1 = no1;
-            o2 = no2;
-            o3 = no3;
-            p += ml;
+            let m16: [u8; 16] = out[src..src + 16].try_into().unwrap();
+            out[p_after..p_after + 16].copy_from_slice(&m16);
+            o1 = next_o1;
+            o23 = next_o23;
+            p = p_after + ml;
             continue;
         }
-        let end = p + ml;
+        if actual_off >= 16 && ml <= 32 {
+            let m0: [u8; 16] = out[src..src + 16].try_into().unwrap();
+            out[p_after..p_after + 16].copy_from_slice(&m0);
+            let m1: [u8; 16] = out[src + 16..src + 32].try_into().unwrap();
+            out[p_after + 16..p_after + 32].copy_from_slice(&m1);
+            o1 = next_o1;
+            o23 = next_o23;
+            p = p_after + ml;
+            continue;
+        }
+        let end = p_after + ml;
         let safe16 = out.len() - 16;
         if end > safe16 {
-            *pos = p - ll;
+            *pos = p;
             *lit_pos = lp - ll;
             *off1 = o1;
-            *off2 = o2;
-            *off3 = o3;
-            return Err(i);
+            *off2 = o23 as u32;
+            *off3 = (o23 >> 32) as u32;
+            return Err(batch_len - 1 - it.len());
         }
         if actual_off >= 16 {
             let mut s = src;
-            let mut d = p;
+            let mut d = p_after;
             while d < end && d <= safe16 && s <= safe16 {
                 let tmp: [u8; 16] = out[s..s + 16].try_into().unwrap();
                 out[d..d + 16].copy_from_slice(&tmp);
@@ -1394,19 +1389,18 @@ fn execute_batch_fast_direct_in_window(
                 d += 16;
             }
         } else {
-            copy_match_small_offset_wild(out, src, p, actual_off, ml);
+            copy_match_small_offset_wild(out, src, p_after, actual_off, ml);
         }
-        o1 = no1;
-        o2 = no2;
-        o3 = no3;
+        o1 = next_o1;
+        o23 = next_o23;
         p = end;
     }
 
     *pos = p;
     *lit_pos = lp;
     *off1 = o1;
-    *off2 = o2;
-    *off3 = o3;
+    *off2 = o23 as u32;
+    *off3 = (o23 >> 32) as u32;
     Ok(())
 }
 
