@@ -148,6 +148,22 @@ pub struct FSETable {
 }
 
 impl FSETable {
+    /// Construct a zero-bit RLE pseudo-table (`acc_log == 0`, `table_size == 1`)
+    /// for RFC 8878 `RLE_Mode` sequence sections where every sequence shares a
+    /// single symbol code. `encode_state_512` emits 0 bits per transition and
+    /// 0 final state bits with zero branches in the hot loop.
+    pub(crate) fn new_rle(symbol: u8) -> Self {
+        let mut syms = [SymEncode::default(); 256];
+        syms[symbol as usize].probability = 1;
+        Self {
+            syms,
+            syms_fast: [0u64; 64],
+            state_table: alloc::vec![0u16; 512],
+            table_size: 1,
+            acc_log_val: 0,
+        }
+    }
+
     /// O(1) branchless FSE state transition on `table_idx` in `0..table_size`:
     /// returns `(next_table_idx, diff_bits, num_bits)`.
     #[inline(always)]

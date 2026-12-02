@@ -8,7 +8,10 @@ use crate::encoding::block_splitter;
 use crate::encoding::compress_params::encoder_params_for_level;
 use crate::encoding::frame_compressor::{CompressState, FseTables};
 use crate::encoding::frame_header::FrameHeader;
-use crate::encoding::levels::zstd_levels::{compress_level, compress_level_slice};
+use crate::encoding::ldm::{LdmMatch, LdmState, MAX_LDM_WINDOW_LOG, MIN_WINDOW_LOG};
+use crate::encoding::levels::zstd_levels::{
+    compress_level, compress_level_slice, compress_level_slice_ldm,
+};
 use crate::encoding::zstd_match::MatchState;
 use crate::encoding::{CompressionLevel, EncoderDictionary, Matcher, Sequence};
 use crate::error::CompressError;
@@ -55,9 +58,13 @@ impl Matcher for NoopMatcher {
 pub struct Compressor {
     level: CompressionLevel,
     content_checksum: bool,
+    ldm: bool,
+    window_log: Option<u32>,
     dictionary: Option<EncoderDictionary>,
     state: CompressState<NoopMatcher>,
     match_state: Option<MatchState>,
+    ldm_state: Option<LdmState>,
+    ldm_matches: Vec<LdmMatch>,
     frame_scratch: Vec<u8>,
 }
 
@@ -68,12 +75,14 @@ impl Default for Compressor {
 }
 
 impl Compressor {
-    /// Create a new compressor at `level` (checksum disabled by default,
-    /// matching reference `libzstd`).
+    /// Create a new compressor at `level` (checksum and long-distance matching
+    /// disabled by default, matching reference `libzstd`).
     pub fn new(level: CompressionLevel) -> Self {
         Self {
             level,
             content_checksum: false,
+            ldm: false,
+            window_log: None,
             dictionary: None,
             state: CompressState {
                 matcher: NoopMatcher,
@@ -85,6 +94,8 @@ impl Compressor {
                 seq_codes: Vec::new(),
             },
             match_state: None,
+            ldm_state: None,
+            ldm_matches: Vec::new(),
             frame_scratch: Vec::new(),
         }
     }
@@ -124,6 +135,50 @@ impl Compressor {
     #[inline]
     pub fn checksum(&self) -> bool {
         self.content_checksum
+    }
+
+    /// Builder-style setter for Long-Distance Matching (LDM), matching
+    /// `libzstd`'s `--long` / `ZSTD_c_enableLongDistanceMatching`.
+    ///
+    /// When enabled (defaults to `false`), a content-defined 64-byte rolling
+    /// hash finds repeated blocks separated by up to 128 MiB (`window_log = 27`,
+    /// or [`Self::with_window_log`] if overridden) while the normal level
+    /// strategy compresses the gaps between them.
+    pub fn with_ldm(mut self, enable: bool) -> Self {
+        self.ldm = enable;
+        self
+    }
+
+    /// Enable or disable Long-Distance Matching (LDM) for subsequent frames.
+    pub fn set_ldm(&mut self, enable: bool) -> &mut Self {
+        self.ldm = enable;
+        self
+    }
+
+    /// Returns whether Long-Distance Matching (LDM) is enabled.
+    #[inline]
+    pub fn ldm(&self) -> bool {
+        self.ldm
+    }
+
+    /// Builder-style override for the maximum match window size as a power of
+    /// two (`10..=27`, i.e., 1 KiB..=128 MiB; `None` selects the level default,
+    /// or auto-sizes up to 128 MiB when LDM is enabled).
+    pub fn with_window_log(mut self, window_log: Option<u32>) -> Self {
+        self.window_log = window_log.map(|w| w.clamp(MIN_WINDOW_LOG, MAX_LDM_WINDOW_LOG));
+        self
+    }
+
+    /// Override the maximum match window size (`10..=27`, or `None` for automatic).
+    pub fn set_window_log(&mut self, window_log: Option<u32>) -> &mut Self {
+        self.window_log = window_log.map(|w| w.clamp(MIN_WINDOW_LOG, MAX_LDM_WINDOW_LOG));
+        self
+    }
+
+    /// Returns the explicit `window_log` override, if any.
+    #[inline]
+    pub fn window_log(&self) -> Option<u32> {
+        self.window_log
     }
 
     /// Builder-style setter for an [`EncoderDictionary`].
@@ -333,8 +388,20 @@ impl Compressor {
 
         let level_num = self.level.to_level();
         let src_size = Some(src_len_u64);
-        let params = encoder_params_for_level(level_num, src_size);
-        let window_size = params.window_size() as u64;
+        let mut params = encoder_params_for_level(level_num, src_size);
+
+        let effective_window_log = match (self.ldm, self.window_log) {
+            (_, Some(wl)) => wl.clamp(MIN_WINDOW_LOG, MAX_LDM_WINDOW_LOG),
+            (true, None) => {
+                let in_log = src_len_u64.max(1024).next_power_of_two().ilog2();
+                params.window_log.max(in_log.min(MAX_LDM_WINDOW_LOG))
+            }
+            (false, None) => params.window_log,
+        };
+        if (!self.ldm && self.window_log.is_some()) || params.window_log > effective_window_log {
+            params.window_log = effective_window_log;
+        }
+        let window_size = 1u64 << effective_window_log;
 
         let single_segment = self.dictionary.is_none() && src_len_u64 <= window_size;
         let header = FrameHeader {
@@ -353,6 +420,7 @@ impl Compressor {
         // Reuse MatchState across calls with generational epoch reset (no per-call
         // table zeroing) and zero-copy slice indexing when no dictionary is active.
         let use_zero_copy_slice = self.dictionary.is_none() && input.len() < (1usize << 29);
+        let use_ldm = self.ldm && use_zero_copy_slice;
         let ms = match &mut self.match_state {
             Some(ms) => {
                 if use_zero_copy_slice {
@@ -371,7 +439,19 @@ impl Compressor {
             }
         };
 
-        let max_block = MAX_BLOCK_SIZE as usize;
+        let mut ldm_state_opt = if use_ldm {
+            let ls = self
+                .ldm_state
+                .get_or_insert_with(|| LdmState::new(effective_window_log));
+            ls.prepare_for_slice(effective_window_log, input.len());
+            Some(ls)
+        } else {
+            None
+        };
+        let ldm_window_size = window_size as usize;
+
+        // RFC 8878 §3.1.1.2: Block_Maximum_Size = min(Window_Size, 128 KiB).
+        let max_block = (MAX_BLOCK_SIZE as usize).min(window_size as usize);
         let mut offset = 0usize;
         let mut is_first_block = true;
         let mut hasher = if self.content_checksum {
@@ -395,10 +475,23 @@ impl Compressor {
                 h.write(chunk);
             }
 
-            if level_num <= 4 || chunk.len() < max_block {
-                // Skip fingerprint pre-splitting on Fast/DFast levels (<= 4,
-                // matching libzstd's default strategy heuristic) and partial blocks.
-                if use_zero_copy_slice {
+            if level_num <= 0 || chunk.len() < max_block {
+                // Skip fingerprint pre-splitting on negative fast levels and partial blocks.
+                if let Some(ls) = ldm_state_opt.as_deref_mut() {
+                    compress_level_slice_ldm(
+                        &mut self.state,
+                        last_block,
+                        &input[..end],
+                        offset,
+                        level_num,
+                        &params,
+                        ldm_window_size,
+                        output,
+                        ms,
+                        ls,
+                        &mut self.ldm_matches,
+                    );
+                } else if use_zero_copy_slice {
                     compress_level_slice(
                         &mut self.state,
                         last_block,
@@ -433,7 +526,21 @@ impl Compressor {
                     let sub_start = offset + win[0];
                     let sub_end = offset + win[1];
                     let sub_last = last_block && (sub_idx + 1 == num_sub);
-                    if use_zero_copy_slice {
+                    if let Some(ls) = ldm_state_opt.as_deref_mut() {
+                        compress_level_slice_ldm(
+                            &mut self.state,
+                            sub_last,
+                            &input[..sub_end],
+                            sub_start,
+                            level_num,
+                            &params,
+                            ldm_window_size,
+                            output,
+                            ms,
+                            ls,
+                            &mut self.ldm_matches,
+                        );
+                    } else if use_zero_copy_slice {
                         compress_level_slice(
                             &mut self.state,
                             sub_last,

@@ -6,6 +6,7 @@ pub(crate) mod blocks;
 pub mod compress_params;
 pub(crate) mod frame_header;
 pub(crate) mod hash;
+pub(crate) mod ldm;
 pub(crate) mod match_generator;
 pub(crate) mod match_state;
 pub(crate) mod simd;

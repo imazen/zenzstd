@@ -8,7 +8,8 @@ use crate::encoding::block_header::BlockHeader;
 use crate::encoding::block_splitter;
 use crate::encoding::compress_params::encoder_params_for_level;
 use crate::encoding::frame_compressor::CompressState;
-use crate::encoding::zstd_match::{MatchState, compress_block_zstd};
+use crate::encoding::ldm::{LdmMatch, LdmState};
+use crate::encoding::zstd_match::{MatchState, RepCodes, SequenceOut, compress_block_zstd};
 
 /// Compress a single block directly from a contiguous slice prefix `full_prefix`
 /// (`&input[..block_end]`) starting at `block_start`, avoiding any copy into
@@ -67,6 +68,145 @@ pub(crate) fn compress_level_slice<M: Matcher>(
     );
     state.lit_buf = lit_buf;
     state.seq_buf = seq_buf;
+}
+
+/// Compress a single block in zero-copy slice mode with Long-Distance Matching (LDM).
+///
+/// Pre-scans `[block_start..full_prefix.len()]` with `ldm_state` up to
+/// `ldm_window_size` (up to 128 MiB). When LDM finds long-distance matches,
+/// compresses the gaps between them using the active `MatchState` strategy and
+/// merges the sequences in strict order; when no LDM matches are found, falls
+/// through to [`compress_level_slice`] with zero extra buffer copies.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compress_level_slice_ldm<M: Matcher>(
+    state: &mut CompressState<M>,
+    last_block: bool,
+    full_prefix: &[u8],
+    block_start: usize,
+    level: i32,
+    params: &crate::encoding::compress_params::CompressionParams,
+    ldm_window_size: usize,
+    output: &mut Vec<u8>,
+    match_state: &mut MatchState,
+    ldm_state: &mut LdmState,
+    ldm_matches: &mut Vec<LdmMatch>,
+) {
+    let uncompressed_data = &full_prefix[block_start..];
+    let block_size = uncompressed_data.len() as u32;
+
+    if !uncompressed_data.is_empty() && uncompressed_data.iter().all(|&x| x == uncompressed_data[0])
+    {
+        let header = BlockHeader {
+            last_block,
+            block_type: crate::blocks::block::BlockType::RLE,
+            block_size,
+        };
+        header.serialize(output);
+        output.push(uncompressed_data[0]);
+        match_state.skip_slice_rle(full_prefix.len());
+        ldm_state.skip_block(full_prefix.len());
+        return;
+    }
+
+    ldm_state.generate_matches(full_prefix, block_start, ldm_window_size, ldm_matches);
+    if ldm_matches.is_empty() {
+        compress_level_slice(
+            state,
+            last_block,
+            full_prefix,
+            block_start,
+            level,
+            params,
+            output,
+            match_state,
+        );
+        return;
+    }
+
+    debug_assert_eq!(
+        match_state.window_size(),
+        params.window_size(),
+        "match window disagrees with the active level params (level {level})"
+    );
+
+    let mut tmp_lits = core::mem::take(&mut state.lit_buf);
+    let mut tmp_seqs = core::mem::take(&mut state.seq_buf);
+    let mut merged_lits: Vec<u8> = Vec::with_capacity(uncompressed_data.len().min(32 * 1024));
+    let mut merged_seqs: Vec<SequenceOut> = Vec::with_capacity(ldm_matches.len() * 4 + 16);
+
+    let block_end = full_prefix.len();
+    let mut cursor = block_start;
+
+    for m in ldm_matches.iter() {
+        let gap_end = m.match_start;
+        let pending_lits = if gap_end > cursor {
+            let gap_len = gap_end - cursor;
+            let gap_lit_len = match_state.compress_slice_block_into(
+                &full_prefix[..gap_end],
+                cursor,
+                params,
+                &mut tmp_lits,
+                &mut tmp_seqs,
+            );
+            merged_lits.extend_from_slice(&tmp_lits[..gap_lit_len]);
+            let covered: usize = tmp_seqs
+                .iter()
+                .map(|s| s.lit_len as usize + s.match_len as usize)
+                .sum();
+            merged_seqs.extend_from_slice(&tmp_seqs);
+            gap_len - covered
+        } else {
+            0
+        };
+
+        let ll = pending_lits as u32;
+        let mut rep = RepCodes {
+            rep: *match_state.rep_offsets(),
+        };
+        let mut off_base = m.offset + 3;
+        for rep_idx in 0..3 {
+            if rep.get_offset(rep_idx, ll) == m.offset {
+                off_base = RepCodes::off_base_for_rep(rep_idx);
+                break;
+            }
+        }
+        rep.update(off_base, ll);
+        *match_state.rep_offsets_mut() = rep.rep;
+
+        merged_seqs.push(SequenceOut {
+            off_base,
+            lit_len: ll,
+            match_len: m.match_len as u32,
+        });
+
+        cursor = m.match_start + m.match_len;
+        match_state.skip_slice_rle(cursor);
+    }
+
+    if cursor < block_end {
+        let tail_lit_len = match_state.compress_slice_block_into(
+            full_prefix,
+            cursor,
+            params,
+            &mut tmp_lits,
+            &mut tmp_seqs,
+        );
+        merged_lits.extend_from_slice(&tmp_lits[..tail_lit_len]);
+        merged_seqs.extend_from_slice(&tmp_seqs);
+    }
+
+    state.lit_buf = tmp_lits;
+    state.seq_buf = tmp_seqs;
+
+    encode_block_after_match(
+        state,
+        last_block,
+        uncompressed_data,
+        level,
+        &merged_lits,
+        &merged_seqs,
+        output,
+    );
 }
 
 /// Compress a single block at the specified zstd compression level (`-131072..=22`).
