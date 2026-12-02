@@ -72,6 +72,13 @@ pub(crate) struct CompressState<M: Matcher> {
     pub(crate) matcher: M,
     pub(crate) last_huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
     pub(crate) fse_tables: FseTables,
+    /// Reusable per-block scratch buffer for encoded block payload (avoids a
+    /// 128 KiB Vec alloc/free on every block).
+    pub(crate) block_scratch: Vec<u8>,
+    /// Reusable per-block literals buffer for `MatchState::compress_block_into`.
+    pub(crate) lit_buf: Vec<u8>,
+    /// Reusable per-block sequences buffer for `MatchState::compress_block_into`.
+    pub(crate) seq_buf: Vec<super::zstd_match::SequenceOut>,
 }
 
 /// The `Window_Size` the frame header must declare for `level`.
@@ -117,6 +124,9 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 matcher: MatchGeneratorDriver::new(1024 * 128, 1),
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
+                block_scratch: Vec::new(),
+                lit_buf: Vec::new(),
+                seq_buf: Vec::new(),
             },
             match_state: None,
             #[cfg(feature = "hash")]
@@ -136,6 +146,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 matcher,
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
+                block_scratch: Vec::new(),
+                lit_buf: Vec::new(),
+                seq_buf: Vec::new(),
             },
             match_state: None,
             compression_level,
@@ -207,9 +220,23 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         header.serialize(output);
 
         let mut is_first_block = true;
+        // Reusable 128 KiB read buffer for non-Fastest levels (avoids allocating
+        // and zero-filling a fresh 128 KiB Vec from `matcher.get_next_space()` on
+        // every block only to drop it immediately afterward).
+        let use_legacy_matcher = matches!(self.compression_level, CompressionLevel::Fastest);
+        let mut reusable_block: Vec<u8> = if use_legacy_matcher {
+            Vec::new()
+        } else {
+            alloc::vec![0u8; 1024 * 128]
+        };
 
         loop {
-            let mut uncompressed_data = self.state.matcher.get_next_space();
+            let mut uncompressed_data = if use_legacy_matcher {
+                self.state.matcher.get_next_space()
+            } else {
+                reusable_block.resize(1024 * 128, 0);
+                core::mem::take(&mut reusable_block)
+            };
             let mut read_bytes = 0;
             let last_block;
             'read_loop: loop {
@@ -224,7 +251,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     break 'read_loop;
                 }
             }
-            uncompressed_data.resize(read_bytes, 0);
+            uncompressed_data.truncate(read_bytes);
             #[cfg(feature = "hash")]
             self.hasher.write(&uncompressed_data);
             if uncompressed_data.is_empty() {
@@ -251,6 +278,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     };
                     header.serialize(output);
                     output.extend_from_slice(&uncompressed_data);
+                    reusable_block = uncompressed_data;
                 }
                 CompressionLevel::Fastest => {
                     compress_fastest(&mut self.state, last_block, uncompressed_data, output)
@@ -313,8 +341,8 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                         );
                     }
 
-                    // MatchState handles cross-block state. Don't feed the old Matcher.
-                    drop(uncompressed_data);
+                    // Recycle the block buffer for the next iteration (zero alloc).
+                    reusable_block = uncompressed_data;
                 }
             }
             is_first_block = false;
