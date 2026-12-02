@@ -196,6 +196,77 @@ impl Default for FrameDecoder {
     }
 }
 
+/// Decompress `input` into the caller-supplied `output` buffer using a
+/// formatted RFC 8878 dictionary (`dict_bytes`).
+///
+/// Returns the number of decompressed bytes written into `output`.
+/// For decompressing many frames with the same dictionary, prefer parsing once
+/// via [`Dictionary::decode_dict`] + [`FrameDecoder::add_dict`] and reusing
+/// [`FrameDecoder::decode_all`].
+pub fn decode_all_with_dict(
+    input: &[u8],
+    dict_bytes: &[u8],
+    output: &mut [u8],
+) -> Result<usize, FrameDecoderError> {
+    let mut decoder = FrameDecoder::new();
+    decoder.add_dict_bytes(dict_bytes)?;
+    decoder.decode_all(input, output)
+}
+
+/// Decompress `input` into a newly allocated `Vec<u8>` using a formatted
+/// RFC 8878 dictionary (`dict_bytes`).
+///
+/// Works in `#![no_std] + alloc` environments and handles frames with or
+/// without a declared `Frame_Content_Size`.
+pub fn decode_with_dict(input: &[u8], dict_bytes: &[u8]) -> Result<Vec<u8>, FrameDecoderError> {
+    let mut decoder = FrameDecoder::new();
+    decoder.add_dict_bytes(dict_bytes)?;
+    let mut src = input;
+    let mut out = Vec::new();
+    while !src.is_empty() {
+        match decoder.reset(&mut src) {
+            Ok(()) => {}
+            Err(FrameDecoderError::ReadFrameHeaderError(
+                crate::decoding::errors::ReadFrameHeaderError::SkipFrame { length, .. },
+            )) => {
+                src = src
+                    .get(length as usize..)
+                    .ok_or(FrameDecoderError::FailedToSkipFrame)?;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        while !decoder.is_finished() {
+            decoder.decode_blocks(&mut src, BlockDecodingStrategy::UptoBytes(128 * 1024))?;
+            decoder
+                .collect_to_writer(&mut out)
+                .map_err(FrameDecoderError::FailedToDrainDecodebuffer)?;
+        }
+        decoder
+            .collect_to_writer(&mut out)
+            .map_err(FrameDecoderError::FailedToDrainDecodebuffer)?;
+        #[cfg(feature = "hash")]
+        if let Some(expected) = decoder.get_checksum_from_data() {
+            if let Some(actual) = decoder.get_calculated_checksum() {
+                if expected != actual {
+                    #[cfg(feature = "std")]
+                    let err = crate::io::Error::new(
+                        crate::io::ErrorKind::InvalidData,
+                        "content checksum mismatch",
+                    );
+                    #[cfg(not(feature = "std"))]
+                    let err = crate::io::Error::new(
+                        crate::io::ErrorKind::Other,
+                        alloc::boxed::Box::new("content checksum mismatch"),
+                    );
+                    return Err(FrameDecoderError::FailedToReadChecksum(err));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl FrameDecoder {
     /// This will create a new decoder without allocating anything yet.
     /// init()/reset() will allocate all needed buffers if it is the first time this decoder is used
@@ -250,6 +321,15 @@ impl FrameDecoder {
     pub fn add_dict(&mut self, dict: Dictionary) -> Result<(), FrameDecoderError> {
         self.dicts.insert(dict.id, dict);
         Ok(())
+    }
+
+    /// Parse a formatted RFC 8878 Zstd dictionary from `raw_dict` and register
+    /// it with this decoder, returning its dictionary ID.
+    pub fn add_dict_bytes(&mut self, raw_dict: &[u8]) -> Result<u32, FrameDecoderError> {
+        let dict = Dictionary::decode_dict(raw_dict)?;
+        let id = dict.id;
+        self.dicts.insert(id, dict);
+        Ok(id)
     }
 
     pub fn force_dict(&mut self, dict_id: u32) -> Result<(), FrameDecoderError> {

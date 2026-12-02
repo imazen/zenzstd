@@ -656,7 +656,7 @@ fn encode_offset(len: u32) -> (u8, u32, usize) {
 
 /// Single-pass histogram of LL, ML, and OF codes across `sequences_out`.
 #[inline]
-fn count_sequence_codes(
+pub(crate) fn count_sequence_codes(
     sequences_out: &[crate::encoding::zstd_match::SequenceOut],
 ) -> ([usize; 36], usize, [usize; 53], usize, [usize; 32], usize) {
     let mut ll_counts = [0usize; 36];
@@ -700,8 +700,15 @@ pub fn encode_compressed_block<M: crate::encoding::Matcher>(
 ) {
     let mut writer = BitWriter::from(output);
 
-    // Literals section
-    if literals_vec.len() >= 32 {
+    // Literals section: when a previous/dictionary Huffman table is active,
+    // Treeless literals have zero weight-table overhead so smaller literal
+    // runs (>= 16 bytes) can still beat raw literals.
+    let min_huff_lits = if state.last_huff_table.is_some() {
+        16
+    } else {
+        32
+    };
+    if literals_vec.len() >= min_huff_lits {
         if let Some(table) =
             compress_literals(literals_vec, state.last_huff_table.as_ref(), &mut writer)
         {
@@ -902,10 +909,12 @@ fn compress_literals(
         _ => (true, new_total_bits),
     };
 
-    // Fast bailout: if Huffman won't beat raw literals (accounting for 6-byte
-    // 4-stream jump table + 2-byte header difference + padding), skip encoding!
+    // Fast bailout: if Huffman won't beat raw literals (accounting for 1-stream
+    // vs 4-stream jump-table and header overhead), skip encoding!
+    let single_stream = literals.len() < 128;
+    let overhead_bits = if single_stream { 24 } else { 64 };
     let raw_budget_bits = literals.len() * 8;
-    if best_est_bits + 64 >= raw_budget_bits {
+    if best_est_bits + overhead_bits >= raw_budget_bits {
         raw_literals(literals, writer);
         return None;
     }
@@ -925,8 +934,8 @@ fn compress_literals(
     }
 
     let (size_format, size_bits) = match literals.len() {
-        0..6 => (0b00u8, 10),
-        6..1024 => (0b01, 10),
+        0..128 => (0b00u8, 10),
+        128..1024 => (0b01, 10),
         1024..16384 => (0b10, 14),
         16384..262144 => (0b11, 18),
         _ => unimplemented!("too many literals"),
@@ -958,7 +967,14 @@ fn compress_literals(
     let total_len = (writer.index() - reset_idx) / 8;
 
     // If encoded len is not smaller than raw literals, emit raw literals instead.
-    if total_len >= literals.len() + 3 {
+    let raw_header_len = if literals.len() < 32 {
+        1
+    } else if literals.len() < 4096 {
+        2
+    } else {
+        3
+    };
+    if total_len >= literals.len() + raw_header_len {
         writer.reset_to(reset_idx);
         raw_literals(literals, writer);
         None

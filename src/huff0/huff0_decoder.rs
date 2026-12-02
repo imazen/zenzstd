@@ -248,6 +248,35 @@ impl HuffmanTable {
         self.fse_table.reinit_from(&other.fse_table);
     }
 
+    /// Return the full symbol weight table (including the inferred final symbol's
+    /// weight), its active symbol count (`max_symbol + 1`), and `max_num_bits`.
+    /// Returns `None` if the table has not been initialized.
+    pub(crate) fn full_weights(&self) -> Option<([u8; 256], usize, u8)> {
+        if self.max_num_bits == 0 || self.weights.is_empty() || self.weights.len() >= 256 {
+            return None;
+        }
+        let mut weight_sum: u32 = 0;
+        let mut out = [0u8; 256];
+        for (i, &w) in self.weights.iter().enumerate() {
+            out[i] = w;
+            if w > 0 {
+                weight_sum += 1u32 << (w - 1);
+            }
+        }
+        let target = 1u32 << self.max_num_bits;
+        if weight_sum >= target {
+            return None;
+        }
+        let left_over = target - weight_sum;
+        if !left_over.is_power_of_two() {
+            return None;
+        }
+        let last_weight = highest_bit_set(left_over) as u8;
+        let len = self.weights.len();
+        out[len] = last_weight;
+        Some((out, len + 1, self.max_num_bits))
+    }
+
     /// Completely empty the table of all data, keeping backing allocations warm.
     pub fn reset(&mut self) {
         self.x2_ready = false;

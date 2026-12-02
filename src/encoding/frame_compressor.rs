@@ -195,7 +195,17 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     pub fn compress(&mut self) {
         // Clearing buffers to allow re-using of the compressor
         self.state.matcher.reset(self.compression_level);
-        self.state.last_huff_table = None;
+        if let Some(dict) = self.dictionary.as_ref() {
+            self.state.last_huff_table = dict.huff_table.clone();
+            self.state.fse_tables.ll_previous = dict.fse_ll.clone();
+            self.state.fse_tables.ml_previous = dict.fse_ml.clone();
+            self.state.fse_tables.of_previous = dict.fse_of.clone();
+        } else {
+            self.state.last_huff_table = None;
+            self.state.fse_tables.ll_previous = None;
+            self.state.fse_tables.ml_previous = None;
+            self.state.fse_tables.of_previous = None;
+        }
         self.match_state = None; // Reset cross-block state for new frame
         #[cfg(feature = "hash")]
         {
@@ -206,16 +216,22 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         let output: &mut Vec<u8> = &mut Vec::with_capacity(1024 * 130);
 
         let dict_id = self.dictionary.as_ref().map(|d| d.id as u64);
+        // When a dictionary is set, route `Fastest` through Level 1 so the
+        // dictionary history and trained entropy tables are actually used.
+        let effective_level = if self.dictionary.is_some()
+            && matches!(self.compression_level, CompressionLevel::Fastest)
+        {
+            CompressionLevel::Level(1)
+        } else {
+            self.compression_level
+        };
 
         let header = FrameHeader {
             frame_content_size: None,
             single_segment: false,
             content_checksum: cfg!(feature = "hash"),
             dictionary_id: dict_id,
-            window_size: Some(header_window_size(
-                self.compression_level,
-                &self.state.matcher,
-            )),
+            window_size: Some(header_window_size(effective_level, &self.state.matcher)),
         };
         header.serialize(output);
 
@@ -223,7 +239,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // Reusable 128 KiB read buffer for non-Fastest levels (avoids allocating
         // and zero-filling a fresh 128 KiB Vec from `matcher.get_next_space()` on
         // every block only to drop it immediately afterward).
-        let use_legacy_matcher = matches!(self.compression_level, CompressionLevel::Fastest);
+        let use_legacy_matcher = matches!(effective_level, CompressionLevel::Fastest);
         let mut reusable_block: Vec<u8> = if use_legacy_matcher {
             Vec::new()
         } else {
@@ -269,7 +285,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             let dict_content = self.dictionary.as_ref().map(|d| d.content.as_slice());
             let dict_rep = self.dictionary.as_ref().map(|d| d.offset_hist);
 
-            match self.compression_level {
+            match effective_level {
                 CompressionLevel::Uncompressed => {
                     let header = BlockHeader {
                         last_block,
@@ -287,7 +303,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 | CompressionLevel::Better
                 | CompressionLevel::Best
                 | CompressionLevel::Level(_) => {
-                    let level = self.compression_level.to_level();
+                    let level = effective_level.to_level();
 
                     // Lazily create the cross-block match state on the first
                     // zstd-level block. This persists across all blocks in

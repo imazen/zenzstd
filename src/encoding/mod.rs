@@ -62,6 +62,16 @@ pub struct EncoderDictionary {
     /// Initial repeat offsets. A formatted dictionary specifies these;
     /// for raw content dictionaries the zstd defaults `[1, 4, 8]` are used.
     pub offset_hist: [u32; 3],
+    /// Pre-parsed Huffman literal encoder table from a formatted dictionary
+    /// (enables zero-header Treeless literals on block 0).
+    pub(crate) huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
+    /// Pre-parsed literal-length FSE encoder table from a formatted dictionary
+    /// (enables zero-header Repeat_Mode on block 0).
+    pub(crate) fse_ll: Option<crate::fse::fse_encoder::FSETable>,
+    /// Pre-parsed match-length FSE encoder table from a formatted dictionary.
+    pub(crate) fse_ml: Option<crate::fse::fse_encoder::FSETable>,
+    /// Pre-parsed offset-code FSE encoder table from a formatted dictionary.
+    pub(crate) fse_of: Option<crate::fse::fse_encoder::FSETable>,
 }
 
 impl EncoderDictionary {
@@ -77,17 +87,60 @@ impl EncoderDictionary {
             id,
             content,
             offset_hist: [1, 4, 8],
+            huff_table: None,
+            fse_ll: None,
+            fse_ml: None,
+            fse_of: None,
         }
+    }
+
+    /// Parse a formatted RFC 8878 zstd dictionary (magic number `0xEC30A437`,
+    /// dictionary ID, entropy tables, repeat offsets, and content).
+    ///
+    /// Extracts the dictionary ID, content, repeat offsets, and pre-trained
+    /// Huffman and FSE tables so the encoder can reuse them on the first block
+    /// via Treeless literals and FSE Repeat mode.
+    pub fn from_formatted(
+        raw: &[u8],
+    ) -> Result<Self, crate::decoding::errors::DictionaryDecodeError> {
+        let decoded = crate::decoding::dictionary::Dictionary::decode_dict(raw)?;
+
+        let huff_table = decoded.huf.table.full_weights().map(|(w, len, max_bits)| {
+            crate::huff0::huff0_encoder::HuffmanTable::build_from_weights_u8(&w[..len], max_bits)
+        });
+
+        let build_fse = |t: &crate::fse::FSETable| {
+            if t.accuracy_log >= 5 && !t.symbol_probabilities.is_empty() {
+                Some(crate::fse::fse_encoder::build_table_from_probabilities(
+                    &t.symbol_probabilities,
+                    t.accuracy_log,
+                ))
+            } else {
+                None
+            }
+        };
+
+        let fse_ll = build_fse(&decoded.fse.literal_lengths);
+        let fse_ml = build_fse(&decoded.fse.match_lengths);
+        let fse_of = build_fse(&decoded.fse.offsets);
+
+        Ok(Self {
+            id: decoded.id,
+            content: decoded.dict_content,
+            offset_hist: decoded.offset_hist,
+            huff_table,
+            fse_ll,
+            fse_ml,
+            fse_of,
+        })
     }
 
     /// Parse a formatted zstd dictionary (with magic number, entropy tables,
     /// and repeat offsets).
     ///
-    /// This extracts the dictionary ID, content, and repeat offsets. The entropy
-    /// tables are parsed and validated but not stored -- the encoder uses its own
-    /// entropy coding. Only the content and offsets are used during compression.
-    ///
-    /// Returns `None` if the dictionary is too short or has an invalid magic number.
+    /// Returns `None` if the dictionary is too short, has an invalid magic
+    /// number, or has malformed entropy tables. See [`Self::from_formatted`]
+    /// for structured error reporting.
     pub fn parse(raw: &[u8]) -> Option<Self> {
         if raw.len() < 8 {
             return None;
@@ -96,13 +149,7 @@ impl EncoderDictionary {
         if magic != crate::decoding::dictionary::MAGIC_NUM {
             return None;
         }
-        // Use the decoding dictionary parser to extract fields
-        let decoded = crate::decoding::dictionary::Dictionary::decode_dict(raw).ok()?;
-        Some(Self {
-            id: decoded.id,
-            content: decoded.dict_content,
-            offset_hist: decoded.offset_hist,
-        })
+        Self::from_formatted(raw).ok()
     }
 }
 
@@ -175,7 +222,7 @@ pub fn compress_to_vec_with_dict<R: Read>(
 /// The compression mode used impacts the speed of compression,
 /// and resulting compression ratios. Faster compression will result
 /// in worse compression ratios, and vice versa.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CompressionLevel {
     /// This level does not compress the data at all, and simply wraps
     /// it in a Zstandard frame.

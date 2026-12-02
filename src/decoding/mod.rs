@@ -4,7 +4,10 @@ pub mod errors;
 mod frame_decoder;
 mod streaming_decoder;
 
-pub use frame_decoder::{BlockDecodingStrategy, FrameDecoder};
+pub use dictionary::Dictionary;
+pub use frame_decoder::{
+    BlockDecodingStrategy, FrameDecoder, decode_all_with_dict, decode_with_dict,
+};
 pub use streaming_decoder::{DEFAULT_DECODE_OUTPUT_CAP, StreamingDecoder};
 
 pub(crate) mod block_decoder;
