@@ -5,9 +5,8 @@ use crate::blocks::block::BlockType;
 use crate::blocks::literals_section::LiteralsSectionType;
 use crate::io::Error;
 use alloc::vec::Vec;
+use core::error::Error as CoreError;
 use core::fmt;
-#[cfg(feature = "std")]
-use std::error::Error as StdError;
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -26,8 +25,7 @@ impl fmt::Display for FrameDescriptorError {
     }
 }
 
-#[cfg(feature = "std")]
-impl StdError for FrameDescriptorError {}
+impl CoreError for FrameDescriptorError {}
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -74,9 +72,8 @@ impl fmt::Display for FrameHeaderError {
     }
 }
 
-#[cfg(feature = "std")]
-impl StdError for FrameHeaderError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+impl CoreError for FrameHeaderError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             FrameHeaderError::FrameDescriptorError(source) => Some(source),
             _ => None,
@@ -130,9 +127,8 @@ impl fmt::Display for ReadFrameHeaderError {
     }
 }
 
-#[cfg(feature = "std")]
-impl StdError for ReadFrameHeaderError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+impl CoreError for ReadFrameHeaderError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             ReadFrameHeaderError::MagicNumberReadError(source) => Some(source),
             ReadFrameHeaderError::FrameDescriptorReadError(source) => Some(source),
@@ -160,9 +156,8 @@ pub enum BlockHeaderReadError {
     BlockSizeError(BlockSizeError),
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for BlockHeaderReadError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl CoreError for BlockHeaderReadError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             BlockHeaderReadError::ReadError(source) => Some(source),
             BlockHeaderReadError::BlockTypeError(source) => Some(source),
@@ -212,8 +207,7 @@ pub enum BlockTypeError {
     InvalidBlocktypeNumber { num: u8 },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for BlockTypeError {}
+impl CoreError for BlockTypeError {}
 
 impl core::fmt::Display for BlockTypeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -234,8 +228,7 @@ pub enum BlockSizeError {
     BlockSizeTooLarge { size: u32 },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for BlockSizeError {}
+impl CoreError for BlockSizeError {}
 
 impl core::fmt::Display for BlockSizeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -267,9 +260,8 @@ pub enum DecompressBlockError {
     ExecuteSequencesError(ExecuteSequencesError),
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecompressBlockError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl CoreError for DecompressBlockError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             DecompressBlockError::BlockContentReadError(source) => Some(source),
             DecompressBlockError::DecompressLiteralsError(source) => Some(source),
@@ -369,9 +361,8 @@ pub enum DecodeBlockContentError {
     DecompressBlockError(DecompressBlockError),
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecodeBlockContentError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl CoreError for DecodeBlockContentError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             DecodeBlockContentError::ReadError { step: _, source } => Some(source),
             DecodeBlockContentError::DecompressBlockError(source) => Some(source),
@@ -416,8 +407,7 @@ pub enum DecodeBufferError {
     OffsetTooBig { offset: usize, buf_len: usize },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecodeBufferError {}
+impl CoreError for DecodeBufferError {}
 
 impl core::fmt::Display for DecodeBufferError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -457,9 +447,8 @@ pub enum DictionaryDecodeError {
     HuffmanTableError(HuffmanTableError),
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DictionaryDecodeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl CoreError for DictionaryDecodeError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             DictionaryDecodeError::FSETableError(source) => Some(source),
             DictionaryDecodeError::HuffmanTableError(source) => Some(source),
@@ -534,9 +523,8 @@ pub enum FrameDecoderError {
     Cancelled(enough::StopReason),
 }
 
-#[cfg(feature = "std")]
-impl StdError for FrameDecoderError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+impl CoreError for FrameDecoderError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             FrameDecoderError::ReadFrameHeaderError(source) => Some(source),
             FrameDecoderError::FrameHeaderError(source) => Some(source),
@@ -572,10 +560,10 @@ impl core::fmt::Display for FrameDecoderError {
                 write!(f, "{e:?}")
             }
             FrameDecoderError::FailedToReadBlockHeader(e) => {
-                write!(f, "Failed to parse/decode block body: {e}")
+                write!(f, "Failed to parse block header: {e}")
             }
             FrameDecoderError::FailedToReadBlockBody(e) => {
-                write!(f, "Failed to parse block header: {e}")
+                write!(f, "Failed to parse/decode block body: {e}")
             }
             FrameDecoderError::FailedToReadChecksum(e) => {
                 write!(f, "Failed to read checksum: {e}")
@@ -657,9 +645,8 @@ pub enum DecompressLiteralsError {
     DecodedLiteralCountMismatch { decoded: usize, expected: usize },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecompressLiteralsError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl CoreError for DecompressLiteralsError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             DecompressLiteralsError::GetBitsError(source) => Some(source),
             DecompressLiteralsError::HuffmanTableError(source) => Some(source),
@@ -776,9 +763,8 @@ impl core::fmt::Display for ExecuteSequencesError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ExecuteSequencesError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl CoreError for ExecuteSequencesError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             ExecuteSequencesError::DecodebufferError(source) => Some(source),
             _ => None,
@@ -809,9 +795,8 @@ pub enum DecodeSequenceError {
     MissingByteForRleMlTable,
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecodeSequenceError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl CoreError for DecodeSequenceError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             DecodeSequenceError::GetBitsError(source) => Some(source),
             DecodeSequenceError::FSEDecoderError(source) => Some(source),
@@ -891,9 +876,8 @@ pub enum LiteralsSectionParseError {
     NotEnoughBytes { have: usize, need: u8 },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for LiteralsSectionParseError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl CoreError for LiteralsSectionParseError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             LiteralsSectionParseError::GetBitsError(source) => Some(source),
             _ => None,
@@ -943,8 +927,7 @@ pub enum SequencesHeaderParseError {
     NotEnoughBytes { need_at_least: u8, got: usize },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for SequencesHeaderParseError {}
+impl CoreError for SequencesHeaderParseError {}
 
 impl core::fmt::Display for SequencesHeaderParseError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -978,9 +961,8 @@ pub enum FSETableError {
     },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for FSETableError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl CoreError for FSETableError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             FSETableError::GetBitsError(source) => Some(source),
             _ => None,
@@ -1032,9 +1014,8 @@ pub enum FSEDecoderError {
     TableIsUninitialized,
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for FSEDecoderError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl CoreError for FSEDecoderError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             FSEDecoderError::GetBitsError(source) => Some(source),
             _ => None,
@@ -1100,9 +1081,8 @@ pub enum HuffmanTableError {
     },
 }
 
-#[cfg(feature = "std")]
-impl StdError for HuffmanTableError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+impl CoreError for HuffmanTableError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             HuffmanTableError::GetBitsError(source) => Some(source),
             HuffmanTableError::FSEDecoderError(source) => Some(source),
@@ -1216,9 +1196,8 @@ impl core::fmt::Display for HuffmanDecoderError {
     }
 }
 
-#[cfg(feature = "std")]
-impl StdError for HuffmanDecoderError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+impl CoreError for HuffmanDecoderError {
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> {
         match self {
             HuffmanDecoderError::GetBitsError(source) => Some(source),
         }

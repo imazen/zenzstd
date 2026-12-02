@@ -10,9 +10,11 @@ machine. Run the harness below and record the results alongside the commit SHA.
 
 - **zenzstd** — this crate (pure Rust).
 - **C `zstd`** — the reference implementation, via the [`zstd`](https://crates.io/crates/zstd)
-  crate **0.13.3** (which bundles libzstd). This is the C baseline.
+  crate **0.14.5** (which bundles `libzstd 1.6.0`). This is the C baseline.
+- **`mzstd`** — pure-Rust `#![forbid(unsafe_code)]` peer, [`mzstd`](https://crates.io/crates/mzstd)
+  **0.2.17** (byte-identical to `libzstd 1.6.0`).
 - **`ruzstd`** — the upstream pure-Rust decoder, [`ruzstd`](https://crates.io/crates/ruzstd)
-  **0.8.2** (decode-only comparison; zenzstd's decoder derives from it).
+  **0.9.1** (decode-only comparison; zenzstd's decoder derives from it).
 
 Competitor versions are pinned in `[dev-dependencies]` of the crate's
 `Cargo.toml`, so `cargo` resolves the exact versions above automatically — there
@@ -41,7 +43,10 @@ numbers. Leave `RUSTFLAGS` unset (or free of `target-cpu`).
 git clone https://github.com/imazen/zenzstd && cd zenzstd
 git checkout <commit-sha>      # the SHA your numbers came from — record it
 
-# Canonical comparison (zenbench): ratio + encode + decode vs C zstd.
+# Steady-state peer comparison (zenbench): zenzstd vs C zstd 1.6.0 vs mzstd on real source/corpus + 4 KiB JSON:
+cargo bench --bench peer_compare --features simd
+
+# Synthetic comparison (zenbench): ratio + encode + decode vs C zstd:
 cargo bench --bench compress_compare --features simd
 
 # Quick all-levels / all-datasets table vs C zstd and ruzstd:
