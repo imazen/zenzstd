@@ -29,11 +29,17 @@ let restored = zenzstd::decompress(&compressed, 64 * 1024).unwrap();
 assert_eq!(restored, data);
 ```
 
-`DecompressError` distinguishes three failure modes: `InvalidInput` (the
-bytes aren't a valid Zstandard frame), `OutputSizeExceeded` (decoding would
-have exceeded `max_output_size`), and `Decompressor` (the frame parsed but its
-block data was corrupt or truncated). It implements `Display` unconditionally
-and `std::error::Error` behind the `std` feature.
+`decompress` handles single frames, concatenated multi-frame streams, and
+RFC 8878 skippable frames, verifies 32-bit XXH64 content checksums, and checks
+declared `Frame_Content_Size` against actual output. For cooperative
+cancellation, use `zenzstd::decompress_with_stop(&compressed, cap, &stop)`.
+
+`DecompressError` distinguishes five failure modes: `InvalidInput` (empty input
+or invalid frame header), `OutputSizeExceeded` (declared or decoded output
+exceeded `max_output_size`), `ChecksumMismatch` (XXH64 checksum did not match),
+`Decompressor` (corrupt or truncated block data), and `Cancelled` (stop token
+triggered). It implements `Display` and `core::error::Error` unconditionally
+(including in `no_std`).
 
 For `std::io` readers and writers, the `stream` module mirrors the `zstd` crate's helpers (requires the default `std` feature):
 

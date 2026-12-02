@@ -129,18 +129,15 @@ pub use encoding::CompressionLevel;
 /// This is the one-shot convenience wrapper over [`encoding::compress_to_vec`]:
 /// it takes the input as a byte slice and returns a freshly allocated `Vec`
 /// holding the complete frame. Compression into a `Vec` cannot fail, so there is
-/// no `Result` — but be aware allocation follows the crate's infallible policy
-/// (it aborts on OOM rather than returning an error).
+/// no `Result` — allocation follows the crate's infallible `Vec` policy.
 ///
 /// `level` selects the speed/ratio tradeoff — see [`CompressionLevel`].
-/// [`CompressionLevel::Default`] (zstd level 3) is a sensible default. Prefer the
-/// named presets or `Level(1..=15)`; levels 16-22 are experimental (see the
-/// crate README).
+/// [`CompressionLevel::Default`] (zstd level 3) is a sensible default.
 ///
-/// For streaming input, compressing into a caller-owned buffer, dictionaries, or
-/// cancellation, drive [`encoding::FrameCompressor`] /
-/// [`encoding::StreamingEncoder`] (or the `std`-only [`crate::stream`] helpers)
-/// directly.
+/// For streaming input, compressing into a caller-owned buffer, or custom
+/// dictionaries, see [`encoding::FrameCompressor`],
+/// [`encoding::StreamingEncoder`], [`encoding::compress_to_vec_with_dict`],
+/// [`dict::train_dictionary`], or the `std`-only [`crate::stream`] helpers.
 ///
 /// ```
 /// use zenzstd::CompressionLevel;
@@ -154,20 +151,27 @@ pub fn compress(data: &[u8], level: CompressionLevel) -> alloc::vec::Vec<u8> {
     encoding::compress_to_vec(data, level)
 }
 
-/// Decompress a single Zstandard frame in one call, capping output at
-/// `max_output_size` bytes.
+/// Decompress one or more concatenated Zstandard frames in one call, capping
+/// total output at `max_output_size` bytes.
 ///
 /// A zstd frame carries an attacker-controlled content size, and a few KB of
 /// crafted RLE blocks can expand to terabytes of output. `max_output_size` is a
-/// hard ceiling on the decompressed length: if decoding would exceed it, this
-/// returns [`DecompressError::OutputSizeExceeded`] — the same cap
-/// [`decoding::StreamingDecoder`] enforces via
-/// [`decoding::StreamingDecoder::set_max_output_size`] — instead of allocating
-/// unbounded memory. Pass `usize::MAX` only for fully trusted input.
+/// hard ceiling on the total decompressed length across all frames in `data`:
+/// if a frame declares a larger `Frame_Content_Size` or decoding would emit
+/// more bytes, this returns [`DecompressError::OutputSizeExceeded`] instead of
+/// allocating unbounded memory. Pass `usize::MAX` only for fully trusted input.
 ///
-/// Expects the input to contain exactly one frame (see
-/// [`decoding::StreamingDecoder`] for the multi-frame caveat). For incremental
-/// decoding into a caller-owned buffer, drive [`decoding::FrameDecoder`] /
+/// Handles single frames, concatenated multi-frame streams, and RFC 8878
+/// skippable frames, verifies 32-bit XXH64 content checksums on every frame
+/// that carries one, and verifies declared `Frame_Content_Size` against the
+/// actual decoded length. Uses [`decoding::FrameDecoder`]'s direct-to-slice
+/// engine when a frame's declared size fits safely within the input and cap,
+/// falling back to bounded block-by-block decoding otherwise.
+///
+/// For cooperative cancellation, see [`decompress_with_stop`]. For dictionary
+/// decompression, see [`decoding::decode_with_dict`] /
+/// [`decoding::decode_all_with_dict`]. For incremental decoding into a
+/// caller-owned buffer, drive [`decoding::FrameDecoder`] /
 /// [`decoding::StreamingDecoder`], or use the `std`-only [`crate::stream`]
 /// helpers.
 ///
@@ -184,53 +188,83 @@ pub fn decompress(
     data: &[u8],
     max_output_size: usize,
 ) -> Result<alloc::vec::Vec<u8>, DecompressError> {
-    let mut decoder =
-        decoding::StreamingDecoder::new(data).map_err(DecompressError::InvalidInput)?;
-    decoder.set_max_output_size(Some(max_output_size));
-    let mut out = alloc::vec::Vec::new();
-    io::Read::read_to_end(&mut decoder, &mut out).map_err(|e| {
-        // `StreamingDecoder::read` never writes past the configured cap (see
-        // its `Read` impl), so the running output length can only reach
-        // `max_output_size` exactly by hitting the cap — a genuine decode
-        // failure (corrupt block, truncated stream, checksum mismatch, ...)
-        // always surfaces strictly before that point. This lets us recover
-        // which of the two happened from the one `io::Error` the streaming
-        // reader returns, without needing it to carry a typed cause itself.
-        if out.len() >= max_output_size {
-            DecompressError::OutputSizeExceeded { max_output_size }
-        } else {
-            DecompressError::Decompressor(e)
-        }
-    })?;
-    Ok(out)
+    decoding::decode_one_shot(data, max_output_size, None)
 }
 
-/// Error returned by the one-shot [`decompress`] helper.
+/// Decompress one or more concatenated Zstandard frames in one call with a
+/// hard output ceiling and cooperative cancellation.
 ///
-/// Distinguishes three distinct failure modes so callers can react
-/// appropriately instead of pattern-matching an opaque I/O error message:
-/// malformed input should simply be rejected, an exceeded output cap usually
-/// means either raising the cap or treating the input as a probable
-/// decompression bomb, and an underlying decompressor error means the frame
-/// parsed fine but its block data was corrupt or truncated.
+/// Behaves identically to [`decompress`], additionally polling `stop` before
+/// each frame and once per Zstandard block (up to 128 KiB of decoded data per
+/// block). When `stop` signals cancellation, decoding aborts promptly with
+/// [`DecompressError::Cancelled`]. Pass `&enough::Unstoppable` (or call
+/// [`decompress`]) when cancellation is not needed.
+///
+/// ```
+/// use zenzstd::CompressionLevel;
+///
+/// let data: &[u8] = b"the quick brown fox jumps over the lazy dog, again and again";
+/// let compressed = zenzstd::compress(data, CompressionLevel::Default);
+/// let restored =
+///     zenzstd::decompress_with_stop(&compressed, 64 * 1024, &enough::Unstoppable).unwrap();
+/// assert_eq!(restored, data);
+/// ```
+pub fn decompress_with_stop(
+    data: &[u8],
+    max_output_size: usize,
+    stop: &dyn enough::Stop,
+) -> Result<alloc::vec::Vec<u8>, DecompressError> {
+    decoding::decode_one_shot(data, max_output_size, Some(stop))
+}
+
+/// Error returned by the one-shot [`decompress`] and [`decompress_with_stop`]
+/// helpers.
+///
+/// Distinguishes distinct failure modes so callers can react cleanly without
+/// parsing error strings: malformed headers ([`Self::InvalidInput`]),
+/// decompression-bomb cap hits ([`Self::OutputSizeExceeded`]), corrupted
+/// payloads caught by RFC 8878 XXH64 checksums ([`Self::ChecksumMismatch`]),
+/// block-level decode failures ([`Self::Decompressor`]), and cooperative
+/// cancellation ([`Self::Cancelled`]).
+///
+/// Implements [`core::fmt::Display`] and [`core::error::Error`]
+/// unconditionally (including in `#![no_std]` builds).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DecompressError {
-    /// The input could not be parsed as a valid Zstandard frame — bad magic
-    /// number, invalid frame descriptor, unsupported/oversized window, and so
-    /// on. Surfaced by [`decoding::StreamingDecoder::new`].
+    /// The input is empty or a frame header could not be parsed as valid
+    /// Zstandard — bad magic number, invalid frame descriptor, oversized
+    /// window, truncated skippable frame, missing dictionary, and so on.
     InvalidInput(decoding::errors::FrameDecoderError),
     /// Decoding would have produced more than `max_output_size` bytes of
-    /// output. Raise the cap if the input is fully trusted, or treat this as
-    /// a likely decompression bomb.
+    /// output (detected either immediately from a frame's declared
+    /// `Frame_Content_Size` or incrementally while decoding blocks). Raise the
+    /// cap if the input is fully trusted, or treat this as a likely
+    /// decompression bomb.
     OutputSizeExceeded {
-        /// The cap that was passed to [`decompress`].
+        /// The cap that was passed to [`decompress`] / [`decompress_with_stop`].
         max_output_size: usize,
     },
-    /// The frame header parsed successfully but decoding its block data
-    /// failed partway through — corrupt sequences, a truncated stream, a
-    /// checksum mismatch, and so on.
-    Decompressor(io::Error),
+    /// A frame's 32-bit XXH64 content checksum did not match the decoded
+    /// payload.
+    ChecksumMismatch {
+        /// Checksum stored at the end of the frame.
+        expected: u32,
+        /// Checksum computed over the decoded bytes.
+        got: u32,
+    },
+    /// A frame header parsed successfully, but decoding its block data failed
+    /// — corrupt sequences or literals, a truncated stream, a declared
+    /// `Frame_Content_Size` mismatch, and so on.
+    Decompressor(decoding::errors::FrameDecoderError),
+    /// Cooperative cancellation was triggered via [`decompress_with_stop`].
+    Cancelled(enough::StopReason),
+}
+
+impl From<enough::StopReason> for DecompressError {
+    fn from(reason: enough::StopReason) -> Self {
+        Self::Cancelled(reason)
+    }
 }
 
 impl core::fmt::Display for DecompressError {
@@ -241,18 +275,25 @@ impl core::fmt::Display for DecompressError {
                 f,
                 "decompressed output exceeded max_output_size ({max_output_size} bytes)"
             ),
+            DecompressError::ChecksumMismatch { expected, got } => write!(
+                f,
+                "zstd content checksum mismatch: expected 0x{expected:08X}, got 0x{got:08X}"
+            ),
             DecompressError::Decompressor(e) => write!(f, "zstd decompression failed: {e}"),
+            DecompressError::Cancelled(reason) => {
+                write!(f, "zstd decompression cancelled: {reason}")
+            }
         }
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecompressError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for DecompressError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            DecompressError::InvalidInput(e) => Some(e),
-            DecompressError::OutputSizeExceeded { .. } => None,
-            DecompressError::Decompressor(e) => Some(e),
+            DecompressError::InvalidInput(e) | DecompressError::Decompressor(e) => Some(e),
+            DecompressError::OutputSizeExceeded { .. }
+            | DecompressError::ChecksumMismatch { .. }
+            | DecompressError::Cancelled(_) => None,
         }
     }
 }

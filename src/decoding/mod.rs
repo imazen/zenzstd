@@ -5,6 +5,7 @@ mod frame_decoder;
 mod streaming_decoder;
 
 pub use dictionary::Dictionary;
+pub(crate) use frame_decoder::decode_one_shot;
 pub use frame_decoder::{
     BlockDecodingStrategy, FrameDecoder, decode_all_with_dict, decode_with_dict,
 };
