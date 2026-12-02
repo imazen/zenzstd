@@ -625,3 +625,98 @@ fn compression_ratio_parity_vs_c_zdict_builder() {
         );
     }
 }
+
+#[test]
+fn content_checksum_toggle_and_short_treeless_interop() {
+    let corpus = make_small_records_corpus(64);
+    let train: Vec<&[u8]> = corpus[..48].iter().map(Vec::as_slice).collect();
+    let sample = corpus[50].as_slice();
+
+    let dict_bytes = train_from_samples(&train, 8192).unwrap();
+    let enc_dict = EncoderDictionary::from_formatted(&dict_bytes).unwrap();
+
+    // 1. FrameCompressor defaults to no checksum (matching libzstd) and toggles cleanly.
+    let mut no_ck = Vec::new();
+    let mut fc = FrameCompressor::new(CompressionLevel::Default);
+    assert!(!fc.content_checksum());
+    fc.set_dictionary(enc_dict.clone());
+    fc.set_source(sample);
+    fc.set_drain(&mut no_ck);
+    fc.compress();
+
+    let mut with_ck = Vec::new();
+    fc.set_content_checksum(true);
+    assert!(fc.content_checksum());
+    fc.set_source(sample);
+    fc.set_drain(&mut with_ck);
+    fc.compress();
+
+    assert_eq!(
+        with_ck.len(),
+        no_ck.len() + 4,
+        "enabling content_checksum must add exactly the 4-byte XXH64 footer"
+    );
+    assert_eq!(
+        c_decompress_with_dict(&no_ck, &dict_bytes, sample.len() + 64),
+        sample
+    );
+    assert_eq!(
+        c_decompress_with_dict(&with_ck, &dict_bytes, sample.len() + 64),
+        sample
+    );
+    assert_eq!(decode_with_dict(&no_ck, &dict_bytes).unwrap(), sample);
+    assert_eq!(decode_with_dict(&with_ck, &dict_bytes).unwrap(), sample);
+
+    // Flipping a bit in the 4-byte checksum footer must fail both C libzstd and zenzstd.
+    let mut corrupt = with_ck.clone();
+    *corrupt.last_mut().unwrap() ^= 0x01;
+    assert!(decode_with_dict(&corrupt, &dict_bytes).is_err());
+    let mut c_dec = zstd::bulk::Decompressor::with_dictionary(&dict_bytes).unwrap();
+    assert!(c_dec.decompress(&corrupt, sample.len() + 64).is_err());
+
+    // 2. StreamingEncoder defaults to no checksum and toggles via builder/setter.
+    let mut s_no_ck = Vec::new();
+    let mut se = StreamingEncoder::with_dictionary(
+        &mut s_no_ck,
+        CompressionLevel::Default,
+        enc_dict.clone(),
+    );
+    assert!(!se.content_checksum());
+    se.write_all(sample).unwrap();
+    se.finish().unwrap();
+
+    let mut s_with_ck = Vec::new();
+    let mut se2 = StreamingEncoder::with_dictionary(
+        &mut s_with_ck,
+        CompressionLevel::Default,
+        enc_dict.clone(),
+    )
+    .with_content_checksum(true);
+    assert!(se2.content_checksum());
+    se2.write_all(sample).unwrap();
+    se2.finish().unwrap();
+
+    assert_eq!(s_with_ck.len(), s_no_ck.len() + 4);
+    assert_eq!(c_stream_decompress_with_dict(&s_no_ck, &dict_bytes), sample);
+    assert_eq!(
+        c_stream_decompress_with_dict(&s_with_ck, &dict_bytes),
+        sample
+    );
+    assert_eq!(decode_with_dict(&s_with_ck, &dict_bytes).unwrap(), sample);
+
+    // 3. Short 0-sequence literal inputs (4..31 B) exercise the fast short-Treeless path
+    //    and roundtrip bit-exact with both C libzstd and zenzstd.
+    for short in [
+        b"0123".as_slice(),
+        b"1764670912".as_slice(),
+        b"status200lat12345".as_slice(),
+        b"aaaaaaaaaa".as_slice(),
+    ] {
+        let comp = compress_to_vec_with_dict(short, CompressionLevel::Default, &enc_dict);
+        assert_eq!(
+            c_decompress_with_dict(&comp, &dict_bytes, short.len() + 64),
+            short
+        );
+        assert_eq!(decode_with_dict(&comp, &dict_bytes).unwrap(), short);
+    }
+}

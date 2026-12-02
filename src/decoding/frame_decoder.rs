@@ -114,13 +114,8 @@ impl FrameDecoderState {
         header_size: u8,
         window_size: usize,
     ) -> FrameDecoderState {
-        #[allow(unused_mut)]
         let mut decoder_scratch = DecoderScratch::new(window_size);
-        #[cfg(feature = "hash")]
-        {
-            decoder_scratch.buffer.checksum_enabled =
-                frame_header.descriptor.content_checksum_flag();
-        }
+        decoder_scratch.buffer.checksum_enabled = frame_header.descriptor.content_checksum_flag();
         FrameDecoderState {
             frame_header,
             frame_finished: false,
@@ -142,11 +137,8 @@ impl FrameDecoderState {
         self.frame_finished = false;
         self.block_counter = 0;
         self.decoder_scratch.reset_for_direct(window_size);
-        #[cfg(feature = "hash")]
-        {
-            self.decoder_scratch.buffer.checksum_enabled =
-                self.frame_header.descriptor.content_checksum_flag();
-        }
+        self.decoder_scratch.buffer.checksum_enabled =
+            self.frame_header.descriptor.content_checksum_flag();
         self.bytes_read_counter = u64::from(header_size);
         self.check_sum = None;
         self.using_dict = None;
@@ -154,12 +146,8 @@ impl FrameDecoderState {
 
     pub fn new(source: impl Read) -> Result<FrameDecoderState, FrameDecoderError> {
         let (frame, header_size, window_size) = read_header_within_window_limit(source)?;
-        #[allow(unused_mut)]
         let mut decoder_scratch = DecoderScratch::new(window_size as usize);
-        #[cfg(feature = "hash")]
-        {
-            decoder_scratch.buffer.checksum_enabled = frame.descriptor.content_checksum_flag();
-        }
+        decoder_scratch.buffer.checksum_enabled = frame.descriptor.content_checksum_flag();
         Ok(FrameDecoderState {
             frame_header: frame,
             frame_finished: false,
@@ -178,11 +166,8 @@ impl FrameDecoderState {
         self.frame_finished = false;
         self.block_counter = 0;
         self.decoder_scratch.reset(window_size as usize);
-        #[cfg(feature = "hash")]
-        {
-            self.decoder_scratch.buffer.checksum_enabled =
-                self.frame_header.descriptor.content_checksum_flag();
-        }
+        self.decoder_scratch.buffer.checksum_enabled =
+            self.frame_header.descriptor.content_checksum_flag();
         self.bytes_read_counter = u64::from(header_size);
         self.check_sum = None;
         self.using_dict = None;
@@ -245,7 +230,6 @@ pub fn decode_with_dict(input: &[u8], dict_bytes: &[u8]) -> Result<Vec<u8>, Fram
         decoder
             .collect_to_writer(&mut out)
             .map_err(FrameDecoderError::FailedToDrainDecodebuffer)?;
-        #[cfg(feature = "hash")]
         if let Some(expected) = decoder.get_checksum_from_data() {
             if let Some(actual) = decoder.get_calculated_checksum() {
                 if expected != actual {
@@ -365,7 +349,6 @@ impl FrameDecoder {
 
     /// Returns the checksum that was calculated while decoding.
     /// Only a sensible value after all decoded bytes have been collected/read from the FrameDecoder
-    #[cfg(feature = "hash")]
     pub fn get_calculated_checksum(&self) -> Option<u32> {
         let state = self.state.as_ref()?;
         let cksum_64bit = state.decoder_scratch.buffer.hash.finish();
@@ -925,14 +908,11 @@ impl FrameDecoder {
                         input = &input[4..];
                         state.bytes_read_counter += 4;
                         state.check_sum = Some(chksum);
-                        #[cfg(feature = "hash")]
-                        {
-                            state
-                                .decoder_scratch
-                                .buffer
-                                .hash
-                                .write(&output[..frame_pos]);
-                        }
+                        state
+                            .decoder_scratch
+                            .buffer
+                            .hash
+                            .write(&output[..frame_pos]);
                     }
                     break;
                 }

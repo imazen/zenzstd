@@ -700,20 +700,21 @@ pub fn encode_compressed_block<M: crate::encoding::Matcher>(
 ) {
     let mut writer = BitWriter::from(output);
 
-    // Literals section: when a previous/dictionary Huffman table is active,
-    // Treeless literals have zero weight-table overhead so smaller literal
-    // runs (>= 16 bytes) can still beat raw literals.
-    let min_huff_lits = if state.last_huff_table.is_some() {
-        16
-    } else {
-        32
-    };
-    if literals_vec.len() >= min_huff_lits {
+    // Literals section:
+    // - >= 32 B: full histogram + new-vs-Treeless Huffman selection.
+    // - < 32 B with an active previous/dictionary Huffman table: zero-histogram
+    //   fast path checking RLE and 1-stream Treeless directly against raw.
+    // - < 32 B without a previous table: RLE if uniform (>= 2 B), else raw.
+    if literals_vec.len() >= 32 {
         if let Some(table) =
             compress_literals(literals_vec, state.last_huff_table.as_ref(), &mut writer)
         {
             state.last_huff_table.replace(table);
         }
+    } else if let Some(last) = state.last_huff_table.as_ref() {
+        try_treeless_short_literals(literals_vec, last, &mut writer);
+    } else if literals_vec.len() >= 2 && literals_vec.iter().all(|&b| b == literals_vec[0]) {
+        rle_literals(literals_vec[0], literals_vec.len(), &mut writer);
     } else {
         raw_literals(literals_vec, &mut writer);
     }
@@ -864,6 +865,50 @@ fn rle_literals(byte: u8, len: usize, writer: &mut BitWriter<&mut Vec<u8>>) {
         writer.write_bits(len as u32, 20);
     }
     writer.write_bits(byte, 8);
+}
+
+/// Fast path for short literal runs (`< 32` bytes) when a previous or
+/// dictionary Huffman table is active.
+///
+/// Skips the 256-bin histogram and new-table construction completely (a new
+/// weight table can never beat raw on `< 32` bytes), checking RLE and exact
+/// 1-stream Treeless byte length directly.
+fn try_treeless_short_literals(
+    literals: &[u8],
+    last_table: &huff0_encoder::HuffmanTable,
+    writer: &mut BitWriter<&mut Vec<u8>>,
+) {
+    let len = literals.len();
+    if len == 0 {
+        raw_literals(literals, writer);
+        return;
+    }
+    if len >= 2 && literals.iter().all(|&b| b == literals[0]) {
+        rle_literals(literals[0], len, writer);
+        return;
+    }
+    // Raw (< 32 B) takes `1 + len` bytes.
+    // 1-stream Treeless (`size_format = 0b00`) takes `3` header bytes +
+    // `(bits >> 3) + 1` stream bytes (payload + sentinel 1-bit) = `4 + (bits >> 3)`.
+    // So Treeless strictly beats raw iff `3 + (bits >> 3) < len` (impossible for `len < 4`).
+    if len >= 4 {
+        if let Some(bits) = last_table.estimate_bits_slice(literals) {
+            let encoded_len = (bits >> 3) + 1;
+            if 3 + encoded_len < len + 1 {
+                writer.write_bits(3u8, 2); // Treeless compressed literals
+                writer.write_bits(0b00u8, 2); // 1-stream, 10-bit sizes
+                writer.write_bits(len as u32, 10);
+                writer.write_bits(encoded_len as u32, 10);
+                let index_before = writer.index();
+                let mut encoder = huff0_encoder::HuffmanEncoder::new(last_table, writer);
+                let ok = encoder.try_encode(literals, false);
+                debug_assert!(ok);
+                debug_assert_eq!((writer.index() - index_before) / 8, encoded_len);
+                return;
+            }
+        }
+    }
+    raw_literals(literals, writer);
 }
 
 fn compress_literals(

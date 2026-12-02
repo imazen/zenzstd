@@ -40,6 +40,8 @@ exclude = [
 [features]
 default = ["hash", "std", "simd"]
 std = []
+# Retained as a no-op compatibility feature; RFC 8878 XXH64 checksums are always
+# compiled (zero dependencies) and controlled at runtime via encoder settings.
 hash = []
 dict_builder = ["std", "dep:fastrand"]
 fuzz_exports = []

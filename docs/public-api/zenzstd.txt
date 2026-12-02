@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenzstd.txt 460 lines (supported surface) | zenzstd.features.txt 127 added (features: dict_builder,fuzz_exports,hash,simd,std,unsafe-compress,unsafe-decompress) | zenzstd.internal.txt 16 lines (16 hidden + 0 excluded-feature)
+# files: zenzstd.txt 468 lines (supported surface) | zenzstd.features.txt 127 added (features: dict_builder,fuzz_exports,hash,simd,std,unsafe-compress,unsafe-decompress) | zenzstd.internal.txt 16 lines (16 hidden + 0 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
@@ -15,7 +15,7 @@
 #   pub types (struct/enum/trait/alias)        41
 #   pub consts/statics                          3
 #   free functions                             19
-#   inherent methods                          115
+#   inherent methods                          123
 #   struct fields                              91
 #   enum variants                             130
 #   re-exports                                  8
@@ -27,12 +27,12 @@
 #   (root)                            7
 #   decoding                        248
 #   dict                             26
-#   encoding                        117
+#   encoding                        125
 #   io                                4
 #   io_std                            4
 #   stream                           11
 
-## items (417 lines)
+## items (425 lines)
 
 pub mod zenzstd
 pub mod decoding
@@ -382,11 +382,13 @@ pub struct encoding::FrameCompressor<R: std::io::Read, W: std::io::Write, M: enc
 pub fn encoding::FrameCompressor<R, W, M>::clear_dictionary(&mut self) -> core::option::Option<encoding::EncoderDictionary>
 pub fn encoding::FrameCompressor<R, W, M>::compress(&mut self)
 pub fn encoding::FrameCompressor<R, W, M>::compression_level(&self) -> encoding::CompressionLevel
+pub fn encoding::FrameCompressor<R, W, M>::content_checksum(&self) -> bool
 pub fn encoding::FrameCompressor<R, W, M>::drain(&self) -> core::option::Option<&W>
 pub fn encoding::FrameCompressor<R, W, M>::drain_mut(&mut self) -> core::option::Option<&mut W>
 pub fn encoding::FrameCompressor<R, W, M>::new_with_matcher(M, encoding::CompressionLevel) -> Self
 pub fn encoding::FrameCompressor<R, W, M>::replace_matcher(&mut self, M) -> M
 pub fn encoding::FrameCompressor<R, W, M>::set_compression_level(&mut self, encoding::CompressionLevel) -> encoding::CompressionLevel
+pub fn encoding::FrameCompressor<R, W, M>::set_content_checksum(&mut self, bool)
 pub fn encoding::FrameCompressor<R, W, M>::set_dictionary(&mut self, encoding::EncoderDictionary) -> core::option::Option<encoding::EncoderDictionary>
 pub fn encoding::FrameCompressor<R, W, M>::set_drain(&mut self, W) -> core::option::Option<W>
 pub fn encoding::FrameCompressor<R, W, M>::set_source(&mut self, R) -> core::option::Option<R>
@@ -397,10 +399,13 @@ pub fn encoding::FrameCompressor<R, W, M>::take_source(&mut self) -> core::optio
 pub fn encoding::FrameCompressor<R, W, encoding::MatchGeneratorDriver>::new(encoding::CompressionLevel) -> Self
 pub struct encoding::MatchGeneratorDriver
 pub struct encoding::StreamingEncoder<W: std::io::Write>
+pub fn encoding::StreamingEncoder<W>::content_checksum(&self) -> bool
 pub fn encoding::StreamingEncoder<W>::finish(self) -> std::io::error::Result<W>
 pub fn encoding::StreamingEncoder<W>::get_mut(&mut self) -> &mut W
 pub fn encoding::StreamingEncoder<W>::get_ref(&self) -> &W
 pub fn encoding::StreamingEncoder<W>::new(W, encoding::CompressionLevel) -> Self
+pub fn encoding::StreamingEncoder<W>::set_content_checksum(&mut self, bool)
+pub fn encoding::StreamingEncoder<W>::with_content_checksum(self, bool) -> Self
 pub fn encoding::StreamingEncoder<W>::with_dictionary(W, encoding::CompressionLevel, encoding::EncoderDictionary) -> Self
 pub trait encoding::Matcher
 pub fn encoding::Matcher::commit_space(&mut self, alloc::vec::Vec<u8>)
@@ -438,10 +443,13 @@ pub fn decoding::StreamingDecoder<READ, DEC>::new_with_decoder(READ, DEC) -> cor
 pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new(READ) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
 pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new_with_dict(READ, decoding::Dictionary) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
 pub struct stream::Encoder<W: std::io::Write>
+pub fn encoding::StreamingEncoder<W>::content_checksum(&self) -> bool
 pub fn encoding::StreamingEncoder<W>::finish(self) -> std::io::error::Result<W>
 pub fn encoding::StreamingEncoder<W>::get_mut(&mut self) -> &mut W
 pub fn encoding::StreamingEncoder<W>::get_ref(&self) -> &W
 pub fn encoding::StreamingEncoder<W>::new(W, encoding::CompressionLevel) -> Self
+pub fn encoding::StreamingEncoder<W>::set_content_checksum(&mut self, bool)
+pub fn encoding::StreamingEncoder<W>::with_content_checksum(self, bool) -> Self
 pub fn encoding::StreamingEncoder<W>::with_dictionary(W, encoding::CompressionLevel, encoding::EncoderDictionary) -> Self
 pub fn stream::copy_decode<R: std::io::Read, W: std::io::Write>(R, W) -> std::io::error::Result<()>
 pub fn stream::copy_decode_unbounded<R: std::io::Read, W: std::io::Write>(R, W) -> std::io::error::Result<()>
