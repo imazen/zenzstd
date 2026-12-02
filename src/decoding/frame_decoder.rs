@@ -153,6 +153,23 @@ impl FrameDecoderState {
         self.using_dict = None;
     }
 
+    pub fn reset_for_streaming_lazy(
+        &mut self,
+        frame_header: frame::FrameHeader,
+        header_size: u8,
+        window_size: usize,
+    ) {
+        self.frame_header = frame_header;
+        self.frame_finished = false;
+        self.block_counter = 0;
+        self.decoder_scratch.reset_lazy(window_size);
+        self.decoder_scratch.buffer.checksum_enabled =
+            self.frame_header.descriptor.content_checksum_flag();
+        self.bytes_read_counter = u64::from(header_size);
+        self.check_sum = None;
+        self.using_dict = None;
+    }
+
     pub fn new(source: impl Read) -> Result<FrameDecoderState, FrameDecoderError> {
         let (frame, header_size, window_size) = read_header_within_window_limit(source)?;
         let mut decoder_scratch = DecoderScratch::new(window_size as usize);
@@ -350,6 +367,11 @@ impl FrameDecoder {
         Ok(id)
     }
 
+    /// Remove all registered dictionaries from this decoder.
+    pub(crate) fn clear_dicts(&mut self) {
+        self.dicts.clear();
+    }
+
     pub fn force_dict(&mut self, dict_id: u32) -> Result<(), FrameDecoderError> {
         use FrameDecoderError as err;
         let Some(state) = self.state.as_mut() else {
@@ -429,15 +451,26 @@ impl FrameDecoder {
     /// about that you can just choose the strategy "All" and have all blocks of the frame decoded into the buffer
     pub fn decode_blocks(
         &mut self,
-        mut source: impl Read,
+        source: impl Read,
         strat: BlockDecodingStrategy,
     ) -> Result<bool, FrameDecoderError> {
+        let state = self
+            .state
+            .as_mut()
+            .ok_or(FrameDecoderError::NotYetInitialized)?;
+        Self::decode_blocks_inner(state, source, strat, self.stop.as_deref())
+    }
+
+    fn decode_blocks_inner(
+        state: &mut FrameDecoderState,
+        mut source: impl Read,
+        strat: BlockDecodingStrategy,
+        stop: Option<&dyn enough::Stop>,
+    ) -> Result<bool, FrameDecoderError> {
         use FrameDecoderError as err;
-        let state = self.state.as_mut().ok_or(err::NotYetInitialized)?;
 
         let mut block_dec = decoding::block_decoder::new();
 
-        let stop = self.stop.as_deref();
         let buffer_size_before = state.decoder_scratch.buffer.len();
         let block_counter_before = state.block_counter;
         loop {
@@ -665,9 +698,30 @@ impl FrameDecoder {
     /// Returns the number of bytes written to `output`.
     pub fn decode_all(
         &mut self,
-        mut input: &[u8],
-        mut output: &mut [u8],
+        input: &[u8],
+        output: &mut [u8],
     ) -> Result<usize, FrameDecoderError> {
+        let res = Self::decode_frames_direct(
+            &mut self.state,
+            &self.dicts,
+            input,
+            output,
+            self.stop.as_deref(),
+            false,
+            true,
+        )?;
+        Ok(res.bytes_written)
+    }
+
+    fn decode_frames_direct<'a>(
+        state_slot: &mut Option<FrameDecoderState>,
+        dicts: &BTreeMap<u32, Dictionary>,
+        mut input: &'a [u8],
+        mut output: &mut [u8],
+        stop: Option<&dyn enough::Stop>,
+        single_frame: bool,
+        compute_checksum: bool,
+    ) -> Result<DirectFramesResult<'a>, FrameDecoderError> {
         use crate::blocks::block::BlockType;
         use crate::blocks::literals_section::{LiteralsSection, LiteralsSectionType};
         use crate::blocks::sequence_section::SequencesHeader;
@@ -683,8 +737,9 @@ impl FrameDecoder {
         use FrameDecoderError as err;
 
         let mut total_bytes_written = 0usize;
+        let mut last_checksum = None;
         while !input.is_empty() {
-            check_stop(self.stop.as_deref())?;
+            check_stop(stop)?;
             let (frame_header, header_size, window_size) =
                 match read_header_within_window_limit(&mut input) {
                     Ok(v) => v,
@@ -700,24 +755,23 @@ impl FrameDecoder {
                 };
 
             let window_size_usize = window_size as usize;
-            let state = match &mut self.state {
+            let state = match state_slot {
                 Some(s) => {
                     s.reset_for_direct(frame_header, header_size, window_size_usize);
                     s
                 }
                 None => {
-                    self.state = Some(FrameDecoderState::new_for_direct(
+                    *state_slot = Some(FrameDecoderState::new_for_direct(
                         frame_header,
                         header_size,
                         window_size_usize,
                     ));
-                    self.state.as_mut().unwrap()
+                    state_slot.as_mut().unwrap()
                 }
             };
 
             let dict_content: &[u8] = if let Some(dict_id) = state.frame_header.dictionary_id() {
-                let dict = self
-                    .dicts
+                let dict = dicts
                     .get(&dict_id)
                     .ok_or(err::DictNotProvided { dict_id })?;
                 state.decoder_scratch.init_from_dict_for_direct(dict);
@@ -727,7 +781,6 @@ impl FrameDecoder {
                 &[]
             };
 
-            let stop = self.stop.as_deref();
             let mut frame_pos = 0usize;
             let mut frame_total_out = 0u64;
 
@@ -949,11 +1002,19 @@ impl FrameDecoder {
                         input = &input[4..];
                         state.bytes_read_counter += 4;
                         state.check_sum = Some(chksum);
-                        state
-                            .decoder_scratch
-                            .buffer
-                            .hash
-                            .write(&output[..frame_pos]);
+                        if compute_checksum {
+                            state
+                                .decoder_scratch
+                                .buffer
+                                .hash
+                                .write(&output[..frame_pos]);
+                            let got = state.decoder_scratch.buffer.hash.finish() as u32;
+                            last_checksum = Some((chksum, got));
+                        } else {
+                            last_checksum = None;
+                        }
+                    } else {
+                        last_checksum = None;
                     }
                     break;
                 }
@@ -961,9 +1022,16 @@ impl FrameDecoder {
 
             output = &mut output[frame_pos..];
             total_bytes_written += frame_pos;
+            if single_frame {
+                break;
+            }
         }
 
-        Ok(total_bytes_written)
+        Ok(DirectFramesResult {
+            bytes_written: total_bytes_written,
+            rest: input,
+            last_checksum,
+        })
     }
 
     /// Decode multiple frames into the extra capacity of the output vector.
@@ -1013,5 +1081,369 @@ impl Read for FrameDecoder {
         } else {
             state.decoder_scratch.buffer.read(target)
         }
+    }
+}
+
+struct DirectFramesResult<'a> {
+    bytes_written: usize,
+    rest: &'a [u8],
+    last_checksum: Option<(u32, u32)>,
+}
+
+impl FrameDecoder {
+    /// Decompress all frames in `data` directly into caller-owned `output`,
+    /// enforcing `max_output_size`, `verify_checksum`, `Frame_Content_Size`,
+    /// and cooperative cancellation.
+    pub(crate) fn decompress_into_slice(
+        &mut self,
+        data: &[u8],
+        output: &mut [u8],
+        max_output_size: Option<usize>,
+        verify_checksum: bool,
+        stop: Option<&dyn enough::Stop>,
+    ) -> Result<(usize, usize), crate::DecompressError> {
+        use crate::DecompressError;
+        use crate::decoding::errors::ReadFrameHeaderError;
+
+        let live_stop = stop.and_then(|s| s.live());
+        if let Some(s) = live_stop {
+            s.check()?;
+        }
+        if data.is_empty() {
+            return Err(DecompressError::InvalidHeader);
+        }
+
+        let mut input = data;
+        let mut total_written = 0usize;
+
+        while !input.is_empty() {
+            if let Some(s) = live_stop {
+                s.check()?;
+            }
+
+            let frame_start = input;
+            let (frame_header, _header_size, _window_size) =
+                match read_header_within_window_limit(&mut input) {
+                    Ok(v) => v,
+                    Err(FrameDecoderError::ReadFrameHeaderError(
+                        ReadFrameHeaderError::SkipFrame { length, .. },
+                    )) => {
+                        input = input
+                            .get(length as usize..)
+                            .ok_or(DecompressError::InvalidHeader)?;
+                        continue;
+                    }
+                    Err(e) => return Err(DecompressError::from_header_error(e)),
+                };
+
+            if let Some(dict_id) = frame_header.dictionary_id()
+                && !self.dicts.contains_key(&dict_id)
+            {
+                return Err(DecompressError::DictNotProvided { dict_id });
+            }
+
+            let declared_fcs = frame_header.declared_content_size();
+            let cap_limit = max_output_size.map(|m| m.saturating_sub(total_written));
+            if let (Some(fcs), Some(rem_cap)) = (declared_fcs, cap_limit)
+                && fcs > rem_cap as u64
+            {
+                return Err(DecompressError::OutputSizeExceeded {
+                    max_output_size: max_output_size.unwrap(),
+                });
+            }
+
+            let slice_rem = output.len() - total_written;
+            if let Some(fcs) = declared_fcs
+                && fcs > slice_rem as u64
+            {
+                return Err(DecompressError::InsufficientSpace);
+            }
+
+            let allowed = match cap_limit {
+                Some(rem_cap) => slice_rem.min(rem_cap),
+                None => slice_rem,
+            };
+            let frame_target_len = match declared_fcs {
+                Some(fcs) => (fcs as usize).min(allowed),
+                None => allowed,
+            };
+
+            let res = match Self::decode_frames_direct(
+                &mut self.state,
+                &self.dicts,
+                frame_start,
+                &mut output[total_written..total_written + frame_target_len],
+                live_stop,
+                true,
+                verify_checksum,
+            ) {
+                Ok(res) => res,
+                Err(FrameDecoderError::TargetTooSmall) => {
+                    if let Some(max) = max_output_size
+                        && total_written + frame_target_len >= max
+                        && max <= output.len()
+                    {
+                        return Err(DecompressError::OutputSizeExceeded {
+                            max_output_size: max,
+                        });
+                    }
+                    if let Some(fcs) = declared_fcs
+                        && (fcs as usize) < slice_rem
+                    {
+                        return Err(DecompressError::ContentSizeMismatch {
+                            declared: fcs,
+                            actual: None,
+                        });
+                    }
+                    return Err(DecompressError::InsufficientSpace);
+                }
+                Err(e) => return Err(DecompressError::from_body_error(e)),
+            };
+            input = res.rest;
+
+            if let Some(fcs) = declared_fcs
+                && res.bytes_written as u64 != fcs
+            {
+                return Err(DecompressError::ContentSizeMismatch {
+                    declared: fcs,
+                    actual: Some(res.bytes_written as u64),
+                });
+            }
+            if verify_checksum
+                && let Some((expected, got)) = res.last_checksum
+                && expected != got
+            {
+                return Err(DecompressError::ChecksumMismatch { expected, got });
+            }
+
+            total_written += res.bytes_written;
+        }
+
+        Ok((data.len() - input.len(), total_written))
+    }
+
+    /// Decompress all frames in `data`, appending into `out` while enforcing
+    /// `max_output_size`, `verify_checksum`, `Frame_Content_Size`, and
+    /// cooperative cancellation. On error, `out` is truncated back to its
+    /// original length.
+    pub(crate) fn decompress_into_vec(
+        &mut self,
+        data: &[u8],
+        out: &mut Vec<u8>,
+        max_output_size: Option<usize>,
+        verify_checksum: bool,
+        stop: Option<&dyn enough::Stop>,
+    ) -> Result<(usize, usize), crate::DecompressError> {
+        let initial_len = out.len();
+        match self.decompress_into_vec_inner(data, out, max_output_size, verify_checksum, stop) {
+            Ok(outcome) => Ok(outcome),
+            Err(e) => {
+                out.truncate(initial_len);
+                Err(e)
+            }
+        }
+    }
+
+    fn decompress_into_vec_inner(
+        &mut self,
+        data: &[u8],
+        out: &mut Vec<u8>,
+        max_output_size: Option<usize>,
+        verify_checksum: bool,
+        stop: Option<&dyn enough::Stop>,
+    ) -> Result<(usize, usize), crate::DecompressError> {
+        use crate::DecompressError;
+        use crate::common::MAX_BLOCK_SIZE;
+        use crate::decoding::errors::ReadFrameHeaderError;
+
+        let live_stop = stop.and_then(|s| s.live());
+        if let Some(s) = live_stop {
+            s.check()?;
+        }
+        if data.is_empty() {
+            return Err(DecompressError::InvalidHeader);
+        }
+
+        let start_out_len = out.len();
+        let mut input = data;
+
+        while !input.is_empty() {
+            if let Some(s) = live_stop {
+                s.check()?;
+            }
+
+            let frame_start = input;
+            let (frame_header, header_size, window_size) =
+                match read_header_within_window_limit(&mut input) {
+                    Ok(v) => v,
+                    Err(FrameDecoderError::ReadFrameHeaderError(
+                        ReadFrameHeaderError::SkipFrame { length, .. },
+                    )) => {
+                        input = input
+                            .get(length as usize..)
+                            .ok_or(DecompressError::InvalidHeader)?;
+                        continue;
+                    }
+                    Err(e) => return Err(DecompressError::from_header_error(e)),
+                };
+
+            if let Some(dict_id) = frame_header.dictionary_id()
+                && !self.dicts.contains_key(&dict_id)
+            {
+                return Err(DecompressError::DictNotProvided { dict_id });
+            }
+
+            let emitted_so_far = out.len() - start_out_len;
+            let remaining_cap = max_output_size.map(|m| m.saturating_sub(emitted_so_far));
+            let declared_fcs = frame_header.declared_content_size();
+
+            if let (Some(fcs), Some(rem_cap)) = (declared_fcs, remaining_cap)
+                && fcs > rem_cap as u64
+            {
+                return Err(DecompressError::OutputSizeExceeded {
+                    max_output_size: max_output_size.unwrap(),
+                });
+            }
+
+            let max_possible_from_input = (input.len() / 4).saturating_mul(MAX_BLOCK_SIZE as usize);
+            let direct_alloc_limit = input
+                .len()
+                .saturating_mul(64)
+                .max(64 * 1024)
+                .min(max_possible_from_input);
+
+            if let Some(fcs) = declared_fcs
+                && fcs <= direct_alloc_limit as u64
+            {
+                let fcs_usize = fcs as usize;
+                let frame_out_start = out.len();
+                out.resize(frame_out_start + fcs_usize, 0);
+
+                let res = match Self::decode_frames_direct(
+                    &mut self.state,
+                    &self.dicts,
+                    frame_start,
+                    &mut out[frame_out_start..],
+                    live_stop,
+                    true,
+                    verify_checksum,
+                ) {
+                    Ok(res) => res,
+                    Err(FrameDecoderError::TargetTooSmall) => {
+                        if let Some(rem_cap) = remaining_cap
+                            && fcs_usize == rem_cap
+                        {
+                            return Err(DecompressError::OutputSizeExceeded {
+                                max_output_size: max_output_size.unwrap(),
+                            });
+                        }
+                        return Err(DecompressError::ContentSizeMismatch {
+                            declared: fcs,
+                            actual: None,
+                        });
+                    }
+                    Err(e) => return Err(DecompressError::from_body_error(e)),
+                };
+                input = res.rest;
+
+                if res.bytes_written != fcs_usize {
+                    return Err(DecompressError::ContentSizeMismatch {
+                        declared: fcs,
+                        actual: Some(res.bytes_written as u64),
+                    });
+                }
+                if verify_checksum
+                    && let Some((expected, got)) = res.last_checksum
+                    && expected != got
+                {
+                    return Err(DecompressError::ChecksumMismatch { expected, got });
+                }
+            } else {
+                let window_size_usize = window_size as usize;
+                let dict_id = frame_header.dictionary_id();
+                let state = match &mut self.state {
+                    Some(s) => {
+                        s.reset_for_streaming_lazy(frame_header, header_size, window_size_usize);
+                        s
+                    }
+                    None => {
+                        self.state = Some(FrameDecoderState::new_for_direct(
+                            frame_header,
+                            header_size,
+                            window_size_usize,
+                        ));
+                        self.state.as_mut().unwrap()
+                    }
+                };
+                state.decoder_scratch.buffer.checksum_enabled =
+                    verify_checksum && state.frame_header.descriptor.content_checksum_flag();
+                if let Some(id) = dict_id {
+                    let dict = self
+                        .dicts
+                        .get(&id)
+                        .ok_or(DecompressError::DictNotProvided { dict_id: id })?;
+                    state.decoder_scratch.init_from_dict(dict);
+                    state.using_dict = Some(id);
+                }
+
+                while !self.is_finished() {
+                    let state = self.state.as_mut().unwrap();
+                    Self::decode_blocks_inner(
+                        state,
+                        &mut input,
+                        BlockDecodingStrategy::UptoBlocks(1),
+                        live_stop,
+                    )
+                    .map_err(DecompressError::from_body_error)?;
+
+                    let frame_decoded = state.decoder_scratch.buffer.total_output_counter;
+                    if let Some(rem_cap) = remaining_cap
+                        && frame_decoded > rem_cap as u64
+                    {
+                        return Err(DecompressError::OutputSizeExceeded {
+                            max_output_size: max_output_size.unwrap(),
+                        });
+                    }
+                    if let Some(fcs) = declared_fcs
+                        && frame_decoded > fcs
+                    {
+                        return Err(DecompressError::ContentSizeMismatch {
+                            declared: fcs,
+                            actual: Some(frame_decoded),
+                        });
+                    }
+
+                    self.collect_to_writer(&mut *out)
+                        .map_err(|_| DecompressError::CorruptData)?;
+                }
+
+                self.collect_to_writer(&mut *out)
+                    .map_err(|_| DecompressError::CorruptData)?;
+
+                let frame_decoded = self
+                    .state
+                    .as_ref()
+                    .unwrap()
+                    .decoder_scratch
+                    .buffer
+                    .total_output_counter;
+                if let Some(fcs) = declared_fcs
+                    && frame_decoded != fcs
+                {
+                    return Err(DecompressError::ContentSizeMismatch {
+                        declared: fcs,
+                        actual: Some(frame_decoded),
+                    });
+                }
+                if verify_checksum && let Some(expected) = self.get_checksum_from_data() {
+                    let got = self.get_calculated_checksum().unwrap_or(0);
+                    if expected != got {
+                        return Err(DecompressError::ChecksumMismatch { expected, got });
+                    }
+                }
+            }
+        }
+
+        Ok((data.len() - input.len(), out.len() - start_out_len))
     }
 }

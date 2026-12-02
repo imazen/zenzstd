@@ -110,6 +110,28 @@ impl DecoderScratch {
         self.huf.table.reset();
     }
 
+    /// Reset for streaming decode without eagerly reserving `window_size` bytes
+    /// in `FlatBuffer` (so a 128 MiB window header under a small `max_output_size`
+    /// cap does not trigger a 128 MiB allocation).
+    pub(crate) fn reset_lazy(&mut self, window_size: usize) {
+        self.offset_hist = [1, 4, 8];
+        self.literals_buffer.clear();
+        self.sequences.clear();
+        self.buffer.reset_without_reserve(window_size);
+
+        self.fse.literal_lengths.reset();
+        self.fse.match_lengths.reset();
+        self.fse.offsets.reset();
+        self.fse.ll_rle = None;
+        self.fse.ml_rle = None;
+        self.fse.of_rle = None;
+        self.fse.packed_ll_ready = false;
+        self.fse.packed_ml_ready = false;
+        self.fse.packed_of_ready = false;
+
+        self.huf.table.reset();
+    }
+
     /// Lightweight reset for direct-to-slice `decode_all`: skips reserving
     /// `window_size` bytes in `FlatBuffer` (since output goes straight to the
     /// caller's slice) and preserves warm `literals_buffer` / table allocations.

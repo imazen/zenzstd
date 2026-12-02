@@ -15,8 +15,8 @@ pub(crate) mod zstd_lazy;
 pub mod zstd_match;
 pub(crate) mod zstd_opt;
 
-mod frame_compressor;
-mod levels;
+pub(crate) mod frame_compressor;
+pub(crate) mod levels;
 #[cfg(feature = "std")]
 mod streaming_encoder;
 pub use frame_compressor::FrameCompressor;

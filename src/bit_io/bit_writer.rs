@@ -17,6 +17,7 @@ pub(crate) struct BitWriter<V: AsMut<Vec<u8>>> {
 
 impl BitWriter<Vec<u8>> {
     /// Initialize a new writer.
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self {
             output: Vec::new(),
@@ -205,6 +206,7 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
     ///
     /// This function consumes the writer, so it cannot be used after
     /// dumping
+    #[allow(dead_code)]
     pub fn dump(mut self) -> V {
         if self.misaligned() != 0 {
             panic!(
