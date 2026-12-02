@@ -317,12 +317,13 @@ pub fn emit_match_fast(
 // Hash helpers
 // ---------------------------------------------------------------------------
 
-/// Prefill a raw hash table slice with dict positions.
+/// Prefill a raw hash table slice with dict positions using epoch base `buf_base` (`>= 1`).
 pub fn prefill_hash_table_ext(
     table: &mut [u32],
     hash_log: u32,
     combined: &[u8],
     dict_len: usize,
+    buf_base: u32,
     min_match: u32,
 ) {
     if dict_len < 8 {
@@ -331,7 +332,7 @@ pub fn prefill_hash_table_ext(
     let end = dict_len.saturating_sub(7);
     for pos in 0..end {
         let h = hash_ptr(&combined[pos..], hash_log, min_match);
-        table[h] = pos as u32;
+        table[h] = buf_base + pos as u32;
     }
 }
 
@@ -339,13 +340,14 @@ pub fn prefill_hash_table_ext(
 // Hash + Chain table helpers
 // ---------------------------------------------------------------------------
 
-/// Prefill raw hash + chain table slices with dict positions.
+/// Prefill raw hash + chain table slices with dict positions using epoch base `buf_base` (`>= 1`).
 pub fn prefill_hash_chain_ext(
     htable: &mut [u32],
     chain: &mut [u32],
     hash_log: u32,
     combined: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
 ) {
     if dict_len < 8 {
@@ -354,23 +356,27 @@ pub fn prefill_hash_chain_ext(
     let chain_mask = (chain.len() as u32).wrapping_sub(1);
     let end = dict_len.saturating_sub(7);
     for pos in 0..end {
+        let vpos = buf_base + pos as u32;
         let h = hash_ptr(&combined[pos..], hash_log, params.min_match);
         let prev = htable[h];
-        htable[h] = pos as u32;
-        chain[(pos as u32 & chain_mask) as usize] = prev;
+        htable[h] = vpos;
+        chain[(vpos & chain_mask) as usize] = prev;
     }
 }
 
-/// Search hash chain using raw table slices. Returns best match at `pos`.
+/// Search hash chain using raw table slices and epoch base `buf_base` (`>= 1`).
+/// Returns best match at `pos`.
 ///
 /// CRITICAL: This now implements the C zstd `nextToUpdate` concept.
 /// The `next_to_update` parameter tracks where we stopped inserting.
 /// Before searching, we catch up by inserting all deferred positions
 /// from `next_to_update` to `pos`. When `lazy_skipping` is true, we
 /// only insert one position (the current one) instead of catching up fully.
+#[allow(clippy::too_many_arguments)]
 pub fn search_hash_chain_ext(
     src: &[u8],
     pos: usize,
+    buf_base: u32,
     htable: &mut [u32],
     chain: &mut [u32],
     rep: &RepCodes,
@@ -396,10 +402,11 @@ pub fn search_hash_chain_ext(
     let mut idx = *next_to_update;
     while idx < pos {
         if idx + 8 <= src.len() {
+            let vpos = buf_base + idx as u32;
             let h = hash_ptr(&src[idx..], params.hash_log, params.min_match) & ht_mask;
             let prev = htable[h];
-            htable[h] = idx as u32;
-            chain[(idx as u32 & chain_mask) as usize] = prev;
+            htable[h] = vpos;
+            chain[(vpos & chain_mask) as usize] = prev;
         }
         idx += 1;
         // When lazy skipping, only insert one position then jump to target
@@ -409,18 +416,19 @@ pub fn search_hash_chain_ext(
     }
 
     // Hash lookup at current position
+    let cur_vpos = buf_base + pos as u32;
     let h = hash_ptr(&src[pos..], params.hash_log, params.min_match) & ht_mask;
-    let mut candidate_pos = htable[h] as usize;
+    let mut cand_v = htable[h];
 
     // Insert current position into hash table + chain
-    let prev = htable[h];
-    htable[h] = pos as u32;
-    chain[(pos as u32 & chain_mask) as usize] = prev;
+    htable[h] = cur_vpos;
+    chain[(cur_vpos & chain_mask) as usize] = cand_v;
 
     // Update next_to_update past current position
     *next_to_update = pos + 1;
 
-    let min_chain = pos.saturating_sub(chain.len());
+    let max_dist = pos.min(window_size) as u32;
+    let chain_floor = cur_vpos.saturating_sub(chain.len() as u32);
     let target4 = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
     let src_len = src.len();
 
@@ -431,11 +439,12 @@ pub fn search_hash_chain_ext(
     }
 
     let mut depth = search_depth;
-    while depth > 0 && candidate_pos > 0 && candidate_pos < pos {
-        let dist = pos - candidate_pos;
-        if dist > window_size {
+    while depth > 0 {
+        let dist = cur_vpos.wrapping_sub(cand_v);
+        if dist.wrapping_sub(1) >= max_dist {
             break;
         }
+        let candidate_pos = pos - dist as usize;
 
         // Fast 4-byte tail pre-check when we already have a best match, then 4-byte head check.
         let mut quick_reject = false;
@@ -464,7 +473,7 @@ pub fn search_hash_chain_ext(
                 let ml = 4 + count_match(&src[pos + 4..], &src[candidate_pos + 4..]);
                 if ml >= min_match {
                     let cand = MatchCandidate {
-                        off_base: dist as u32 + 3,
+                        off_base: dist + 3,
                         match_len: ml as u32,
                     };
                     if best.is_none_or(|b| {
@@ -481,11 +490,11 @@ pub fn search_hash_chain_ext(
         }
 
         // Walk the chain
-        let next = chain[(candidate_pos as u32 & chain_mask) as usize] as usize;
-        if next >= candidate_pos || next <= min_chain {
+        let next_v = chain[(cand_v & chain_mask) as usize];
+        if next_v >= cand_v || next_v < buf_base || next_v <= chain_floor {
             break;
         }
-        candidate_pos = next;
+        cand_v = next_v;
         depth -= 1;
     }
 
@@ -493,11 +502,11 @@ pub fn search_hash_chain_ext(
 }
 
 /// Insert position into hash + chain tables (raw slices) without searching.
-/// Updates next_to_update.
 #[inline]
 pub fn insert_hash_chain_ext(
     src: &[u8],
     pos: usize,
+    buf_base: u32,
     htable: &mut [u32],
     chain: &mut [u32],
     params: &CompressionParams,
@@ -505,16 +514,23 @@ pub fn insert_hash_chain_ext(
     if pos + 8 > src.len() {
         return;
     }
+    let vpos = buf_base + pos as u32;
     let chain_mask = (chain.len() as u32).wrapping_sub(1);
     let h = hash_ptr(&src[pos..], params.hash_log, params.min_match);
     let prev = htable[h];
-    htable[h] = pos as u32;
-    chain[(pos as u32 & chain_mask) as usize] = prev;
+    htable[h] = vpos;
+    chain[(vpos & chain_mask) as usize] = prev;
 }
 
 // ---------------------------------------------------------------------------
 // MatchState — persistent state across blocks for cross-block matching
 // ---------------------------------------------------------------------------
+
+/// Upper bound on virtual table indices before a one-time full table clear resets
+/// the epoch back to `1`. Well below `u32::MAX - MAX_WINDOW_SIZE` so unsigned
+/// wrapping distance checks (`cur_vpos.wrapping_sub(entry).wrapping_sub(1) < max_dist`)
+/// can never false-match entries from previous frames or higher indices.
+const EPOCH_WRAP_LIMIT: u64 = 1u64 << 30;
 
 /// Persistent match state that carries across blocks within a frame.
 ///
@@ -552,10 +568,16 @@ pub struct MatchState {
     table_chain_log: u32,
     /// Whether the hash/chain tables contain valid entries from a previous block.
     tables_populated: bool,
-    /// Continuous input history buffer for all strategies. Positions index
-    /// directly into `history` without per-block renumbering or window copying;
-    /// compaction drops a chain/BT-aligned prefix only once `history` exceeds
-    /// `window_size + slack`.
+    /// Virtual index corresponding to byte 0 of the active buffer (`>= 1`).
+    /// Advancing `buf_base` past `high_water_mark` on frame reset invalidates
+    /// all stale table entries in O(1) without zeroing multi-megabyte tables.
+    buf_base: u32,
+    /// Strict exclusive upper bound on all virtual indices ever written into
+    /// `hash_table`/`hash_table2`/`chain_table`/`row_hash` since the last clear.
+    high_water_mark: u32,
+    /// Continuous input history buffer for streaming/dict strategies. Positions
+    /// index `history` directly; compaction only triggers once `history` exceeds
+    /// `window_size + slack` and simply advances `buf_base` without scanning tables.
     history: Vec<u8>,
     /// Persistent 16-way SIMD row-based hash table for Greedy/Lazy/Lazy2 (`search_log <= 4`).
     row_hash: Option<super::zstd_lazy::RowHashTable>,
@@ -600,6 +622,8 @@ impl MatchState {
             table_hash_log2: 0,
             table_chain_log: 0,
             tables_populated: false,
+            buf_base: 1,
+            high_water_mark: 1,
             history: Vec::new(),
             row_hash: None,
             bt: None,
@@ -609,21 +633,64 @@ impl MatchState {
         }
     }
 
-    /// Reset the match state for a new frame (clears window, resets rep offsets).
+    /// Reset the match state for a new frame (clears window, resets rep offsets,
+    /// and advances the generational epoch without zeroing non-BT hash tables).
     pub fn reset(&mut self, params: &CompressionParams) {
         self.window_size = params.window_size();
         self.rep_offsets = [1, 4, 8];
         self.tables_populated = false;
         self.history.clear();
+        self.buf_base = self.high_water_mark.max(1);
         if let Some(rh) = &mut self.row_hash {
-            rh.clear();
+            rh.reset_epoch();
         }
         self.bt_mode = false;
         self.bt_seeded = false;
-        // Drop the BT tables: positions restart at 0 for the new frame, so
-        // existing entries would be stale. `ensure_bt` re-allocates on demand.
-        self.bt = None;
-        self.hash3 = None;
+        // Keep BT/hash3 allocations alive across frames; clear lazily only when
+        // a BT frame actually runs.
+        if let Some(bt) = &mut self.bt {
+            bt.clear();
+        }
+        if let Some(h3) = &mut self.hash3 {
+            h3.clear();
+        }
+    }
+
+    /// Reset for a contiguous zero-copy slice frame of `total_len` bytes,
+    /// clearing epoch tables only once every ~1 GiB of cumulative input.
+    pub(crate) fn prepare_for_slice(&mut self, params: &CompressionParams, total_len: usize) {
+        self.reset(params);
+        if (self.buf_base as u64) + (total_len as u64) >= EPOCH_WRAP_LIMIT {
+            self.clear_all_tables_and_reset_epoch();
+        }
+    }
+
+    /// Clear every generational table and rewind the virtual epoch back to `1`.
+    fn clear_all_tables_and_reset_epoch(&mut self) {
+        self.hash_table.fill(0);
+        self.hash_table2.fill(0);
+        self.chain_table.fill(0);
+        if let Some(rh) = &mut self.row_hash {
+            rh.clear();
+        }
+        self.buf_base = 1;
+        self.high_water_mark = 1;
+    }
+
+    /// Advance lazy-update cursors past an RLE block in zero-copy slice mode.
+    pub(crate) fn skip_slice_rle(&mut self, block_end: usize) {
+        if let Some(rh) = &mut self.row_hash {
+            rh.next_to_update = rh.next_to_update.max(block_end);
+        }
+        if let Some(bt) = &mut self.bt {
+            bt.next_to_update = bt.next_to_update.max(block_end);
+        }
+        if let Some(h3) = &mut self.hash3 {
+            h3.advance_next_to_update(block_end);
+        }
+        self.high_water_mark = self
+            .high_water_mark
+            .max(self.buf_base.saturating_add(block_end as u32));
     }
 
     /// Ensure the hash table is sized for `hash_log`, clearing it.
@@ -708,6 +775,122 @@ impl MatchState {
         }
     }
 
+    /// Compress a block directly from a contiguous caller-owned slice prefix
+    /// `full_prefix` (`&input[..block_end]`) starting at `block_start`, with
+    /// zero copy into `self.history` and zero per-frame hash-table zeroing.
+    ///
+    /// Caller must call [`Self::prepare_for_slice`] once before block 0 and
+    /// guarantee `full_prefix.len() < (1 << 29)`.
+    pub(crate) fn compress_slice_block_into(
+        &mut self,
+        full_prefix: &[u8],
+        block_start: usize,
+        params: &CompressionParams,
+        literals: &mut Vec<u8>,
+        sequences: &mut Vec<SequenceOut>,
+    ) {
+        if matches!(
+            params.strategy,
+            Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
+        ) {
+            let block = self.compress_block_bt_on_slice(full_prefix, block_start, params);
+            *literals = block.literals;
+            *sequences = block.sequences;
+            return;
+        }
+        literals.clear();
+        sequences.clear();
+        if block_start >= full_prefix.len() {
+            return;
+        }
+
+        let rep = self.rep_offsets;
+        self.init_tables_for_strategy_epoch(params);
+        let buf_base = self.buf_base;
+
+        match params.strategy {
+            Strategy::Fast => super::zstd_fast::compress_fast_dict_ext_into(
+                full_prefix,
+                block_start,
+                buf_base,
+                params,
+                &mut self.hash_table,
+                &rep,
+                literals,
+                sequences,
+            ),
+            Strategy::DFast => super::zstd_fast::compress_dfast_dict_ext_into(
+                full_prefix,
+                block_start,
+                buf_base,
+                params,
+                &mut self.hash_table,
+                &mut self.hash_table2,
+                &rep,
+                literals,
+                sequences,
+            ),
+            Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => {
+                if use_row_hash(params) {
+                    let row_table = self.row_hash.as_mut().unwrap();
+                    super::zstd_lazy::compress_row_dict_ext_into(
+                        full_prefix,
+                        block_start,
+                        buf_base,
+                        params,
+                        row_table,
+                        &rep,
+                        lazy_level_for_strategy(params.strategy),
+                        literals,
+                        sequences,
+                    );
+                } else {
+                    let block = match params.strategy {
+                        Strategy::Greedy => super::zstd_lazy::compress_greedy_dict_ext(
+                            full_prefix,
+                            block_start,
+                            buf_base,
+                            params,
+                            &mut self.hash_table,
+                            &mut self.chain_table,
+                            &rep,
+                        ),
+                        Strategy::Lazy => super::zstd_lazy::compress_lazy_dict_ext(
+                            full_prefix,
+                            block_start,
+                            buf_base,
+                            params,
+                            &mut self.hash_table,
+                            &mut self.chain_table,
+                            &rep,
+                        ),
+                        Strategy::Lazy2 => super::zstd_lazy::compress_lazy2_dict_ext(
+                            full_prefix,
+                            block_start,
+                            buf_base,
+                            params,
+                            &mut self.hash_table,
+                            &mut self.chain_table,
+                            &rep,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    *literals = block.literals;
+                    *sequences = block.sequences;
+                }
+            }
+            Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
+                unreachable!()
+            }
+        }
+
+        self.high_water_mark = self
+            .high_water_mark
+            .max(buf_base.saturating_add(full_prefix.len() as u32));
+        self.tables_populated = true;
+        self.update_rep_offsets(sequences);
+    }
+
     /// Compress a block into caller-owned reusable `literals` and `sequences`
     /// buffers, avoiding per-block heap allocations.
     pub(crate) fn compress_block_into(
@@ -738,19 +921,25 @@ impl MatchState {
 
         if self.tables_populated {
             self.compact_history_non_bt(src.len());
+        } else if (self.buf_base as u64) + (self.history.len() as u64) + (src.len() as u64)
+            >= EPOCH_WRAP_LIMIT
+        {
+            self.clear_all_tables_and_reset_epoch();
         }
         let dict_len = self.history.len();
         self.history.extend_from_slice(src);
-        self.init_tables_for_strategy(params, !self.tables_populated);
+        self.init_tables_for_strategy_epoch(params);
 
+        let buf_base = self.buf_base;
         if need_prefill {
-            self.prefill_tables_for_strategy(params, dict_len);
+            self.prefill_tables_for_strategy(params, dict_len, buf_base);
         }
 
         match params.strategy {
             Strategy::Fast => super::zstd_fast::compress_fast_dict_ext_into(
                 &self.history,
                 dict_len,
+                buf_base,
                 params,
                 &mut self.hash_table,
                 &rep,
@@ -760,6 +949,7 @@ impl MatchState {
             Strategy::DFast => super::zstd_fast::compress_dfast_dict_ext_into(
                 &self.history,
                 dict_len,
+                buf_base,
                 params,
                 &mut self.hash_table,
                 &mut self.hash_table2,
@@ -773,6 +963,7 @@ impl MatchState {
                     super::zstd_lazy::compress_row_dict_ext_into(
                         &self.history,
                         dict_len,
+                        buf_base,
                         params,
                         row_table,
                         &rep,
@@ -785,6 +976,7 @@ impl MatchState {
                         Strategy::Greedy => super::zstd_lazy::compress_greedy_dict_ext(
                             &self.history,
                             dict_len,
+                            buf_base,
                             params,
                             &mut self.hash_table,
                             &mut self.chain_table,
@@ -793,6 +985,7 @@ impl MatchState {
                         Strategy::Lazy => super::zstd_lazy::compress_lazy_dict_ext(
                             &self.history,
                             dict_len,
+                            buf_base,
                             params,
                             &mut self.hash_table,
                             &mut self.chain_table,
@@ -801,6 +994,7 @@ impl MatchState {
                         Strategy::Lazy2 => super::zstd_lazy::compress_lazy2_dict_ext(
                             &self.history,
                             dict_len,
+                            buf_base,
                             params,
                             &mut self.hash_table,
                             &mut self.chain_table,
@@ -817,13 +1011,21 @@ impl MatchState {
             }
         }
 
+        self.high_water_mark = self
+            .high_water_mark
+            .max(buf_base.saturating_add(self.history.len() as u32));
         if first_block || need_prefill {
             self.tables_populated = true;
         }
         self.update_rep_offsets(sequences);
     }
 
-    fn prefill_tables_for_strategy(&mut self, params: &CompressionParams, dict_len: usize) {
+    fn prefill_tables_for_strategy(
+        &mut self,
+        params: &CompressionParams,
+        dict_len: usize,
+        buf_base: u32,
+    ) {
         match params.strategy {
             Strategy::Fast => {
                 prefill_hash_table_ext(
@@ -831,6 +1033,7 @@ impl MatchState {
                     params.hash_log,
                     &self.history,
                     dict_len,
+                    buf_base,
                     params.min_match.max(4),
                 );
             }
@@ -842,20 +1045,21 @@ impl MatchState {
                     short_hash_log,
                     &self.history,
                     dict_len,
+                    buf_base,
                     params.min_match.max(4),
                 );
                 if dict_len >= 8 {
                     let end = dict_len.saturating_sub(7);
                     for pos in 0..end {
                         let lh = super::hash::hash8(&self.history[pos..], long_hash_log);
-                        self.hash_table2[lh] = pos as u32;
+                        self.hash_table2[lh] = buf_base + pos as u32;
                     }
                 }
             }
             Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => {
                 if use_row_hash(params) {
                     if let Some(rh) = &mut self.row_hash {
-                        rh.prefill_dict(&self.history, dict_len, params.min_match.max(4));
+                        rh.prefill_dict(&self.history, dict_len, params.min_match.max(4), buf_base);
                     }
                 } else {
                     prefill_hash_chain_ext(
@@ -864,6 +1068,7 @@ impl MatchState {
                         params.hash_log,
                         &self.history,
                         dict_len,
+                        buf_base,
                         params,
                     );
                 }
@@ -872,46 +1077,32 @@ impl MatchState {
         }
     }
 
-    fn ensure_row_hash(&mut self, row_log: u32, clear: bool) {
+    fn ensure_row_hash_epoch(&mut self, row_log: u32) {
         match &mut self.row_hash {
-            Some(rh) if rh.row_log == row_log => {
-                if clear {
-                    rh.clear();
-                }
-            }
+            Some(rh) if rh.row_log == row_log => {}
             _ => {
                 self.row_hash = Some(super::zstd_lazy::RowHashTable::new(row_log));
             }
         }
     }
 
-    fn init_tables_for_strategy(&mut self, params: &CompressionParams, clear: bool) {
+    /// Ensure tables for `params` are allocated at the right size without
+    /// clearing on steady-state reuse; stale entries are invalidated via `buf_base`.
+    fn init_tables_for_strategy_epoch(&mut self, params: &CompressionParams) {
         match params.strategy {
             Strategy::Fast => {
-                if clear {
-                    self.ensure_hash_table(params.hash_log);
-                } else {
-                    self.ensure_hash_table_no_clear(params.hash_log);
-                }
+                self.ensure_hash_table_no_clear(params.hash_log);
             }
             Strategy::DFast => {
                 let short_hash_log = params.chain_log.min(params.hash_log);
                 let long_hash_log = params.hash_log.min(27);
-                if clear {
-                    self.ensure_hash_table(short_hash_log);
-                    self.ensure_hash_table2(long_hash_log);
-                } else {
-                    self.ensure_hash_table_no_clear(short_hash_log);
-                    self.ensure_hash_table2_no_clear(long_hash_log);
-                }
+                self.ensure_hash_table_no_clear(short_hash_log);
+                self.ensure_hash_table2_no_clear(long_hash_log);
             }
             Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => {
                 if use_row_hash(params) {
                     let row_log = super::zstd_lazy::RowHashTable::row_log_for_params(params);
-                    self.ensure_row_hash(row_log, clear);
-                } else if clear {
-                    self.ensure_hash_table(params.hash_log);
-                    self.ensure_chain_table(params.chain_log);
+                    self.ensure_row_hash_epoch(row_log);
                 } else {
                     self.ensure_hash_table_no_clear(params.hash_log);
                     self.ensure_chain_table_no_clear(params.chain_log);
@@ -922,57 +1113,70 @@ impl MatchState {
     }
 
     /// Compact `history` for non-BT strategies once it outgrows `window_size + slack`.
-    /// Drops a `chain_table.len()`-aligned prefix so `chain[pos & chain_mask]` slot
-    /// alignment stays invariant across compactions.
+    /// Because tables store virtual indices (`buf_base + pos`), normal compaction
+    /// simply drains `history` and advances `buf_base` in O(1) without scanning tables.
+    /// Only when `buf_base` nears `EPOCH_WRAP_LIMIT` (~1 GiB) do we rebase entries to `1`.
     fn compact_history_non_bt(&mut self, incoming_len: usize) {
-        let modulus = if self.table_chain_log > 0 && !self.chain_table.is_empty() {
-            self.chain_table.len()
-        } else {
-            1
-        };
-        let slack = self.window_size.max(modulus * 2).min(16 << 20);
-        if self.history.len() + incoming_len <= self.window_size + slack {
+        let near_wrap =
+            (self.buf_base as u64) + (self.history.len() as u64) + (incoming_len as u64)
+                >= EPOCH_WRAP_LIMIT;
+        let slack = self.window_size.clamp(64 << 10, 16 << 20);
+        if !near_wrap && self.history.len() + incoming_len <= self.window_size + slack {
             return;
         }
-        let excess = self.history.len().saturating_sub(self.window_size);
-        let drop = (excess / modulus) * modulus;
-        if drop == 0 {
-            return;
+        let drop = self.history.len().saturating_sub(self.window_size);
+        if drop > 0 {
+            self.history.drain(..drop);
+            self.buf_base = self.buf_base.saturating_add(drop as u32);
+            if let Some(rh) = &mut self.row_hash {
+                rh.next_to_update = rh.next_to_update.saturating_sub(drop);
+            }
         }
-        self.history.drain(..drop);
-        let shift32 = drop as u32;
-        for entry in self.hash_table.iter_mut() {
-            *entry = entry.saturating_sub(shift32);
-        }
-        for entry in self.hash_table2.iter_mut() {
-            *entry = entry.saturating_sub(shift32);
-        }
-        for entry in self.chain_table.iter_mut() {
-            *entry = entry.saturating_sub(shift32);
-        }
-        if let Some(rh) = &mut self.row_hash {
-            rh.reduce(drop);
+        if near_wrap {
+            // Rebase every stored virtual index down so `buf_base` becomes `1`,
+            // preserving all in-window cross-block matches seamlessly across 1 GiB.
+            // `chain_table` is indexed by `vpos & chain_mask`, so align `shift`
+            // to `chain_table.len()` when a chain table is active (or clear it).
+            let rebase_shift = self.buf_base.saturating_sub(1);
+            if rebase_shift > 0 {
+                for entry in self.hash_table.iter_mut() {
+                    *entry = entry.saturating_sub(rebase_shift);
+                }
+                for entry in self.hash_table2.iter_mut() {
+                    *entry = entry.saturating_sub(rebase_shift);
+                }
+                if !self.chain_table.is_empty() {
+                    // Chain slots are keyed by `vpos & chain_mask`; clearing the
+                    // chain table avoids slot misalignment after an unaligned rebase.
+                    self.chain_table.fill(0);
+                }
+                if let Some(rh) = &mut self.row_hash {
+                    let prev_ntu = rh.next_to_update;
+                    rh.reduce(rebase_shift as usize);
+                    rh.next_to_update = prev_ntu;
+                }
+                self.buf_base = 1;
+                self.high_water_mark = 1 + self.history.len() as u32;
+            }
         }
     }
 
-    /// Compress a block with a binary-tree strategy, using persistent tables.
-    ///
-    /// `history` accumulates every byte seen in the frame (seeded once from
-    /// the dict/window tail); positions index `history` directly and never
-    /// renumber, so the DUBT's position-keyed slots and the `next_to_update`
-    /// lazy-insertion cursor stay valid across blocks — no per-block
-    /// allocation, zeroing, or window re-prefill.
-    fn compress_block_bt(&mut self, src: &[u8], params: &CompressionParams) -> CompressedBlock {
+    /// Run a binary-tree strategy directly on a slice prefix (`full_prefix`,
+    /// block starting at `dict_len`), used by both zero-copy slice mode and
+    /// `history`-backed streaming mode.
+    fn compress_block_bt_on_slice(
+        &mut self,
+        full_prefix: &[u8],
+        dict_len: usize,
+        params: &CompressionParams,
+    ) -> CompressedBlock {
         self.bt_mode = true;
-        if src.is_empty() {
+        if dict_len >= full_prefix.len() {
             return CompressedBlock {
                 literals: Vec::new(),
                 sequences: Vec::new(),
             };
         }
-        self.history.extend_from_slice(src);
-        self.compact_history();
-        let dict_len = self.history.len() - src.len();
         let rep = self.rep_offsets;
 
         let bt_fresh = match &self.bt {
@@ -990,12 +1194,9 @@ impl MatchState {
             self.bt_seeded = false;
         }
         if !self.bt_seeded {
-            // Seed dict-region positions as an unsorted chain, exactly as the
-            // standalone dict path does. Subsequent blocks need no prefill:
-            // the tree already covers the window from earlier insertions.
             super::zstd_lazy::prefill_binary_tree(
                 self.bt.as_mut().unwrap(),
-                &self.history,
+                full_prefix,
                 dict_len,
                 params,
             );
@@ -1004,7 +1205,7 @@ impl MatchState {
 
         let block = match params.strategy {
             Strategy::BtLazy2 => super::zstd_lazy::compress_btlazy2_dict_ext(
-                &self.history,
+                full_prefix,
                 dict_len,
                 params,
                 &rep,
@@ -1021,7 +1222,7 @@ impl MatchState {
                     None
                 };
                 super::zstd_opt::compress_btopt_dict_ext(
-                    &self.history,
+                    full_prefix,
                     dict_len,
                     params,
                     &rep,
@@ -1032,8 +1233,24 @@ impl MatchState {
         };
 
         self.update_rep_offsets(&block.sequences);
-        // `window` is only read to seed `history` on the first BT block or by
-        // the non-BT combined-buffer path — skip maintaining it here.
+        block
+    }
+
+    /// Compress a block with a binary-tree strategy, using persistent tables.
+    fn compress_block_bt(&mut self, src: &[u8], params: &CompressionParams) -> CompressedBlock {
+        self.bt_mode = true;
+        if src.is_empty() {
+            return CompressedBlock {
+                literals: Vec::new(),
+                sequences: Vec::new(),
+            };
+        }
+        self.history.extend_from_slice(src);
+        self.compact_history();
+        let dict_len = self.history.len() - src.len();
+        let history = core::mem::take(&mut self.history);
+        let block = self.compress_block_bt_on_slice(&history, dict_len, params);
+        self.history = history;
         block
     }
 
@@ -1115,6 +1332,16 @@ impl MatchState {
         self.history.clear();
         self.tables_populated = false;
         self.bt_seeded = false;
+        self.buf_base = self.high_water_mark.max(1);
+        if let Some(rh) = &mut self.row_hash {
+            rh.reset_epoch();
+        }
+        if let Some(bt) = &mut self.bt {
+            bt.clear();
+        }
+        if let Some(h3) = &mut self.hash3 {
+            h3.clear();
+        }
         if dict_content.len() > self.window_size {
             self.history
                 .extend_from_slice(&dict_content[dict_content.len() - self.window_size..]);
@@ -1131,6 +1358,49 @@ impl MatchState {
         } else {
             self.compact_history_non_bt(src.len());
             self.history.extend_from_slice(src);
+        }
+    }
+}
+
+#[cfg(test)]
+mod epoch_tests {
+    use super::*;
+    use crate::encoding::compress_params::encoder_params_for_level;
+
+    #[test]
+    fn generational_epoch_wraparound_resets_cleanly() {
+        let data: Vec<u8> = (0..12_000usize)
+            .map(|i| ((i % 29) as u8).wrapping_add(((i / 29) % 7) as u8))
+            .collect();
+        for level in [-5i32, 1, 3, 7, 11] {
+            let params = encoder_params_for_level(level, None);
+            let mut ms = MatchState::new(&params);
+            let mut lits = Vec::new();
+            let mut seqs = Vec::new();
+
+            // Prime tables at a normal epoch.
+            ms.prepare_for_slice(&params, data.len());
+            ms.compress_slice_block_into(&data, 0, &params, &mut lits, &mut seqs);
+            assert!(ms.high_water_mark > 1);
+            assert!(!seqs.is_empty());
+
+            // Force epoch right below wrap limit so the next frame triggers wraparound.
+            ms.high_water_mark = (EPOCH_WRAP_LIMIT as u32) - 1024;
+            ms.prepare_for_slice(&params, data.len());
+            assert_eq!(
+                ms.buf_base, 1,
+                "wraparound must reset buf_base for L{level}"
+            );
+            ms.compress_slice_block_into(&data, 0, &params, &mut lits, &mut seqs);
+            assert!(!seqs.is_empty());
+
+            // Also verify mid-frame history compaction wraparound.
+            ms.reset(&params);
+            ms.buf_base = (EPOCH_WRAP_LIMIT as u32) - (data.len() as u32) - 512;
+            ms.high_water_mark = ms.buf_base;
+            ms.compress_block_into(&data[..4096], &params, &mut lits, &mut seqs);
+            ms.compress_block_into(&data[4096..], &params, &mut lits, &mut seqs);
+            assert!(ms.buf_base < (EPOCH_WRAP_LIMIT as u32));
         }
     }
 }

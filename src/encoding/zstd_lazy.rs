@@ -98,6 +98,13 @@ impl RowHashTable {
         self.next_to_update = 0;
     }
 
+    /// Reset per-frame cursor without zeroing `tags`/`entries`/`heads`; stale
+    /// entries from earlier frames are rejected via `buf_base` epoch checks.
+    #[inline]
+    pub(crate) fn reset_epoch(&mut self) {
+        self.next_to_update = 0;
+    }
+
     /// Shift stored positions down by `drop` after history compaction; clear tags
     /// for expired entries so they never trigger SIMD tag hits.
     pub(crate) fn reduce(&mut self, drop: usize) {
@@ -117,37 +124,43 @@ impl RowHashTable {
     }
 
     #[inline(always)]
-    fn insert_at<const MML: u32>(&mut self, src: &[u8], pos: usize) {
+    fn insert_at<const MML: u32>(&mut self, src: &[u8], pos: usize, buf_base: u32) {
         let v = read_u64_le(src, pos);
         let (row, tag) = row_hash_and_tag::<MML>(v, self.row_log);
         let row_idx = row & (self.heads.len() - 1);
         let slot = self.heads[row_idx].wrapping_sub(1) & 15;
         self.heads[row_idx] = slot;
         self.tags[row_idx][slot as usize] = tag;
-        self.entries[row_idx][slot as usize] = pos as u32;
+        self.entries[row_idx][slot as usize] = buf_base + pos as u32;
     }
 
-    pub(crate) fn prefill_dict(&mut self, src: &[u8], dict_len: usize, min_match: u32) {
+    pub(crate) fn prefill_dict(
+        &mut self,
+        src: &[u8],
+        dict_len: usize,
+        min_match: u32,
+        buf_base: u32,
+    ) {
         let end = dict_len.saturating_sub(7);
         match min_match {
             5 => {
-                for p in 1..end {
-                    self.insert_at::<5>(src, p);
+                for p in 0..end {
+                    self.insert_at::<5>(src, p, buf_base);
                 }
             }
             6 => {
-                for p in 1..end {
-                    self.insert_at::<6>(src, p);
+                for p in 0..end {
+                    self.insert_at::<6>(src, p, buf_base);
                 }
             }
             7.. => {
-                for p in 1..end {
-                    self.insert_at::<7>(src, p);
+                for p in 0..end {
+                    self.insert_at::<7>(src, p, buf_base);
                 }
             }
             _ => {
-                for p in 1..end {
-                    self.insert_at::<4>(src, p);
+                for p in 0..end {
+                    self.insert_at::<4>(src, p, buf_base);
                 }
             }
         }
@@ -163,6 +176,7 @@ fn search_row<const MML: u32, M: TagMatcher>(
     matcher: M,
     src: &[u8],
     pos: usize,
+    buf_base: u32,
     row_table: &mut RowHashTable,
     rep: &RepCodes,
     lit_len: u32,
@@ -226,8 +240,8 @@ fn search_row<const MML: u32, M: TagMatcher>(
     let mut idx = row_table.next_to_update;
     if idx < pos {
         if lazy_skipping {
-            if idx > 0 && idx + 8 <= src_len {
-                row_table.insert_at::<MML>(src, idx);
+            if idx + 8 <= src_len {
+                row_table.insert_at::<MML>(src, idx, buf_base);
             }
         } else {
             // Cap catch-up window after long skips so we never stall.
@@ -236,9 +250,7 @@ fn search_row<const MML: u32, M: TagMatcher>(
             }
             let catch_end = pos.min(src_len.saturating_sub(7));
             while idx < catch_end {
-                if idx > 0 {
-                    row_table.insert_at::<MML>(src, idx);
-                }
+                row_table.insert_at::<MML>(src, idx, buf_base);
                 idx += 1;
             }
         }
@@ -258,6 +270,9 @@ fn search_row<const MML: u32, M: TagMatcher>(
         .unwrap_or(min_useful_len)
         .max(min_match);
 
+    let cur_vpos = buf_base + pos as u32;
+    let max_dist = pos.min(window_size) as u32;
+
     if rot_mask != 0 && pos + req_len <= src_len {
         let mut tail_off = req_len - 4;
         let mut tail4 = read_u32_le(src, pos + tail_off);
@@ -267,15 +282,14 @@ fn search_row<const MML: u32, M: TagMatcher>(
             let rel = rot_mask.trailing_zeros() as usize;
             rot_mask &= rot_mask - 1;
             let slot = (head as usize + rel) & 15;
-            let cand = row_entries[slot] as usize;
-            if cand == 0 || cand >= pos {
-                continue;
-            }
-            let dist = pos - cand;
-            if dist > window_size {
-                // Entries in the row are ordered newest-to-oldest: remaining slots are older.
+            let cand_v = row_entries[slot];
+            let dist = cur_vpos.wrapping_sub(cand_v);
+            if dist.wrapping_sub(1) >= max_dist {
+                // Entries in the row are ordered newest-to-oldest across epochs:
+                // once a slot is older than window/buf_base (or empty), all remaining slots are too.
                 break;
             }
+            let cand = pos - dist as usize;
 
             // 4-byte tail check rejects shorter candidates in 1 compare before touching head/count_match.
             if read_u32_le(src, cand + tail_off) != tail4 {
@@ -288,7 +302,7 @@ fn search_row<const MML: u32, M: TagMatcher>(
             let ml = 4 + count_match(&src[pos + 4..], &src[cand + 4..]);
             if ml >= req_len {
                 let mc = MatchCandidate {
-                    off_base: dist as u32 + 3,
+                    off_base: dist + 3,
                     match_len: ml as u32,
                 };
                 if best.is_none_or(|b| {
@@ -308,12 +322,10 @@ fn search_row<const MML: u32, M: TagMatcher>(
     }
 
     // 4. Insert `pos` into the same already-hot row.
-    if pos > 0 {
-        let new_slot = head.wrapping_sub(1) & 15;
-        row_table.heads[row_idx] = new_slot;
-        row_table.tags[row_idx][new_slot as usize] = tag;
-        row_table.entries[row_idx][new_slot as usize] = pos as u32;
-    }
+    let new_slot = head.wrapping_sub(1) & 15;
+    row_table.heads[row_idx] = new_slot;
+    row_table.tags[row_idx][new_slot as usize] = tag;
+    row_table.entries[row_idx][new_slot as usize] = cur_vpos;
     row_table.next_to_update = pos + 1;
 
     best
@@ -335,6 +347,7 @@ fn compress_row_t<const MML: u32, const LAZY_LEVEL: u8, M: TagMatcher>(
     matcher: M,
     src: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     row_table: &mut RowHashTable,
     initial_rep: &[u32; 3],
@@ -360,9 +373,6 @@ fn compress_row_t<const MML: u32, const LAZY_LEVEL: u8, M: TagMatcher>(
     let mut anchor = dict_len;
     let mut pos = dict_len;
     let end = src.len().saturating_sub(8);
-    if pos == 0 && pos < end {
-        pos = 1;
-    }
     row_table.next_to_update = row_table.next_to_update.max(dict_len);
     let mut lazy_skipping = false;
 
@@ -372,6 +382,7 @@ fn compress_row_t<const MML: u32, const LAZY_LEVEL: u8, M: TagMatcher>(
             matcher,
             src,
             pos,
+            buf_base,
             row_table,
             &rep,
             ll,
@@ -399,6 +410,7 @@ fn compress_row_t<const MML: u32, const LAZY_LEVEL: u8, M: TagMatcher>(
                 matcher,
                 src,
                 pos + 1,
+                buf_base,
                 row_table,
                 &rep,
                 ll1,
@@ -418,6 +430,7 @@ fn compress_row_t<const MML: u32, const LAZY_LEVEL: u8, M: TagMatcher>(
                             matcher,
                             src,
                             pos + 2,
+                            buf_base,
                             row_table,
                             &rep,
                             ll2,
@@ -484,12 +497,10 @@ fn compress_row_t<const MML: u32, const LAZY_LEVEL: u8, M: TagMatcher>(
         if start < limit {
             let eager_end = (start + 2).min(limit);
             for p in start..eager_end {
-                if p > 0 {
-                    row_table.insert_at::<MML>(src, p);
-                }
+                row_table.insert_at::<MML>(src, p, buf_base);
             }
             if limit >= eager_end + 2 {
-                row_table.insert_at::<MML>(src, limit - 2);
+                row_table.insert_at::<MML>(src, limit - 2, buf_base);
             }
         }
         row_table.next_to_update = me;
@@ -510,6 +521,7 @@ fn compress_row_dispatch_inner<M: TagMatcher>(
     matcher: M,
     src: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     row_table: &mut RowHashTable,
     initial_rep: &[u32; 3],
@@ -522,6 +534,7 @@ fn compress_row_dispatch_inner<M: TagMatcher>(
             matcher,
             src,
             dict_len,
+            buf_base,
             params,
             row_table,
             initial_rep,
@@ -532,6 +545,7 @@ fn compress_row_dispatch_inner<M: TagMatcher>(
             matcher,
             src,
             dict_len,
+            buf_base,
             params,
             row_table,
             initial_rep,
@@ -542,6 +556,7 @@ fn compress_row_dispatch_inner<M: TagMatcher>(
             matcher,
             src,
             dict_len,
+            buf_base,
             params,
             row_table,
             initial_rep,
@@ -552,6 +567,7 @@ fn compress_row_dispatch_inner<M: TagMatcher>(
             matcher,
             src,
             dict_len,
+            buf_base,
             params,
             row_table,
             initial_rep,
@@ -562,6 +578,7 @@ fn compress_row_dispatch_inner<M: TagMatcher>(
             matcher,
             src,
             dict_len,
+            buf_base,
             params,
             row_table,
             initial_rep,
@@ -572,6 +589,7 @@ fn compress_row_dispatch_inner<M: TagMatcher>(
             matcher,
             src,
             dict_len,
+            buf_base,
             params,
             row_table,
             initial_rep,
@@ -588,6 +606,7 @@ fn compress_row_impl_v3(
     token: archmage::X64V3Token,
     src: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     row_table: &mut RowHashTable,
     initial_rep: &[u32; 3],
@@ -599,6 +618,7 @@ fn compress_row_impl_v3(
         token,
         src,
         dict_len,
+        buf_base,
         params,
         row_table,
         initial_rep,
@@ -615,6 +635,7 @@ fn compress_row_impl_neon(
     token: archmage::NeonToken,
     src: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     row_table: &mut RowHashTable,
     initial_rep: &[u32; 3],
@@ -626,6 +647,7 @@ fn compress_row_impl_neon(
         token,
         src,
         dict_len,
+        buf_base,
         params,
         row_table,
         initial_rep,
@@ -641,6 +663,7 @@ fn compress_row_impl_wasm128(
     token: archmage::Wasm128Token,
     src: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     row_table: &mut RowHashTable,
     initial_rep: &[u32; 3],
@@ -652,6 +675,7 @@ fn compress_row_impl_wasm128(
         token,
         src,
         dict_len,
+        buf_base,
         params,
         row_table,
         initial_rep,
@@ -667,6 +691,7 @@ fn compress_row_impl_scalar(
     _token: archmage::ScalarToken,
     src: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     row_table: &mut RowHashTable,
     initial_rep: &[u32; 3],
@@ -678,6 +703,7 @@ fn compress_row_impl_scalar(
         ScalarTagMatcher,
         src,
         dict_len,
+        buf_base,
         params,
         row_table,
         initial_rep,
@@ -692,6 +718,7 @@ fn compress_row_impl_scalar(
 pub(crate) fn compress_row_dict_ext_into(
     src: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     row_table: &mut RowHashTable,
     initial_rep: &[u32; 3],
@@ -705,6 +732,7 @@ pub(crate) fn compress_row_dict_ext_into(
             compress_row_impl(
                 src,
                 dict_len,
+                buf_base,
                 params,
                 row_table,
                 initial_rep,
@@ -721,6 +749,7 @@ pub(crate) fn compress_row_dict_ext_into(
             ScalarTagMatcher,
             src,
             dict_len,
+            buf_base,
             params,
             row_table,
             initial_rep,
@@ -761,8 +790,10 @@ const K_LAZY_SKIPPING_STEP: usize = 8;
 /// `next_to_update` (never re-inserting already-indexed positions, avoiding
 /// self-loops in `chain`), then advance `next_to_update` to `match_end`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn insert_after_match(
     src: &[u8],
+    buf_base: u32,
     next_to_update: &mut usize,
     match_end: usize,
     end: usize,
@@ -776,11 +807,11 @@ fn insert_after_match(
     if start < limit {
         let eager_end = (start + MAX_EAGER).min(limit);
         for p in start..eager_end {
-            insert_hash_chain_ext(src, p, htable, chain, params);
+            insert_hash_chain_ext(src, p, buf_base, htable, chain, params);
         }
         // Also index near the end of long matches for cross-match chaining.
         if limit >= eager_end + 2 {
-            insert_hash_chain_ext(src, limit - 2, htable, chain, params);
+            insert_hash_chain_ext(src, limit - 2, buf_base, htable, chain, params);
         }
     }
     *next_to_update = match_end;
@@ -794,13 +825,15 @@ pub fn compress_greedy_ext(
     chain: &mut [u32],
     initial_rep: &[u32; 3],
 ) -> CompressedBlock {
-    compress_greedy_dict_ext(src, 0, params, htable, chain, initial_rep)
+    compress_greedy_dict_ext(src, 0, 1, params, htable, chain, initial_rep)
 }
 
-/// Greedy strategy with dict prefix, using externally-owned tables.
+/// Greedy strategy with dict prefix, using externally-owned tables and epoch base `buf_base` (`>= 1`).
+#[allow(clippy::too_many_arguments)]
 pub fn compress_greedy_dict_ext(
     combined: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     htable: &mut [u32],
     chain: &mut [u32],
@@ -821,6 +854,7 @@ pub fn compress_greedy_dict_ext(
         let best = search_hash_chain_ext(
             combined,
             pos,
+            buf_base,
             htable,
             chain,
             &rep,
@@ -841,6 +875,7 @@ pub fn compress_greedy_dict_ext(
             let me = pos + m.match_len as usize;
             insert_after_match(
                 combined,
+                buf_base,
                 &mut next_to_update,
                 me,
                 end,
@@ -872,13 +907,15 @@ pub fn compress_lazy_ext(
     chain: &mut [u32],
     initial_rep: &[u32; 3],
 ) -> CompressedBlock {
-    compress_lazy_dict_ext(src, 0, params, htable, chain, initial_rep)
+    compress_lazy_dict_ext(src, 0, 1, params, htable, chain, initial_rep)
 }
 
-/// Lazy strategy with dict prefix, using externally-owned tables.
+/// Lazy strategy with dict prefix, using externally-owned tables and epoch base `buf_base` (`>= 1`).
+#[allow(clippy::too_many_arguments)]
 pub fn compress_lazy_dict_ext(
     combined: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     htable: &mut [u32],
     chain: &mut [u32],
@@ -899,6 +936,7 @@ pub fn compress_lazy_dict_ext(
         let m0 = match search_hash_chain_ext(
             combined,
             pos,
+            buf_base,
             htable,
             chain,
             &rep,
@@ -920,6 +958,7 @@ pub fn compress_lazy_dict_ext(
             if let Some(m1) = search_hash_chain_ext(
                 combined,
                 pos + 1,
+                buf_base,
                 htable,
                 chain,
                 &rep,
@@ -941,6 +980,7 @@ pub fn compress_lazy_dict_ext(
                     let me = pos + 1 + m1.match_len as usize;
                     insert_after_match(
                         combined,
+                        buf_base,
                         &mut next_to_update,
                         me,
                         end,
@@ -966,6 +1006,7 @@ pub fn compress_lazy_dict_ext(
         let me = pos + m0.match_len as usize;
         insert_after_match(
             combined,
+            buf_base,
             &mut next_to_update,
             me,
             end,
@@ -992,13 +1033,15 @@ pub fn compress_lazy2_ext(
     chain: &mut [u32],
     initial_rep: &[u32; 3],
 ) -> CompressedBlock {
-    compress_lazy2_dict_ext(src, 0, params, htable, chain, initial_rep)
+    compress_lazy2_dict_ext(src, 0, 1, params, htable, chain, initial_rep)
 }
 
-/// Lazy2 strategy with dict prefix, using externally-owned tables.
+/// Lazy2 strategy with dict prefix, using externally-owned tables and epoch base `buf_base` (`>= 1`).
+#[allow(clippy::too_many_arguments)]
 pub fn compress_lazy2_dict_ext(
     combined: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     htable: &mut [u32],
     chain: &mut [u32],
@@ -1019,6 +1062,7 @@ pub fn compress_lazy2_dict_ext(
         let m0 = match search_hash_chain_ext(
             combined,
             pos,
+            buf_base,
             htable,
             chain,
             &rep,
@@ -1042,6 +1086,7 @@ pub fn compress_lazy2_dict_ext(
             if let Some(m1) = search_hash_chain_ext(
                 combined,
                 pos + 1,
+                buf_base,
                 htable,
                 chain,
                 &rep,
@@ -1058,6 +1103,7 @@ pub fn compress_lazy2_dict_ext(
                         if let Some(m2) = search_hash_chain_ext(
                             combined,
                             pos + 2,
+                            buf_base,
                             htable,
                             chain,
                             &rep,
@@ -1087,6 +1133,7 @@ pub fn compress_lazy2_dict_ext(
         let me = best_pos + best_match.match_len as usize;
         insert_after_match(
             combined,
+            buf_base,
             &mut next_to_update,
             me,
             end,
@@ -1135,6 +1182,12 @@ impl BinaryTree {
             bt_mask: (bt_size as u32).wrapping_sub(1),
             next_to_update: 0,
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.hash_table.fill(0);
+        self.tree.fill(0);
+        self.next_to_update = 0;
     }
 
     /// Get the (smaller_child, larger_child) pair indices for a position.
@@ -1829,11 +1882,13 @@ pub fn compress_greedy_dict(
         params.hash_log,
         combined,
         dict_len,
+        1,
         params,
     );
     compress_greedy_dict_ext(
         combined,
         dict_len,
+        1,
         params,
         &mut htable,
         &mut chain,
@@ -1855,11 +1910,13 @@ pub fn compress_lazy_dict(
         params.hash_log,
         combined,
         dict_len,
+        1,
         params,
     );
     compress_lazy_dict_ext(
         combined,
         dict_len,
+        1,
         params,
         &mut htable,
         &mut chain,
@@ -1881,11 +1938,13 @@ pub fn compress_lazy2_dict(
         params.hash_log,
         combined,
         dict_len,
+        1,
         params,
     );
     compress_lazy2_dict_ext(
         combined,
         dict_len,
+        1,
         params,
         &mut htable,
         &mut chain,

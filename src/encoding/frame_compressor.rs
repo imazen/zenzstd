@@ -220,7 +220,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             self.state.fse_tables.ml_previous = None;
             self.state.fse_tables.of_previous = None;
         }
-        self.match_state = None; // Reset cross-block state for new frame
+        let mut match_state_reset = false;
         if self.content_checksum {
             self.hasher = XxHash64::with_seed(0);
         }
@@ -327,8 +327,12 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     // `header_window_size` used above — that is what keeps the
                     // declared window equal to the reachable one.
                     let params = encoder_params_for_level(level, None);
-                    if self.match_state.is_none() {
-                        self.match_state = Some(MatchState::new(&params));
+                    if !match_state_reset {
+                        match &mut self.match_state {
+                            Some(ms) => ms.reset(&params),
+                            None => self.match_state = Some(MatchState::new(&params)),
+                        }
+                        match_state_reset = true;
                     }
 
                     // Pre-split: determine sub-block boundaries based on byte

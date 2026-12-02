@@ -11,7 +11,66 @@ use crate::encoding::compress_params::encoder_params_for_level;
 use crate::encoding::frame_compressor::CompressState;
 use crate::encoding::zstd_match::{MatchState, compress_block_zstd};
 
-/// Compress a single block at the specified zstd compression level (1-22).
+/// Compress a single block directly from a contiguous slice prefix `full_prefix`
+/// (`&input[..block_end]`) starting at `block_start`, avoiding any copy into
+/// `MatchState`'s internal history buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compress_level_slice<M: Matcher>(
+    state: &mut CompressState<M>,
+    last_block: bool,
+    full_prefix: &[u8],
+    block_start: usize,
+    level: i32,
+    params: &crate::encoding::compress_params::CompressionParams,
+    output: &mut Vec<u8>,
+    match_state: &mut MatchState,
+) {
+    let uncompressed_data = &full_prefix[block_start..];
+    let block_size = uncompressed_data.len() as u32;
+
+    if !uncompressed_data.is_empty() && uncompressed_data.iter().all(|&x| x == uncompressed_data[0])
+    {
+        let header = BlockHeader {
+            last_block,
+            block_type: crate::blocks::block::BlockType::RLE,
+            block_size,
+        };
+        header.serialize(output);
+        output.push(uncompressed_data[0]);
+        match_state.skip_slice_rle(full_prefix.len());
+        return;
+    }
+
+    debug_assert_eq!(
+        match_state.window_size(),
+        params.window_size(),
+        "match window disagrees with the window the frame header declared (level {level})"
+    );
+
+    let mut lit_buf = core::mem::take(&mut state.lit_buf);
+    let mut seq_buf = core::mem::take(&mut state.seq_buf);
+    match_state.compress_slice_block_into(
+        full_prefix,
+        block_start,
+        params,
+        &mut lit_buf,
+        &mut seq_buf,
+    );
+
+    encode_block_after_match(
+        state,
+        last_block,
+        uncompressed_data,
+        level,
+        &lit_buf,
+        &seq_buf,
+        output,
+    );
+    state.lit_buf = lit_buf;
+    state.seq_buf = seq_buf;
+}
+
+/// Compress a single block at the specified zstd compression level (`-131072..=22`).
 ///
 /// When `match_state` is `Some`, cross-block match history is used: the window
 /// from previous blocks serves as match history and rep offsets carry over.
@@ -112,6 +171,31 @@ pub fn compress_level<M: Matcher>(
         seq_buf = block.sequences;
     }
 
+    encode_block_after_match(
+        state,
+        last_block,
+        uncompressed_data,
+        level,
+        &lit_buf,
+        &seq_buf,
+        output,
+    );
+    state.lit_buf = lit_buf;
+    state.seq_buf = seq_buf;
+}
+
+/// Entropy-encode (and optionally post-split for L13+) a matched block into `output`.
+fn encode_block_after_match<M: Matcher>(
+    state: &mut CompressState<M>,
+    last_block: bool,
+    uncompressed_data: &[u8],
+    level: i32,
+    lit_buf: &[u8],
+    seq_buf: &[crate::encoding::zstd_match::SequenceOut],
+    output: &mut Vec<u8>,
+) {
+    let block_size = uncompressed_data.len() as u32;
+
     // If no sequences were found, store as raw — unless a trained Huffman table
     // is already loaded (e.g., from a formatted dictionary), in which case
     // Treeless literals can still beat a raw block with zero table overhead.
@@ -123,8 +207,6 @@ pub fn compress_level<M: Matcher>(
         };
         header.serialize(output);
         output.extend_from_slice(uncompressed_data);
-        state.lit_buf = lit_buf;
-        state.seq_buf = seq_buf;
         return;
     }
 
@@ -138,16 +220,14 @@ pub fn compress_level<M: Matcher>(
             state,
             last_block,
             uncompressed_data,
-            &lit_buf,
-            &seq_buf,
+            lit_buf,
+            seq_buf,
             output,
         );
-        state.lit_buf = lit_buf;
-        state.seq_buf = seq_buf;
         return;
     }
 
-    let partitions = block_splitter::split_sequences(&lit_buf, &seq_buf);
+    let partitions = block_splitter::split_sequences(lit_buf, seq_buf);
 
     if partitions.len() <= 1 {
         // No splitting: encode as a single block (common case for small/uniform data)
@@ -155,8 +235,8 @@ pub fn compress_level<M: Matcher>(
             state,
             last_block,
             uncompressed_data,
-            &lit_buf,
-            &seq_buf,
+            lit_buf,
+            seq_buf,
             output,
         );
     } else {
@@ -208,8 +288,6 @@ pub fn compress_level<M: Matcher>(
             src_offset += part_src_bytes;
         }
     }
-    state.lit_buf = lit_buf;
-    state.seq_buf = seq_buf;
 }
 
 /// Encode a single compressed block from literals and sequences.

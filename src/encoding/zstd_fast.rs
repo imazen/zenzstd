@@ -60,6 +60,7 @@ const SEARCH_STRENGTH: u32 = 6;
 fn compress_fast_core<const MML: u32>(
     src: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     htable: &mut [u32],
     initial_rep: &[u32; 3],
@@ -81,10 +82,7 @@ fn compress_fast_core<const MML: u32>(
     let mut anchor = dict_len;
     let mut pos = dict_len;
     let end = src.len().saturating_sub(8);
-    let mut step_size = params.target_length.max(1) as usize;
-    if step_size > 16 {
-        step_size = 1;
-    }
+    let step_size = params.target_length.clamp(1, 4096) as usize;
 
     if pos >= end {
         if anchor < src.len() {
@@ -93,14 +91,11 @@ fn compress_fast_core<const MML: u32>(
         return;
     }
 
-    // Reserve index 0 as empty sentinel (so `pos == 0` is skipped when `dict_len == 0`).
-    if pos == 0 {
-        pos = 1;
-    }
-
     'outer: while pos < end {
         let v = read_u64_le(src, pos);
         let cur4 = v as u32;
+        let cur_vpos = buf_base + pos as u32;
+        let max_dist = pos.min(window_size) as u32;
 
         // 1. Check repcode at current position (fast 4-byte pre-check first).
         let rep_off = if pos == anchor {
@@ -124,10 +119,10 @@ fn compress_fast_core<const MML: u32>(
                     src, literals, sequences, &mut rep, anchor, m_pos, 1, rml as u32,
                 );
                 let match_end = m_pos + rml;
-                if match_end < end {
+                if step_size < 4 && match_end < end {
                     let p2 = match_end - 2;
                     let h = fast_hash_val::<MML>(read_u64_le(src, p2), hash_log) & ht_mask;
-                    htable[h] = p2 as u32;
+                    htable[h] = buf_base + p2 as u32;
                 }
                 pos = match_end;
                 anchor = pos;
@@ -137,71 +132,75 @@ fn compress_fast_core<const MML: u32>(
 
         // 2. Hash lookup + insert at `pos` using already-loaded `v`.
         let h0 = fast_hash_val::<MML>(v, hash_log) & ht_mask;
-        let mp = htable[h0] as usize;
-        htable[h0] = pos as u32;
+        let mp_v = htable[h0];
+        htable[h0] = cur_vpos;
 
-        if mp > 0 && mp < pos && (pos - mp) <= window_size && read_u32_le(src, mp) == cur4 {
-            let mut m_pos = pos;
-            let mut ref_pos = mp;
-            let mut ml = 4 + count_match(&src[pos + 4..], &src[mp + 4..]);
-            // Backward match extension up to `anchor` (offset `m_pos - ref_pos` stays constant).
-            while m_pos > anchor && ref_pos > 0 && src[m_pos - 1] == src[ref_pos - 1] {
-                m_pos -= 1;
-                ref_pos -= 1;
-                ml += 1;
-            }
-            let real_offset = (m_pos - ref_pos) as u32;
-            emit_match_fast(
-                src,
-                literals,
-                sequences,
-                &mut rep,
-                anchor,
-                m_pos,
-                real_offset + 3,
-                ml as u32,
-            );
-
-            let match_end = m_pos + ml;
-            // Fast 2-point post-match hash update (avoids scanning every byte of the match).
-            if m_pos + 2 < end {
-                let p1 = m_pos + 2;
-                let h_a = fast_hash_val::<MML>(read_u64_le(src, p1), hash_log) & ht_mask;
-                htable[h_a] = p1 as u32;
-            }
-            if match_end >= 2 && match_end - 2 < end {
-                let p2 = match_end - 2;
-                let h_b = fast_hash_val::<MML>(read_u64_le(src, p2), hash_log) & ht_mask;
-                htable[h_b] = p2 as u32;
-            }
-
-            pos = match_end;
-            anchor = pos;
-
-            // Immediate repcode loop (`rep[1]` when `lit_len == 0`).
-            while pos < end {
-                let rep2 = rep.rep[1] as usize;
-                if rep2 == 0 || rep2 > pos || rep2 > window_size {
-                    break;
+        let dist = cur_vpos.wrapping_sub(mp_v);
+        if dist.wrapping_sub(1) < max_dist {
+            let mp = pos - dist as usize;
+            if read_u32_le(src, mp) == cur4 {
+                let mut m_pos = pos;
+                let mut ref_pos = mp;
+                let mut ml = 4 + count_match(&src[pos + 4..], &src[mp + 4..]);
+                // Backward match extension up to `anchor` (offset `m_pos - ref_pos` stays constant).
+                while m_pos > anchor && ref_pos > 0 && src[m_pos - 1] == src[ref_pos - 1] {
+                    m_pos -= 1;
+                    ref_pos -= 1;
+                    ml += 1;
                 }
-                let r_pos = pos - rep2;
-                let vp = read_u64_le(src, pos);
-                if (vp as u32) != read_u32_le(src, r_pos) {
-                    break;
+                let real_offset = (m_pos - ref_pos) as u32;
+                emit_match_fast(
+                    src,
+                    literals,
+                    sequences,
+                    &mut rep,
+                    anchor,
+                    m_pos,
+                    real_offset + 3,
+                    ml as u32,
+                );
+
+                let match_end = m_pos + ml;
+                // Fast post-match hash updates (skipped on aggressive `--fast` steps).
+                if step_size == 1 && m_pos + 2 < end {
+                    let p1 = m_pos + 2;
+                    let h_a = fast_hash_val::<MML>(read_u64_le(src, p1), hash_log) & ht_mask;
+                    htable[h_a] = buf_base + p1 as u32;
                 }
-                let rml = 4 + count_match(&src[pos + 4..], &src[r_pos + 4..]);
-                let hr = fast_hash_val::<MML>(vp, hash_log) & ht_mask;
-                htable[hr] = pos as u32;
-                rep.rep.swap(0, 1);
-                sequences.push(SequenceOut {
-                    off_base: 1,
-                    lit_len: 0,
-                    match_len: rml as u32,
-                });
-                pos += rml;
+                if step_size < 4 && match_end >= 2 && match_end - 2 < end {
+                    let p2 = match_end - 2;
+                    let h_b = fast_hash_val::<MML>(read_u64_le(src, p2), hash_log) & ht_mask;
+                    htable[h_b] = buf_base + p2 as u32;
+                }
+
+                pos = match_end;
                 anchor = pos;
+
+                // Immediate repcode loop (`rep[1]` when `lit_len == 0`).
+                while pos < end {
+                    let rep2 = rep.rep[1] as usize;
+                    if rep2 == 0 || rep2 > pos || rep2 > window_size {
+                        break;
+                    }
+                    let r_pos = pos - rep2;
+                    let vp = read_u64_le(src, pos);
+                    if (vp as u32) != read_u32_le(src, r_pos) {
+                        break;
+                    }
+                    let rml = 4 + count_match(&src[pos + 4..], &src[r_pos + 4..]);
+                    let hr = fast_hash_val::<MML>(vp, hash_log) & ht_mask;
+                    htable[hr] = buf_base + pos as u32;
+                    rep.rep.swap(0, 1);
+                    sequences.push(SequenceOut {
+                        off_base: 1,
+                        lit_len: 0,
+                        match_len: rml as u32,
+                    });
+                    pos += rml;
+                    anchor = pos;
+                }
+                continue 'outer;
             }
-            continue 'outer;
         }
 
         // 3. Linear miss-step acceleration.
@@ -213,12 +212,13 @@ fn compress_fast_core<const MML: u32>(
     }
 }
 
-/// Fast strategy writing directly into reusable caller buffers.
+/// Fast strategy writing directly into reusable caller buffers with epoch base `buf_base` (`>= 1`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compress_fast_dict_ext_into(
     combined: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     htable: &mut [u32],
     initial_rep: &[u32; 3],
@@ -229,6 +229,7 @@ pub(crate) fn compress_fast_dict_ext_into(
         5 => compress_fast_core::<5>(
             combined,
             dict_len,
+            buf_base,
             params,
             htable,
             initial_rep,
@@ -238,6 +239,7 @@ pub(crate) fn compress_fast_dict_ext_into(
         6 => compress_fast_core::<6>(
             combined,
             dict_len,
+            buf_base,
             params,
             htable,
             initial_rep,
@@ -247,6 +249,7 @@ pub(crate) fn compress_fast_dict_ext_into(
         7.. => compress_fast_core::<7>(
             combined,
             dict_len,
+            buf_base,
             params,
             htable,
             initial_rep,
@@ -256,6 +259,7 @@ pub(crate) fn compress_fast_dict_ext_into(
         _ => compress_fast_core::<4>(
             combined,
             dict_len,
+            buf_base,
             params,
             htable,
             initial_rep,
@@ -290,6 +294,7 @@ pub fn compress_fast_dict_ext(
     compress_fast_dict_ext_into(
         combined,
         dict_len,
+        1,
         params,
         htable,
         initial_rep,
@@ -313,6 +318,7 @@ pub fn compress_fast_dict_ext(
 fn compress_dfast_core<const MML: u32>(
     src: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     short_table: &mut [u32],
     long_table: &mut [u32],
@@ -344,9 +350,6 @@ fn compress_dfast_core<const MML: u32>(
         }
         return;
     }
-    if pos == 0 {
-        pos = 1;
-    }
 
     // Immediate rep[1] check on block entry (when dict/history exists at `pos == anchor`).
     while pos == anchor && pos < end {
@@ -360,8 +363,9 @@ fn compress_dfast_core<const MML: u32>(
             break;
         }
         let rml = 4 + count_match(&src[pos + 4..], &src[rp + 4..]);
-        long_table[hash8_val(vp, long_hash_log) & long_mask] = pos as u32;
-        short_table[fast_hash_val::<MML>(vp, short_hash_log) & short_mask] = pos as u32;
+        let vpos = buf_base + pos as u32;
+        long_table[hash8_val(vp, long_hash_log) & long_mask] = vpos;
+        short_table[fast_hash_val::<MML>(vp, short_hash_log) & short_mask] = vpos;
         rep.rep.swap(0, 1);
         sequences.push(SequenceOut {
             off_base: 1,
@@ -375,15 +379,17 @@ fn compress_dfast_core<const MML: u32>(
     'outer: while pos < end {
         let v = read_u64_le(src, pos);
         let cur4 = v as u32;
+        let cur_vpos = buf_base + pos as u32;
+        let max_dist = pos.min(window_size) as u32;
 
         // Compute both hashes from single `u64` load and update tables for `pos`.
         let lh = hash8_val(v, long_hash_log) & long_mask;
-        let lp = long_table[lh] as usize;
-        long_table[lh] = pos as u32;
+        let lp_v = long_table[lh];
+        long_table[lh] = cur_vpos;
 
         let sh = fast_hash_val::<MML>(v, short_hash_log) & short_mask;
-        let sp = short_table[sh] as usize;
-        short_table[sh] = pos as u32;
+        let sp_v = short_table[sh];
+        short_table[sh] = cur_vpos;
 
         // 1. Check rep[0] at `pos + 1` (always valid because `pos + 1 > anchor`).
         let mut matched = false;
@@ -407,31 +413,32 @@ fn compress_dfast_core<const MML: u32>(
 
         // 2. Check long (8-byte hash) candidate first; on hit, skip short candidate.
         if !matched {
-            if lp > 0 && lp < pos && (pos - lp) <= window_size && read_u32_le(src, lp) == cur4 {
+            let ldist = cur_vpos.wrapping_sub(lp_v);
+            let sdist = cur_vpos.wrapping_sub(sp_v);
+            if ldist.wrapping_sub(1) < max_dist && read_u32_le(src, pos - ldist as usize) == cur4 {
                 matched = true;
                 m_pos = pos;
-                r_pos = lp;
-            } else if sp > 0
-                && sp < pos
-                && (pos - sp) <= window_size
-                && read_u32_le(src, sp) == cur4
+                r_pos = pos - ldist as usize;
+            } else if sdist.wrapping_sub(1) < max_dist
+                && read_u32_le(src, pos - sdist as usize) == cur4
             {
                 // Short match hit: peek `pos + 1` in the long table for a better 8-byte match.
                 matched = true;
                 m_pos = pos;
-                r_pos = sp;
+                r_pos = pos - sdist as usize;
                 if pos + 1 < end {
                     let v1 = read_u64_le(src, pos + 1);
                     let lh1 = hash8_val(v1, long_hash_log) & long_mask;
-                    let lp1 = long_table[lh1] as usize;
-                    long_table[lh1] = (pos + 1) as u32;
-                    if lp1 > 0
-                        && lp1 < pos + 1
-                        && (pos + 1 - lp1) <= window_size
-                        && read_u32_le(src, lp1) == (v1 as u32)
+                    let lp1_v = long_table[lh1];
+                    let cur_vpos1 = cur_vpos + 1;
+                    long_table[lh1] = cur_vpos1;
+                    let ldist1 = cur_vpos1.wrapping_sub(lp1_v);
+                    let max_dist1 = (pos + 1).min(window_size) as u32;
+                    if ldist1.wrapping_sub(1) < max_dist1
+                        && read_u32_le(src, pos + 1 - ldist1 as usize) == (v1 as u32)
                     {
                         m_pos = pos + 1;
-                        r_pos = lp1;
+                        r_pos = pos + 1 - ldist1 as usize;
                     }
                 }
             }
@@ -460,14 +467,16 @@ fn compress_dfast_core<const MML: u32>(
             if !is_rep && m_pos + 2 < end {
                 let p1 = m_pos + 2;
                 let v1 = read_u64_le(src, p1);
-                long_table[hash8_val(v1, long_hash_log) & long_mask] = p1 as u32;
-                short_table[fast_hash_val::<MML>(v1, short_hash_log) & short_mask] = p1 as u32;
+                let vp1 = buf_base + p1 as u32;
+                long_table[hash8_val(v1, long_hash_log) & long_mask] = vp1;
+                short_table[fast_hash_val::<MML>(v1, short_hash_log) & short_mask] = vp1;
             }
             if match_end >= 2 && match_end - 2 < end {
                 let p2 = match_end - 2;
                 let v2 = read_u64_le(src, p2);
-                long_table[hash8_val(v2, long_hash_log) & long_mask] = p2 as u32;
-                short_table[fast_hash_val::<MML>(v2, short_hash_log) & short_mask] = p2 as u32;
+                let vp2 = buf_base + p2 as u32;
+                long_table[hash8_val(v2, long_hash_log) & long_mask] = vp2;
+                short_table[fast_hash_val::<MML>(v2, short_hash_log) & short_mask] = vp2;
             }
 
             pos = match_end;
@@ -485,8 +494,9 @@ fn compress_dfast_core<const MML: u32>(
                     break;
                 }
                 let rml = 4 + count_match(&src[pos + 4..], &src[rp + 4..]);
-                long_table[hash8_val(vp, long_hash_log) & long_mask] = pos as u32;
-                short_table[fast_hash_val::<MML>(vp, short_hash_log) & short_mask] = pos as u32;
+                let vpos = buf_base + pos as u32;
+                long_table[hash8_val(vp, long_hash_log) & long_mask] = vpos;
+                short_table[fast_hash_val::<MML>(vp, short_hash_log) & short_mask] = vpos;
                 rep.rep.swap(0, 1);
                 sequences.push(SequenceOut {
                     off_base: 1,
@@ -508,12 +518,13 @@ fn compress_dfast_core<const MML: u32>(
     }
 }
 
-/// DFast strategy writing directly into reusable caller buffers.
+/// DFast strategy writing directly into reusable caller buffers with epoch base `buf_base` (`>= 1`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compress_dfast_dict_ext_into(
     combined: &[u8],
     dict_len: usize,
+    buf_base: u32,
     params: &CompressionParams,
     short_table: &mut [u32],
     long_table: &mut [u32],
@@ -525,6 +536,7 @@ pub(crate) fn compress_dfast_dict_ext_into(
         5 => compress_dfast_core::<5>(
             combined,
             dict_len,
+            buf_base,
             params,
             short_table,
             long_table,
@@ -535,6 +547,7 @@ pub(crate) fn compress_dfast_dict_ext_into(
         6 => compress_dfast_core::<6>(
             combined,
             dict_len,
+            buf_base,
             params,
             short_table,
             long_table,
@@ -545,6 +558,7 @@ pub(crate) fn compress_dfast_dict_ext_into(
         7.. => compress_dfast_core::<7>(
             combined,
             dict_len,
+            buf_base,
             params,
             short_table,
             long_table,
@@ -555,6 +569,7 @@ pub(crate) fn compress_dfast_dict_ext_into(
         _ => compress_dfast_core::<4>(
             combined,
             dict_len,
+            buf_base,
             params,
             short_table,
             long_table,
@@ -592,6 +607,7 @@ pub fn compress_dfast_dict_ext(
     compress_dfast_dict_ext_into(
         combined,
         dict_len,
+        1,
         params,
         short_table,
         long_table,
@@ -630,7 +646,14 @@ pub fn compress_fast_dict(
 ) -> CompressedBlock {
     let min_match = params.min_match.max(4);
     let mut htable = vec![0u32; 1 << params.hash_log];
-    prefill_hash_table_ext(&mut htable, params.hash_log, combined, dict_len, min_match);
+    prefill_hash_table_ext(
+        &mut htable,
+        params.hash_log,
+        combined,
+        dict_len,
+        1,
+        min_match,
+    );
     compress_fast_dict_ext(combined, dict_len, params, &mut htable, initial_rep)
 }
 
@@ -650,13 +673,14 @@ pub fn compress_dfast_dict(
         short_hash_log,
         combined,
         dict_len,
+        1,
         min_match,
     );
     if dict_len >= 8 {
         let end = dict_len.saturating_sub(7);
         for pos in 0..end {
             let lh = hash8(&combined[pos..], long_hash_log);
-            long_table[lh] = pos as u32;
+            long_table[lh] = 1 + pos as u32;
         }
     }
     compress_dfast_dict_ext(

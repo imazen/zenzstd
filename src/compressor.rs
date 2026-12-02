@@ -8,7 +8,7 @@ use crate::encoding::block_splitter;
 use crate::encoding::compress_params::encoder_params_for_level;
 use crate::encoding::frame_compressor::{CompressState, FseTables};
 use crate::encoding::frame_header::FrameHeader;
-use crate::encoding::levels::zstd_levels::compress_level;
+use crate::encoding::levels::zstd_levels::{compress_level, compress_level_slice};
 use crate::encoding::zstd_match::MatchState;
 use crate::encoding::{CompressionLevel, EncoderDictionary, Matcher, Sequence};
 use crate::error::CompressError;
@@ -349,12 +349,26 @@ impl Compressor {
         };
         header.serialize(output);
 
-        // Reuse MatchState across calls (resetting for the new frame instead
-        // of dropping and reallocating tables every call).
-        match &mut self.match_state {
-            Some(ms) => ms.reset(&params),
-            None => self.match_state = Some(MatchState::new(&params)),
-        }
+        // Reuse MatchState across calls with generational epoch reset (no per-call
+        // table zeroing) and zero-copy slice indexing when no dictionary is active.
+        let use_zero_copy_slice = self.dictionary.is_none() && input.len() < (1usize << 29);
+        let ms = match &mut self.match_state {
+            Some(ms) => {
+                if use_zero_copy_slice {
+                    ms.prepare_for_slice(&params, input.len());
+                } else {
+                    ms.reset(&params);
+                }
+                ms
+            }
+            None => {
+                let mut fresh = MatchState::new(&params);
+                if use_zero_copy_slice {
+                    fresh.prepare_for_slice(&params, input.len());
+                }
+                self.match_state.insert(fresh)
+            }
+        };
 
         let max_block = MAX_BLOCK_SIZE as usize;
         let mut offset = 0usize;
@@ -364,6 +378,9 @@ impl Compressor {
         } else {
             None
         };
+
+        let dict_content = self.dictionary.as_ref().map(|d| d.content.as_slice());
+        let dict_rep = self.dictionary.as_ref().map(|d| d.offset_hist);
 
         while offset < input.len() {
             if let Some(s) = stop {
@@ -377,23 +394,32 @@ impl Compressor {
                 h.write(chunk);
             }
 
-            let dict_content = self.dictionary.as_ref().map(|d| d.content.as_slice());
-            let dict_rep = self.dictionary.as_ref().map(|d| d.offset_hist);
-
-            if chunk.len() < max_block {
-                // Pre-splitting only triggers on full 128 KiB blocks — skip
-                // allocating the boundary Vec for smaller chunks.
-                compress_level(
-                    &mut self.state,
-                    last_block,
-                    chunk,
-                    level_num,
-                    src_size,
-                    output,
-                    if is_first_block { dict_content } else { None },
-                    if is_first_block { dict_rep } else { None },
-                    self.match_state.as_mut(),
-                );
+            if level_num <= 0 || chunk.len() < max_block {
+                // Pre-splitting only triggers on full 128 KiB blocks at positive levels.
+                if use_zero_copy_slice {
+                    compress_level_slice(
+                        &mut self.state,
+                        last_block,
+                        &input[..end],
+                        offset,
+                        level_num,
+                        &params,
+                        output,
+                        ms,
+                    );
+                } else {
+                    compress_level(
+                        &mut self.state,
+                        last_block,
+                        chunk,
+                        level_num,
+                        src_size,
+                        output,
+                        if is_first_block { dict_content } else { None },
+                        if is_first_block { dict_rep } else { None },
+                        Some(ms),
+                    );
+                }
                 is_first_block = false;
             } else {
                 let boundaries = block_splitter::find_split_points(chunk, level_num);
@@ -402,19 +428,34 @@ impl Compressor {
                     if let Some(s) = stop {
                         s.check()?;
                     }
-                    let sub_data = &chunk[win[0]..win[1]];
+                    let sub_start = offset + win[0];
+                    let sub_end = offset + win[1];
                     let sub_last = last_block && (sub_idx + 1 == num_sub);
-                    compress_level(
-                        &mut self.state,
-                        sub_last,
-                        sub_data,
-                        level_num,
-                        src_size,
-                        output,
-                        if is_first_block { dict_content } else { None },
-                        if is_first_block { dict_rep } else { None },
-                        self.match_state.as_mut(),
-                    );
+                    if use_zero_copy_slice {
+                        compress_level_slice(
+                            &mut self.state,
+                            sub_last,
+                            &input[..sub_end],
+                            sub_start,
+                            level_num,
+                            &params,
+                            output,
+                            ms,
+                        );
+                    } else {
+                        let sub_data = &chunk[win[0]..win[1]];
+                        compress_level(
+                            &mut self.state,
+                            sub_last,
+                            sub_data,
+                            level_num,
+                            src_size,
+                            output,
+                            if is_first_block { dict_content } else { None },
+                            if is_first_block { dict_rep } else { None },
+                            Some(ms),
+                        );
+                    }
                     is_first_block = false;
                 }
             }

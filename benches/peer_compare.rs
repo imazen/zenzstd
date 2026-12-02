@@ -75,7 +75,7 @@ fn peer_encode_benchmarks(suite: &mut Suite) {
         ("binary", binary.as_slice()),
         ("small_4k", small_4k.as_slice()),
     ] {
-        for level in [1, 3, 7, 11, 15, 19] {
+        for level in [-5, 1, 3, 7, 11, 15, 19] {
             let mut z_enc = zenzstd::Compressor::new(zenzstd::CompressionLevel::Level(level));
             let zen = z_enc.compress_to_vec(data, zenzstd::Unstoppable).unwrap();
             let c = zstd::bulk::compress(data, level).unwrap();
@@ -94,11 +94,16 @@ fn peer_encode_benchmarks(suite: &mut Suite) {
         }
     }
 
-    // --- Real Rust source (~420 KB) encode at L1, L3, L7, L11 ---
-    for level in [1i32, 3, 7, 11] {
+    // --- Real Rust source (~420 KB) encode at -5, L1, L3, L7, L11 ---
+    for level in [-5i32, 1, 3, 7, 11] {
         let data = source.clone();
         let len = data.len();
-        suite.group(format!("encode_source_L{level}"), |g| {
+        let label = if level < 0 {
+            format!("encode_source_fast{}", -level)
+        } else {
+            format!("encode_source_L{level}")
+        };
+        suite.group(label, |g| {
             g.throughput(Throughput::Bytes(len as u64));
 
             {
