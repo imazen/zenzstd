@@ -50,7 +50,7 @@ pub struct StreamingDecoder<READ: Read, DEC: BorrowMut<FrameDecoder>> {
     /// unbounded memory.
     ///
     /// `None` means no cap (legacy behavior). Set via [`Self::set_max_output_size`].
-    /// The 100 MiB internal window cap (see [`crate::common::MAX_WINDOW_SIZE`])
+    /// The 128 MiB internal window cap (see [`crate::common::MAX_WINDOW_SIZE`])
     /// protects ring-buffer state but **not** the caller's output `Vec`, so
     /// untrusted input — chained RLE blocks reaching petabyte-scale logical
     /// output from a few KB of compressed bytes — must always set a cap.
@@ -86,6 +86,22 @@ impl<READ: Read> StreamingDecoder<READ, FrameDecoder> {
         mut source: READ,
     ) -> Result<StreamingDecoder<READ, FrameDecoder>, FrameDecoderError> {
         let mut decoder = FrameDecoder::new();
+        decoder.init(&mut source)?;
+        Ok(StreamingDecoder {
+            decoder,
+            source,
+            max_output_size: None,
+            bytes_emitted: 0,
+        })
+    }
+
+    /// Create a streaming decoder pre-loaded with a parsed [`crate::decoding::Dictionary`].
+    pub fn new_with_dict(
+        mut source: READ,
+        dict: crate::decoding::Dictionary,
+    ) -> Result<StreamingDecoder<READ, FrameDecoder>, FrameDecoderError> {
+        let mut decoder = FrameDecoder::new();
+        decoder.add_dict(dict)?;
         decoder.init(&mut source)?;
         Ok(StreamingDecoder {
             decoder,
@@ -137,7 +153,7 @@ impl<READ: Read, DEC: BorrowMut<FrameDecoder>> StreamingDecoder<READ, DEC> {
     ///
     /// This protects against zstd "decompression bombs" where a small
     /// compressed payload (e.g. chained RLE blocks) expands to gigabytes or
-    /// terabytes of output. The internal 100 MiB window cap protects ring-buffer
+    /// terabytes of output. The internal 128 MiB window cap protects ring-buffer
     /// state but **not** the caller's destination buffer.
     ///
     /// Pass `None` to remove the cap (use only when the source is fully trusted).
@@ -148,6 +164,16 @@ impl<READ: Read, DEC: BorrowMut<FrameDecoder>> StreamingDecoder<READ, DEC> {
     /// Returns the current output-size cap, if any.
     pub fn max_output_size(&self) -> Option<usize> {
         self.max_output_size
+    }
+
+    /// Install a cooperative cancellation token on the inner [`FrameDecoder`].
+    ///
+    /// The token is polled once per zstd block while decoding; a triggered
+    /// token aborts the next [`Read::read`] with an [`crate::io::Error`]
+    /// wrapping
+    /// [`FrameDecoderError::Cancelled`](crate::decoding::errors::FrameDecoderError::Cancelled).
+    pub fn set_stop(&mut self, stop: alloc::sync::Arc<dyn enough::Stop>) {
+        self.decoder.borrow_mut().set_stop(stop);
     }
 }
 

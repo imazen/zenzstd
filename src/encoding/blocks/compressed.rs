@@ -4,7 +4,7 @@ use crate::{
     bit_io::BitWriter,
     encoding::frame_compressor::CompressState,
     encoding::{Matcher, Sequence},
-    fse::fse_encoder::{FSETable, State, build_table_from_data},
+    fse::fse_encoder::{FSETable, build_table_from_counts},
     huff0::huff0_encoder,
 };
 
@@ -77,28 +77,29 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         encode_table(&of_mode, &mut writer);
         encode_table(&ml_mode, &mut writer);
 
-        encode_sequences(
-            &sequences,
+        encode_sequences_raw(
+            sequences.len(),
+            |i| {
+                let s = sequences[i];
+                (s.ll, s.ml, s.of)
+            },
             &mut writer,
             ll_mode.as_ref(),
             ml_mode.as_ref(),
             of_mode.as_ref(),
         );
 
-        match ll_mode {
-            FseTableMode::Encoded(table) => state.fse_tables.ll_previous = Some(table),
-            FseTableMode::RepeateLast(t) => state.fse_tables.ll_previous = Some(t.clone()),
-            FseTableMode::Predefined(_) => state.fse_tables.ll_previous = None,
+        let ll_new = ll_mode.into_owned_update();
+        let ml_new = ml_mode.into_owned_update();
+        let of_new = of_mode.into_owned_update();
+        if let Some(opt) = ll_new {
+            state.fse_tables.ll_previous = opt;
         }
-        match ml_mode {
-            FseTableMode::Encoded(table) => state.fse_tables.ml_previous = Some(table),
-            FseTableMode::RepeateLast(t) => state.fse_tables.ml_previous = Some(t.clone()),
-            FseTableMode::Predefined(_) => state.fse_tables.ml_previous = None,
+        if let Some(opt) = ml_new {
+            state.fse_tables.ml_previous = opt;
         }
-        match of_mode {
-            FseTableMode::Encoded(table) => state.fse_tables.of_previous = Some(table),
-            FseTableMode::RepeateLast(t) => state.fse_tables.of_previous = Some(t.clone()),
-            FseTableMode::Predefined(_) => state.fse_tables.of_previous = None,
+        if let Some(opt) = of_new {
+            state.fse_tables.of_previous = opt;
         }
     }
     writer.flush();
@@ -120,65 +121,68 @@ impl FseTableMode<'_> {
             Self::Encoded(t) => t,
         }
     }
+
+    /// Returns `Some(new_prev)` when `previous` should be updated, or `None`
+    /// when `RepeateLast` keeps the existing `previous` table untouched (zero clone).
+    fn into_owned_update(self) -> Option<Option<FSETable>> {
+        match self {
+            Self::Encoded(table) => Some(Some(table)),
+            Self::RepeateLast(_) => None,
+            Self::Predefined(_) => Some(None),
+        }
+    }
 }
 
-#[allow(clippy::manual_repeat_n)] // repeat_n is 1.87+, MSRV is 1.85
 fn choose_table<'a>(
     previous: Option<&'a FSETable>,
     default_table: &'a FSETable,
     data: impl Iterator<Item = u8>,
     max_log: u8,
 ) -> FseTableMode<'a> {
-    // Collect symbol counts from the data
     let mut counts = [0usize; 256];
     let mut total = 0usize;
-    let mut max_symbol = 0u8;
+    let mut max_symbol = 0usize;
     for sym in data {
-        counts[sym as usize] += 1;
+        let s = sym as usize;
+        counts[s] += 1;
         total += 1;
-        if sym > max_symbol {
-            max_symbol = sym;
+        if s > max_symbol {
+            max_symbol = s;
         }
     }
-
     if total == 0 {
         return FseTableMode::Predefined(default_table);
     }
+    choose_table_from_counts(previous, default_table, &counts[..=max_symbol], max_log)
+}
 
-    // Check for single-symbol RLE case — always use encoded (the encoder handles this)
-    let distinct = counts.iter().filter(|&&c| c > 0).count();
+fn choose_table_from_counts<'a>(
+    previous: Option<&'a FSETable>,
+    default_table: &'a FSETable,
+    counts_slice: &[usize],
+    max_log: u8,
+) -> FseTableMode<'a> {
+    // Check for single-symbol RLE case — always use encoded with avoid_0_numbit=true
+    let distinct = counts_slice.iter().filter(|&&c| c > 0).count();
     if distinct <= 1 {
-        return FseTableMode::Encoded(build_table_from_data(
-            counts
-                .iter()
-                .enumerate()
-                .flat_map(|(sym, &cnt)| core::iter::repeat(sym as u8).take(cnt)),
-            max_log,
-            true,
-        ));
+        return FseTableMode::Encoded(build_table_from_counts(counts_slice, max_log, true));
     }
 
-    // Build the new (compressed/encoded) table
-    let new_table = build_table_from_data(
-        counts
-            .iter()
-            .enumerate()
-            .flat_map(|(sym, &cnt)| core::iter::repeat(sym as u8).take(cnt)),
-        max_log,
-        true,
-    );
+    // Build the new (compressed/encoded) table directly from `counts` (zero re-counting).
+    // Sequence FSE tables have an explicit sequence count, so 0-bit states
+    // (`prob > table_size / 2`) are legal and improve ratio on skewed distributions.
+    let new_table = build_table_from_counts(counts_slice, max_log, false);
 
     // Estimate encoded size with new table: table description + entropy bits
-    let new_table_desc_bits = estimate_table_description_bits(&new_table);
-    let new_entropy_bits = estimate_encoding_cost_with_table(&new_table, &counts, max_symbol);
+    let new_table_desc_bits = new_table.table_description_bits();
+    let new_entropy_bits = estimate_encoding_cost_with_table(&new_table, counts_slice);
     let new_cost = new_table_desc_bits + new_entropy_bits;
 
     // Estimate encoded size with predefined/default table (0 table overhead)
-    let default_cost = estimate_encoding_cost_with_table(default_table, &counts, max_symbol);
+    let default_cost = estimate_encoding_cost_with_table(default_table, counts_slice);
 
     // Estimate encoded size with previous table (0 table overhead)
-    let repeat_cost =
-        previous.map(|prev| estimate_encoding_cost_with_table(prev, &counts, max_symbol));
+    let repeat_cost = previous.map(|prev| estimate_encoding_cost_with_table(prev, counts_slice));
 
     // Pick the cheapest option
     let mut best_cost = new_cost;
@@ -198,17 +202,6 @@ fn choose_table<'a>(
     best_mode
 }
 
-/// Estimate the number of bits needed to encode the table description.
-/// Uses a trial write to a temporary buffer.
-fn estimate_table_description_bits(table: &FSETable) -> usize {
-    let mut buf = Vec::with_capacity(128);
-    let mut writer = BitWriter::from(&mut buf);
-    table.write_table(&mut writer);
-    writer.flush();
-    // Return size in bits (byte-aligned, rounded up)
-    buf.len() * 8
-}
-
 /// Estimate the total encoding cost (in bits) of encoding data with the given
 /// FSE table, using cross-entropy calculation.
 ///
@@ -217,16 +210,12 @@ fn estimate_table_description_bits(table: &FSETable) -> usize {
 ///
 /// If a symbol appears in the data but has zero probability in the table,
 /// we return usize::MAX (table cannot encode this data).
-fn estimate_encoding_cost_with_table(
-    table: &FSETable,
-    counts: &[usize; 256],
-    max_symbol: u8,
-) -> usize {
+fn estimate_encoding_cost_with_table(table: &FSETable, counts_slice: &[usize]) -> usize {
     let acc_log = table.acc_log() as usize;
     let table_size = table.table_size;
     let mut cost_256: u64 = 0;
 
-    for (sym, &count) in counts[..=max_symbol as usize].iter().enumerate() {
+    for (sym, &count) in counts_slice.iter().enumerate() {
         if count == 0 {
             continue;
         }
@@ -291,102 +280,147 @@ fn encode_fse_table_modes(
     mode_to_bits(ll_mode) << 6 | mode_to_bits(of_mode) << 4 | mode_to_bits(ml_mode) << 2
 }
 
-fn encode_sequences(
-    sequences: &[crate::blocks::sequence_section::Sequence],
+#[inline(always)]
+fn encode_sequences_raw(
+    len: usize,
+    get_seq: impl Fn(usize) -> (u32, u32, u32),
     writer: &mut BitWriter<&mut Vec<u8>>,
     ll_table: &FSETable,
     ml_table: &FSETable,
     of_table: &FSETable,
 ) {
-    // Pre-compute table size logs once (avoids per-iteration ilog2)
-    let ml_log = ml_table.table_size.ilog2() as usize;
-    let of_log = of_table.table_size.ilog2() as usize;
-    let ll_log = ll_table.table_size.ilog2() as usize;
+    let ml_log = ml_table.acc_log() as u32;
+    let of_log = of_table.acc_log() as u32;
+    let ll_log = ll_table.acc_log() as u32;
+    let ll_st = ll_table.state_table_512();
+    let ml_st = ml_table.state_table_512();
+    let of_st = of_table.state_table_512();
+    let ml_mask = (ml_table.table_size - 1) as u64;
+    let of_mask = (of_table.table_size - 1) as u64;
+    let ll_mask = (ll_table.table_size - 1) as u64;
 
-    let sequence = sequences[sequences.len() - 1];
-    let (ll_code, ll_add_bits, ll_num_bits) = encode_literal_length_fast(sequence.ll);
-    let (of_code, of_add_bits, of_num_bits) = encode_offset(sequence.of);
-    let (ml_code, ml_add_bits, ml_num_bits) = encode_match_len_fast(sequence.ml);
-    let mut ll_state: &State = ll_table.start_state(ll_code);
-    let mut ml_state: &State = ml_table.start_state(ml_code);
-    let mut of_state: &State = of_table.start_state(of_code);
+    writer.with_aligned_vec(|vec| {
+        let before = vec.len();
+        // Max per sequence: 26 state bits + 63 extra bits = 89 bits (< 12 bytes).
+        let max_bytes = len * 12 + 32;
+        vec.resize(before + max_bytes, 0);
+        let out = &mut vec[before..];
 
-    // Batch the 3 initial extra-bit writes into one call.
-    // Max total: LL=16 + ML=16 + OF=31 = 63 bits, fits in u64.
-    {
-        let mut bits: u64 = ll_add_bits as u64;
-        let mut nbits: usize = ll_num_bits;
-        bits |= (ml_add_bits as u64) << nbits;
-        nbits += ml_num_bits;
-        bits |= (of_add_bits as u64) << nbits;
-        nbits += of_num_bits;
-        if nbits > 0 {
-            writer.write_bits_64(bits, nbits);
+        let mut p: usize = 0;
+
+        #[inline(always)]
+        fn flush_bytes(out: &mut [u8], p: &mut usize, acc: &mut u64, bits: &mut u32) {
+            out[*p..*p + 8].copy_from_slice(&acc.to_le_bytes());
+            let n = (*bits >> 3) as usize;
+            *p += n;
+            *acc >>= n << 3;
+            *bits &= 7;
         }
-    }
 
-    // encode backwards so the decoder reads the first sequence first
-    if sequences.len() > 1 {
-        for idx in (0..=sequences.len() - 2).rev() {
-            let sequence = sequences[idx];
-            let (ll_code, ll_add_bits, ll_num_bits) = encode_literal_length_fast(sequence.ll);
-            let (of_code, of_add_bits, of_num_bits) = encode_offset(sequence.of);
-            let (ml_code, ml_add_bits, ml_num_bits) = encode_match_len_fast(sequence.ml);
+        let (ll0, ml0, of0) = get_seq(len - 1);
+        let (ll_code, ll_add_bits, ll_num_bits) = encode_literal_length_fast(ll0);
+        let (of_code, of_add_bits, of_num_bits) = encode_offset(of0);
+        let (ml_code, ml_add_bits, ml_num_bits) = encode_match_len_fast(ml0);
+        let mut ll_state = ll_table.start_state(ll_code);
+        let mut ml_state = ml_table.start_state(ml_code);
+        let mut of_state = of_table.start_state(of_code);
 
-            let of_next = of_table.next_state(of_code, of_state.index);
-            let of_diff = of_state.index - of_next.baseline;
-            let ml_next = ml_table.next_state(ml_code, ml_state.index);
-            let ml_diff = ml_state.index - ml_next.baseline;
-            let ll_next = ll_table.next_state(ll_code, ll_state.index);
-            let ll_diff = ll_state.index - ll_next.baseline;
+        // Initial extra bits: max LL=16 + ML=16 + OF=31 = 63 bits, fits in u64.
+        let mut acc: u64 = (ll_add_bits as u64) | ((ml_add_bits as u64) << ll_num_bits);
+        let mut bits: u32 = (ll_num_bits + ml_num_bits) as u32;
+        acc |= (of_add_bits as u64) << bits;
+        bits += of_num_bits as u32;
+        flush_bytes(out, &mut p, &mut acc, &mut bits);
 
-            of_state = of_next;
-            ml_state = ml_next;
-            ll_state = ll_next;
+        // Encode backwards so the decoder reads the first sequence first.
+        if len > 1 {
+            for idx in (0..=len - 2).rev() {
+                let (s_ll, s_ml, s_of) = get_seq(idx);
+                let (ll_code, ll_add_bits, ll_num_bits) = encode_literal_length_fast(s_ll);
+                let (of_code, of_add_bits, of_num_bits) = encode_offset(s_of);
+                let (ml_code, ml_add_bits, ml_num_bits) = encode_match_len_fast(s_ml);
 
-            // Batch state update bits: max 3 * acc_log = 3 * 9 = 27 bits
-            {
-                let mut bits: u64 = of_diff as u64;
-                let mut nbits: usize = of_next.num_bits as usize;
-                bits |= (ml_diff as u64) << nbits;
-                nbits += ml_next.num_bits as usize;
-                bits |= (ll_diff as u64) << nbits;
-                nbits += ll_next.num_bits as usize;
-                writer.write_bits_64(bits, nbits);
-            }
+                let (of_next, of_diff, of_nb) = of_table.encode_state_512(of_code, of_state, of_st);
+                let (ml_next, ml_diff, ml_nb) = ml_table.encode_state_512(ml_code, ml_state, ml_st);
+                let (ll_next, ll_diff, ll_nb) = ll_table.encode_state_512(ll_code, ll_state, ll_st);
 
-            // Batch extra bits: max LL=16 + ML=16 + OF=31 = 63 bits
-            {
-                let mut bits: u64 = ll_add_bits as u64;
-                let mut nbits: usize = ll_num_bits;
-                bits |= (ml_add_bits as u64) << nbits;
-                nbits += ml_num_bits;
-                bits |= (of_add_bits as u64) << nbits;
-                nbits += of_num_bits;
-                if nbits > 0 {
-                    writer.write_bits_64(bits, nbits);
+                of_state = of_next;
+                ml_state = ml_next;
+                ll_state = ll_next;
+
+                // State update bits: `bits` starts <= 7, adds <= 26 => `bits <= 33`.
+                acc |= (of_diff as u64) << bits;
+                bits += of_nb;
+                acc |= (ml_diff as u64) << bits;
+                bits += ml_nb;
+                acc |= (ll_diff as u64) << bits;
+                bits += ll_nb;
+
+                // Extra bits: flush mid-sequence only if state+extra would reach 64 bits.
+                let total_extra = (ll_num_bits + ml_num_bits + of_num_bits) as u32;
+                if bits + total_extra >= 64 {
+                    flush_bytes(out, &mut p, &mut acc, &mut bits);
+                    acc |= (ll_add_bits as u64) << bits;
+                    bits += ll_num_bits as u32;
+                    acc |= (ml_add_bits as u64) << bits;
+                    bits += ml_num_bits as u32;
+                    if bits + of_num_bits as u32 >= 64 {
+                        flush_bytes(out, &mut p, &mut acc, &mut bits);
+                    }
+                    acc |= (of_add_bits as u64) << bits;
+                    bits += of_num_bits as u32;
+                } else {
+                    acc |= (ll_add_bits as u64) << bits;
+                    bits += ll_num_bits as u32;
+                    acc |= (ml_add_bits as u64) << bits;
+                    bits += ml_num_bits as u32;
+                    acc |= (of_add_bits as u64) << bits;
+                    bits += of_num_bits as u32;
                 }
+
+                flush_bytes(out, &mut p, &mut acc, &mut bits);
             }
         }
-    }
 
-    // Final state indices: batch into one write (max 3 * 9 = 27 bits)
-    {
-        let mut bits: u64 = ml_state.index as u64;
-        let mut nbits: usize = ml_log;
-        bits |= (of_state.index as u64) << nbits;
-        nbits += of_log;
-        bits |= (ll_state.index as u64) << nbits;
-        nbits += ll_log;
-        writer.write_bits_64(bits, nbits);
-    }
+        // Final state indices (strip `table_size` offset via `& mask`) + sentinel 1-bit.
+        // `bits` starts <= 7 => total <= 41 < 64.
+        acc |= ((ml_state as u64) & ml_mask) << bits;
+        bits += ml_log;
+        acc |= ((of_state as u64) & of_mask) << bits;
+        bits += of_log;
+        acc |= ((ll_state as u64) & ll_mask) << bits;
+        bits += ll_log;
 
-    let bits_to_fill = writer.misaligned();
-    if bits_to_fill == 0 {
-        writer.write_bits(1u32, 8);
-    } else {
-        writer.write_bits(1u32, bits_to_fill);
-    }
+        let fill = 8 - (bits & 7);
+        acc |= 1u64 << bits;
+        bits += fill;
+        let n = (bits >> 3) as usize;
+        out[p..p + 8].copy_from_slice(&acc.to_le_bytes());
+        p += n;
+
+        vec.truncate(before + p);
+    });
+}
+
+#[inline(never)]
+fn encode_sequences_out(
+    sequences: &[crate::encoding::zstd_match::SequenceOut],
+    writer: &mut BitWriter<&mut Vec<u8>>,
+    ll_table: &FSETable,
+    ml_table: &FSETable,
+    of_table: &FSETable,
+) {
+    encode_sequences_raw(
+        sequences.len(),
+        |i| {
+            let s = sequences[i];
+            (s.lit_len, s.match_len, s.off_base)
+        },
+        writer,
+        ll_table,
+        ml_table,
+        of_table,
+    );
 }
 
 fn encode_seqnum(seqnum: usize, writer: &mut BitWriter<impl AsMut<Vec<u8>>>) {
@@ -580,12 +614,35 @@ fn encode_match_len_fast(len: u32) -> (u8, u32, usize) {
     (code as u8, len - baseline, num_bits)
 }
 
-/// Original match statement version, used by choose_table (not hot path).
+/// Fast literal length code only (for histogramming).
+#[inline(always)]
+fn ll_code_only(len: u32) -> usize {
+    if len < 64 {
+        LL_CODE[len as usize] as usize
+    } else {
+        const LL_DELTA_CODE: u32 = 19;
+        (len.ilog2() + LL_DELTA_CODE) as usize
+    }
+}
+
+/// Fast match length code only (for histogramming).
+#[inline(always)]
+fn ml_code_only(len: u32) -> usize {
+    let adjusted = len - 3;
+    if adjusted < 128 {
+        ML_CODE[adjusted as usize] as usize
+    } else {
+        const ML_DELTA_CODE: u32 = 36;
+        (adjusted.ilog2() + ML_DELTA_CODE) as usize
+    }
+}
+
+#[inline(always)]
 fn encode_literal_length(len: u32) -> (u8, u32, usize) {
     encode_literal_length_fast(len)
 }
 
-/// Original match statement version, used by choose_table (not hot path).
+#[inline(always)]
 fn encode_match_len(len: u32) -> (u8, u32, usize) {
     encode_match_len_fast(len)
 }
@@ -595,6 +652,39 @@ fn encode_offset(len: u32) -> (u8, u32, usize) {
     let log = len.ilog2();
     let lower = len & ((1 << log) - 1);
     (log as u8, lower, log as usize)
+}
+
+/// Single-pass histogram of LL, ML, and OF codes across `sequences_out`.
+#[inline]
+pub(crate) fn count_sequence_codes(
+    sequences_out: &[crate::encoding::zstd_match::SequenceOut],
+) -> ([usize; 36], usize, [usize; 53], usize, [usize; 32], usize) {
+    let mut ll_counts = [0usize; 36];
+    let mut ml_counts = [0usize; 53];
+    let mut of_counts = [0usize; 32];
+    let mut ll_max = 0usize;
+    let mut ml_max = 0usize;
+    let mut of_max = 0usize;
+
+    for seq in sequences_out {
+        let ll = ll_code_only(seq.lit_len);
+        let ml = ml_code_only(seq.match_len);
+        let of = seq.off_base.ilog2() as usize;
+        ll_counts[ll] += 1;
+        ml_counts[ml] += 1;
+        of_counts[of] += 1;
+        if ll > ll_max {
+            ll_max = ll;
+        }
+        if ml > ml_max {
+            ml_max = ml;
+        }
+        if of > of_max {
+            of_max = of;
+        }
+    }
+
+    (ll_counts, ll_max, ml_counts, ml_max, of_counts, of_max)
 }
 
 /// Encode a compressed block from pre-computed sequences and literals.
@@ -608,51 +698,52 @@ pub fn encode_compressed_block<M: crate::encoding::Matcher>(
     state: &mut crate::encoding::frame_compressor::CompressState<M>,
     output: &mut Vec<u8>,
 ) {
-    // Convert SequenceOut to the decoder Sequence format
-    let sequences: Vec<crate::blocks::sequence_section::Sequence> = sequences_out
-        .iter()
-        .map(|s| crate::blocks::sequence_section::Sequence {
-            ll: s.lit_len,
-            ml: s.match_len,
-            of: s.off_base,
-        })
-        .collect();
-
     let mut writer = BitWriter::from(output);
 
-    // Literals section
+    // Literals section:
+    // - >= 32 B: full histogram + new-vs-Treeless Huffman selection.
+    // - < 32 B with an active previous/dictionary Huffman table: zero-histogram
+    //   fast path checking RLE and 1-stream Treeless directly against raw.
+    // - < 32 B without a previous table: RLE if uniform (>= 2 B), else raw.
     if literals_vec.len() >= 32 {
         if let Some(table) =
             compress_literals(literals_vec, state.last_huff_table.as_ref(), &mut writer)
         {
             state.last_huff_table.replace(table);
         }
+    } else if let Some(last) = state.last_huff_table.as_ref() {
+        try_treeless_short_literals(literals_vec, last, &mut writer);
+    } else if literals_vec.len() >= 2 && literals_vec.iter().all(|&b| b == literals_vec[0]) {
+        rle_literals(literals_vec[0], literals_vec.len(), &mut writer);
     } else {
         raw_literals(literals_vec, &mut writer);
     }
 
     // Sequences section
-    if sequences.is_empty() {
+    if sequences_out.is_empty() {
         writer.write_bits(0u8, 8);
     } else {
-        encode_seqnum(sequences.len(), &mut writer);
+        encode_seqnum(sequences_out.len(), &mut writer);
 
-        let ll_mode = choose_table(
+        let (ll_counts, ll_max, ml_counts, ml_max, of_counts, of_max) =
+            count_sequence_codes(sequences_out);
+
+        let ll_mode = choose_table_from_counts(
             state.fse_tables.ll_previous.as_ref(),
             &state.fse_tables.ll_default,
-            sequences.iter().map(|seq| encode_literal_length(seq.ll).0),
+            &ll_counts[..=ll_max],
             9,
         );
-        let ml_mode = choose_table(
+        let ml_mode = choose_table_from_counts(
             state.fse_tables.ml_previous.as_ref(),
             &state.fse_tables.ml_default,
-            sequences.iter().map(|seq| encode_match_len(seq.ml).0),
+            &ml_counts[..=ml_max],
             9,
         );
-        let of_mode = choose_table(
+        let of_mode = choose_table_from_counts(
             state.fse_tables.of_previous.as_ref(),
             &state.fse_tables.of_default,
-            sequences.iter().map(|seq| encode_offset(seq.of).0),
+            &of_counts[..=of_max],
             8,
         );
 
@@ -662,31 +753,25 @@ pub fn encode_compressed_block<M: crate::encoding::Matcher>(
         encode_table(&of_mode, &mut writer);
         encode_table(&ml_mode, &mut writer);
 
-        encode_sequences(
-            &sequences,
+        encode_sequences_out(
+            sequences_out,
             &mut writer,
             ll_mode.as_ref(),
             ml_mode.as_ref(),
             of_mode.as_ref(),
         );
 
-        // Update previous tables: save a clone when using repeat-last so
-        // subsequent blocks can continue repeating. Encoded mode moves the
-        // newly built table into previous.
-        match ll_mode {
-            FseTableMode::Encoded(table) => state.fse_tables.ll_previous = Some(table),
-            FseTableMode::RepeateLast(t) => state.fse_tables.ll_previous = Some(t.clone()),
-            FseTableMode::Predefined(_) => state.fse_tables.ll_previous = None,
+        let ll_new = ll_mode.into_owned_update();
+        let ml_new = ml_mode.into_owned_update();
+        let of_new = of_mode.into_owned_update();
+        if let Some(opt) = ll_new {
+            state.fse_tables.ll_previous = opt;
         }
-        match ml_mode {
-            FseTableMode::Encoded(table) => state.fse_tables.ml_previous = Some(table),
-            FseTableMode::RepeateLast(t) => state.fse_tables.ml_previous = Some(t.clone()),
-            FseTableMode::Predefined(_) => state.fse_tables.ml_previous = None,
+        if let Some(opt) = ml_new {
+            state.fse_tables.ml_previous = opt;
         }
-        match of_mode {
-            FseTableMode::Encoded(table) => state.fse_tables.of_previous = Some(table),
-            FseTableMode::RepeateLast(t) => state.fse_tables.of_previous = Some(t.clone()),
-            FseTableMode::Predefined(_) => state.fse_tables.of_previous = None,
+        if let Some(opt) = of_new {
+            state.fse_tables.of_previous = opt;
         }
     }
     writer.flush();
@@ -702,15 +787,6 @@ pub fn encode_compressed_block_standalone(
     sequences_out: &[crate::encoding::zstd_match::SequenceOut],
     output: &mut Vec<u8>,
 ) {
-    let sequences: Vec<crate::blocks::sequence_section::Sequence> = sequences_out
-        .iter()
-        .map(|s| crate::blocks::sequence_section::Sequence {
-            ll: s.lit_len,
-            ml: s.match_len,
-            of: s.off_base,
-        })
-        .collect();
-
     let mut writer = BitWriter::from(output);
 
     // Literals section
@@ -723,33 +799,21 @@ pub fn encode_compressed_block_standalone(
     }
 
     // Sequences section
-    if sequences.is_empty() {
+    if sequences_out.is_empty() {
         writer.write_bits(0u8, 8);
     } else {
         let default_ll = crate::fse::fse_encoder::default_ll_table();
         let default_ml = crate::fse::fse_encoder::default_ml_table();
         let default_of = crate::fse::fse_encoder::default_of_table();
 
-        encode_seqnum(sequences.len(), &mut writer);
+        encode_seqnum(sequences_out.len(), &mut writer);
 
-        let ll_mode = choose_table(
-            None,
-            &default_ll,
-            sequences.iter().map(|seq| encode_literal_length(seq.ll).0),
-            9,
-        );
-        let ml_mode = choose_table(
-            None,
-            &default_ml,
-            sequences.iter().map(|seq| encode_match_len(seq.ml).0),
-            9,
-        );
-        let of_mode = choose_table(
-            None,
-            &default_of,
-            sequences.iter().map(|seq| encode_offset(seq.of).0),
-            8,
-        );
+        let (ll_counts, ll_max, ml_counts, ml_max, of_counts, of_max) =
+            count_sequence_codes(sequences_out);
+
+        let ll_mode = choose_table_from_counts(None, &default_ll, &ll_counts[..=ll_max], 9);
+        let ml_mode = choose_table_from_counts(None, &default_ml, &ml_counts[..=ml_max], 9);
+        let of_mode = choose_table_from_counts(None, &default_of, &of_counts[..=of_max], 8);
 
         writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
 
@@ -757,8 +821,8 @@ pub fn encode_compressed_block_standalone(
         encode_table(&of_mode, &mut writer);
         encode_table(&ml_mode, &mut writer);
 
-        encode_sequences(
-            &sequences,
+        encode_sequences_out(
+            sequences_out,
             &mut writer,
             ll_mode.as_ref(),
             ml_mode.as_ref(),
@@ -769,10 +833,82 @@ pub fn encode_compressed_block_standalone(
 }
 
 fn raw_literals(literals: &[u8], writer: &mut BitWriter<&mut Vec<u8>>) {
-    writer.write_bits(0u8, 2);
-    writer.write_bits(0b11u8, 2);
-    writer.write_bits(literals.len() as u32, 20);
+    let len = literals.len();
+    if len < 32 {
+        writer.write_bits(0u8, 2); // Raw_Literals_Block
+        writer.write_bits(0b00u8, 1); // 1-byte header (Size_Format bit 0 = 0)
+        writer.write_bits(len as u32, 5);
+    } else if len < 4096 {
+        writer.write_bits(0u8, 2);
+        writer.write_bits(0b01u8, 2); // 2-byte header
+        writer.write_bits(len as u32, 12);
+    } else {
+        writer.write_bits(0u8, 2);
+        writer.write_bits(0b11u8, 2); // 3-byte header
+        writer.write_bits(len as u32, 20);
+    }
     writer.append_bytes(literals);
+}
+
+fn rle_literals(byte: u8, len: usize, writer: &mut BitWriter<&mut Vec<u8>>) {
+    if len < 32 {
+        writer.write_bits(1u8, 2); // RLE_Literals_Block
+        writer.write_bits(0b00u8, 1); // 1-byte header
+        writer.write_bits(len as u32, 5);
+    } else if len < 4096 {
+        writer.write_bits(1u8, 2);
+        writer.write_bits(0b01u8, 2); // 2-byte header
+        writer.write_bits(len as u32, 12);
+    } else {
+        writer.write_bits(1u8, 2);
+        writer.write_bits(0b11u8, 2); // 3-byte header
+        writer.write_bits(len as u32, 20);
+    }
+    writer.write_bits(byte, 8);
+}
+
+/// Fast path for short literal runs (`< 32` bytes) when a previous or
+/// dictionary Huffman table is active.
+///
+/// Skips the 256-bin histogram and new-table construction completely (a new
+/// weight table can never beat raw on `< 32` bytes), checking RLE and exact
+/// 1-stream Treeless byte length directly.
+fn try_treeless_short_literals(
+    literals: &[u8],
+    last_table: &huff0_encoder::HuffmanTable,
+    writer: &mut BitWriter<&mut Vec<u8>>,
+) {
+    let len = literals.len();
+    if len == 0 {
+        raw_literals(literals, writer);
+        return;
+    }
+    if len >= 2 && literals.iter().all(|&b| b == literals[0]) {
+        rle_literals(literals[0], len, writer);
+        return;
+    }
+    // Raw (< 32 B) takes `1 + len` bytes.
+    // 1-stream Treeless (`size_format = 0b00`) takes `3` header bytes +
+    // `(bits >> 3) + 1` stream bytes (payload + sentinel 1-bit) = `4 + (bits >> 3)`.
+    // So Treeless strictly beats raw iff `3 + (bits >> 3) < len` (impossible for `len < 4`).
+    if len >= 4 {
+        if let Some(bits) = last_table.estimate_bits_slice(literals) {
+            let encoded_len = (bits >> 3) + 1;
+            if 3 + encoded_len < len + 1 {
+                writer.write_bits(3u8, 2); // Treeless compressed literals
+                writer.write_bits(0b00u8, 2); // 1-stream, 10-bit sizes
+                writer.write_bits(len as u32, 10);
+                writer.write_bits(encoded_len as u32, 10);
+                let index_before = writer.index();
+                let mut encoder = huff0_encoder::HuffmanEncoder::new(last_table, writer);
+                let ok = encoder.try_encode(literals, false);
+                debug_assert!(ok);
+                debug_assert_eq!((writer.index() - index_before) / 8, encoded_len);
+                return;
+            }
+        }
+    }
+    raw_literals(literals, writer);
 }
 
 fn compress_literals(
@@ -780,55 +916,71 @@ fn compress_literals(
     last_table: Option<&huff0_encoder::HuffmanTable>,
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) -> Option<huff0_encoder::HuffmanTable> {
-    // Huffman coding requires at least 2 distinct symbols. For single-symbol
-    // data (e.g. all zeros), fall back to raw literals.
-    let distinct = {
-        let mut seen = [false; 256];
-        let mut count = 0u16;
-        for &b in literals {
-            if !seen[b as usize] {
-                seen[b as usize] = true;
-                count += 1;
-                if count >= 2 {
-                    break;
-                }
-            }
-        }
-        count
-    };
-    if distinct < 2 {
+    if literals.is_empty() {
         raw_literals(literals, writer);
         return None;
     }
 
-    let reset_idx = writer.index();
+    // Single-pass 4-way histogram of literal bytes.
+    let mut counts = [0u32; 256];
+    crate::encoding::simd::histogram(literals, &mut counts);
 
-    let new_encoder_table = huff0_encoder::HuffmanTable::build_from_data(literals);
-
-    let (encoder_table, new_table) = if let Some(_table) = last_table {
-        if let Some(diff) = _table.can_encode(&new_encoder_table) {
-            // TODO this is a very simple heuristic, maybe we should try to do better
-            if diff > 5 {
-                (&new_encoder_table, true)
-            } else {
-                (_table, false)
-            }
-        } else {
-            (&new_encoder_table, true)
+    let mut distinct = 0usize;
+    let mut max_sym = 0usize;
+    for (sym, &c) in counts.iter().enumerate() {
+        if c > 0 {
+            distinct += 1;
+            max_sym = sym;
         }
-    } else {
-        (&new_encoder_table, true)
+    }
+
+    // Uniform literals: emit RLE literals block (2-4 bytes total!).
+    if distinct <= 1 {
+        rle_literals(literals[0], literals.len(), writer);
+        return None;
+    }
+
+    let new_encoder_table = huff0_encoder::HuffmanTable::build_from_counts_u32(&counts[..=max_sym]);
+    let new_payload_bits = new_encoder_table
+        .estimate_bits(&counts, max_sym)
+        .unwrap_or(usize::MAX);
+    let new_total_bits = new_payload_bits.saturating_add(new_encoder_table.estimated_header_bits());
+
+    // Exact cost comparison for reusing the previous block's Huffman table (Treeless).
+    let repeat_bits = last_table.and_then(|t| t.estimate_bits(&counts, max_sym));
+
+    let (use_new_table, best_est_bits) = match repeat_bits {
+        Some(rb) if rb <= new_total_bits => (false, rb),
+        _ => (true, new_total_bits),
     };
 
-    if new_table {
+    // Fast bailout: if Huffman won't beat raw literals (accounting for 1-stream
+    // vs 4-stream jump-table and header overhead), skip encoding!
+    let single_stream = literals.len() < 128;
+    let overhead_bits = if single_stream { 24 } else { 64 };
+    let raw_budget_bits = literals.len() * 8;
+    if best_est_bits + overhead_bits >= raw_budget_bits {
+        raw_literals(literals, writer);
+        return None;
+    }
+
+    let encoder_table = if use_new_table {
+        &new_encoder_table
+    } else {
+        last_table.unwrap()
+    };
+
+    let reset_idx = writer.index();
+
+    if use_new_table {
         writer.write_bits(2u8, 2); // compressed literals type
     } else {
         writer.write_bits(3u8, 2); // treeless compressed literals type
     }
 
     let (size_format, size_bits) = match literals.len() {
-        0..6 => (0b00u8, 10),
-        6..1024 => (0b01, 10),
+        0..128 => (0b00u8, 10),
+        128..1024 => (0b01, 10),
         1024..16384 => (0b10, 14),
         16384..262144 => (0b11, 18),
         _ => unimplemented!("too many literals"),
@@ -840,21 +992,38 @@ fn compress_literals(
     writer.write_bits(0u32, size_bits);
     let index_before = writer.index();
     let mut encoder = huff0_encoder::HuffmanEncoder::new(encoder_table, writer);
-    if size_format == 0 {
-        encoder.encode(literals, new_table)
+    let ok = if size_format == 0 {
+        encoder.try_encode(literals, use_new_table)
     } else {
-        encoder.encode4x(literals, new_table)
+        encoder.try_encode4x(literals, use_new_table)
     };
+    if !ok {
+        writer.reset_to(reset_idx);
+        raw_literals(literals, writer);
+        return None;
+    }
     let encoded_len = (writer.index() - index_before) / 8;
+    if encoded_len >= (1usize << size_bits) {
+        writer.reset_to(reset_idx);
+        raw_literals(literals, writer);
+        return None;
+    }
     writer.change_bits(size_index, encoded_len as u64, size_bits);
     let total_len = (writer.index() - reset_idx) / 8;
 
-    // If encoded len is bigger than the raw literals we are better off just writing the raw literals here
-    if total_len >= literals.len() {
+    // If encoded len is not smaller than raw literals, emit raw literals instead.
+    let raw_header_len = if literals.len() < 32 {
+        1
+    } else if literals.len() < 4096 {
+        2
+    } else {
+        3
+    };
+    if total_len >= literals.len() + raw_header_len {
         writer.reset_to(reset_idx);
         raw_literals(literals, writer);
         None
-    } else if new_table {
+    } else if use_new_table {
         Some(new_encoder_table)
     } else {
         None

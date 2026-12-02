@@ -7,7 +7,7 @@ use crate::encoding::Matcher;
 use crate::encoding::block_header::BlockHeader;
 use crate::encoding::block_splitter;
 use crate::encoding::blocks::encode_compressed_block;
-use crate::encoding::compress_params::params_for_level;
+use crate::encoding::compress_params::encoder_params_for_level;
 use crate::encoding::frame_compressor::CompressState;
 use crate::encoding::zstd_match::{MatchState, compress_block_zstd};
 
@@ -44,20 +44,45 @@ pub fn compress_level<M: Matcher>(
         header.serialize(output);
         output.push(uncompressed_data[0]);
 
-        // Even for RLE blocks, update the match state so cross-block
-        // history stays consistent for subsequent blocks.
+        // Even for RLE blocks, seed dictionary (if first block) and update the
+        // match state so cross-block history stays consistent for subsequent blocks.
         if let Some(ms) = match_state {
+            if ms.window().is_empty() {
+                if let Some(dict) = dict_content {
+                    if !dict.is_empty() {
+                        let rep = dict_rep_offsets.as_ref().unwrap_or(&[1, 4, 8]);
+                        ms.seed_from_dict(dict, rep);
+                    }
+                }
+            }
             // No sequences emitted, but window must include this data.
             ms.update_window_only(uncompressed_data);
         }
         return;
     }
 
-    // Get compression parameters for this level
-    let params = params_for_level(level, src_size);
+    // Get compression parameters for this level. `encoder_params_for_level`,
+    // not `params_for_level`: the match finders bound `dist` by
+    // `params.window_size()`, and the frame header has already declared that
+    // exact number (see `frame_compressor::header_window_size`). Widening it
+    // here would let the encoder reach past the window the decoder was told to
+    // keep — issue #9.
+    let params = encoder_params_for_level(level, src_size);
 
-    // Run the match finder, using cross-block state if available
-    let compressed_block = if let Some(ms) = match_state {
+    // Run the match finder into reusable state buffers (avoids per-block Vec allocs).
+    let mut lit_buf = core::mem::take(&mut state.lit_buf);
+    let mut seq_buf = core::mem::take(&mut state.seq_buf);
+    if let Some(ms) = match_state {
+        // The header declared the window this `MatchState` was built with. If
+        // the search params disagree with it — e.g. a caller starts passing a
+        // `src_size` that selects a different table — the declaration is stale
+        // and we would be back to emitting offsets past the declared window.
+        debug_assert_eq!(
+            ms.window_size(),
+            params.window_size(),
+            "match window disagrees with the window the frame header declared \
+             (level {level}, src_size {src_size:?})"
+        );
         // On the first block, if dict_content is provided, seed the match state
         // window with dict content so cross-block history includes the dictionary.
         if ms.window().is_empty() {
@@ -68,10 +93,10 @@ pub fn compress_level<M: Matcher>(
                 }
             }
         }
-        ms.compress_block(uncompressed_data, &params)
+        ms.compress_block_into(uncompressed_data, &params, &mut lit_buf, &mut seq_buf);
     } else {
         // No cross-block state: legacy per-block behavior
-        match dict_content {
+        let block = match dict_content {
             Some(dict) if !dict.is_empty() => {
                 let rep = dict_rep_offsets.as_ref().unwrap_or(&[1, 4, 8]);
                 super::super::zstd_match::compress_block_zstd_with_dict(
@@ -82,11 +107,15 @@ pub fn compress_level<M: Matcher>(
                 )
             }
             _ => compress_block_zstd(uncompressed_data, &params),
-        }
-    };
+        };
+        lit_buf = block.literals;
+        seq_buf = block.sequences;
+    }
 
-    // If no sequences were found, store as raw
-    if compressed_block.sequences.is_empty() {
+    // If no sequences were found, store as raw — unless a trained Huffman table
+    // is already loaded (e.g., from a formatted dictionary), in which case
+    // Treeless literals can still beat a raw block with zero table overhead.
+    if seq_buf.is_empty() && (state.last_huff_table.is_none() || uncompressed_data.len() < 4) {
         let header = BlockHeader {
             last_block,
             block_type: crate::blocks::block::BlockType::Raw,
@@ -94,20 +123,31 @@ pub fn compress_level<M: Matcher>(
         };
         header.serialize(output);
         output.extend_from_slice(uncompressed_data);
+        state.lit_buf = lit_buf;
+        state.seq_buf = seq_buf;
         return;
     }
 
-    // Split the block's sequences into partitions for better per-block
-    // entropy tables when the data has varying statistical properties.
-    // Skip for L1-L4 where the trial encoding overhead exceeds the benefit.
-    let partitions = if level >= 5 {
-        block_splitter::split_sequences(&compressed_block.literals, &compressed_block.sequences)
-    } else {
-        alloc::vec![block_splitter::BlockPartition {
-            literals: compressed_block.literals.clone(),
-            sequences: compressed_block.sequences.clone(),
-        }]
-    };
+    // Post-match sequence splitting trial-encodes candidate halves with fresh
+    // entropy tables, so reserve it for high (BT/optimal) levels where that
+    // cost is small relative to match finding. Levels 1-12 already get
+    // fingerprint-based pre-splitting before match finding, and skipping the
+    // Vec<BlockPartition> wrapper here avoids cloning literals and sequences.
+    if level < 13 {
+        encode_single_block(
+            state,
+            last_block,
+            uncompressed_data,
+            &lit_buf,
+            &seq_buf,
+            output,
+        );
+        state.lit_buf = lit_buf;
+        state.seq_buf = seq_buf;
+        return;
+    }
+
+    let partitions = block_splitter::split_sequences(&lit_buf, &seq_buf);
 
     if partitions.len() <= 1 {
         // No splitting: encode as a single block (common case for small/uniform data)
@@ -115,8 +155,8 @@ pub fn compress_level<M: Matcher>(
             state,
             last_block,
             uncompressed_data,
-            &compressed_block.literals,
-            &compressed_block.sequences,
+            &lit_buf,
+            &seq_buf,
             output,
         );
     } else {
@@ -140,14 +180,7 @@ pub fn compress_level<M: Matcher>(
 
             // The last partition also gets trailing literals
             if is_last_partition {
-                let seqs_src: usize = compressed_block
-                    .sequences
-                    .iter()
-                    .map(|s| s.lit_len as usize + s.match_len as usize)
-                    .sum();
                 part_src_bytes = uncompressed_data.len() - src_offset;
-                // Sanity: trailing literals are already accounted in the partition's literals
-                let _ = seqs_src; // avoid unused warning
             }
 
             let part_src = &uncompressed_data[src_offset..src_offset + part_src_bytes];
@@ -175,6 +208,8 @@ pub fn compress_level<M: Matcher>(
             src_offset += part_src_bytes;
         }
     }
+    state.lit_buf = lit_buf;
+    state.seq_buf = seq_buf;
 }
 
 /// Encode a single compressed block from literals and sequences.
@@ -187,7 +222,11 @@ fn encode_single_block<M: Matcher>(
     sequences: &[crate::encoding::zstd_match::SequenceOut],
     output: &mut Vec<u8>,
 ) {
-    let mut compressed = Vec::with_capacity(uncompressed_data.len());
+    let mut compressed = core::mem::take(&mut state.block_scratch);
+    compressed.clear();
+    if compressed.capacity() < uncompressed_data.len() {
+        compressed.reserve(uncompressed_data.len() - compressed.capacity());
+    }
     encode_compressed_block(literals, sequences, state, &mut compressed);
 
     // If compressed is larger than the original, store as raw
@@ -206,6 +245,7 @@ fn encode_single_block<M: Matcher>(
             block_size: compressed.len() as u32,
         };
         header.serialize(output);
-        output.extend(compressed);
+        output.extend_from_slice(&compressed);
     }
+    state.block_scratch = compressed;
 }

@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Unsafe fast-path operations for decompression.
 //!
 //! When the `unsafe-decompress` feature is enabled, these functions use

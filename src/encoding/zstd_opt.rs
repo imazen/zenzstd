@@ -350,20 +350,31 @@ fn new_rep(rep: &[u32; 3], off_base: u32, ll0: bool) -> [u32; 3] {
 // Hash3 table for 3-byte matches
 // ---------------------------------------------------------------------------
 
-struct Hash3Table {
+pub struct Hash3Table {
     table: Vec<u32>,
-    hash_log: u32,
+    pub hash_log: u32,
     next_to_update: usize,
 }
 
 impl Hash3Table {
-    fn new(window_log: u32) -> Self {
+    pub fn new(window_log: u32) -> Self {
         let hash_log = window_log.min(17);
         Self {
             table: vec![0; 1 << hash_log],
             hash_log,
             next_to_update: 0,
         }
+    }
+
+    /// Subtract `drop` from every stored position and `next_to_update`
+    /// (the table is hash-keyed, not position-keyed, so no alignment is
+    /// required on `drop`).
+    pub fn reduce(&mut self, drop: usize) {
+        let drop32 = drop.min(u32::MAX as usize) as u32;
+        for e in self.table.iter_mut() {
+            *e = e.saturating_sub(drop32);
+        }
+        self.next_to_update = self.next_to_update.saturating_sub(drop);
     }
 
     fn insert_and_find(&mut self, src: &[u8], pos: usize) -> u32 {
@@ -414,7 +425,7 @@ fn get_all_matches(
 
     // Update tree for skipped positions
     let min_match_u = min_match;
-    bt.update_tree(src, pos, min_match_u, search_depth, window_low);
+    bt.update_tree(src, pos, min_match_u);
 
     let remaining = src.len() - pos;
     if remaining < min_match {
@@ -432,7 +443,7 @@ fn get_all_matches(
         } else {
             rep[rep_idx]
         };
-        if rep_offset == 0 || rep_offset as usize > pos {
+        if rep_offset == 0 || rep_offset as usize > pos || rep_offset as usize > window_size {
             continue;
         }
         let ref_pos = pos - rep_offset as usize;
@@ -534,6 +545,39 @@ pub fn compress_btopt_dict(
     compress_optimal_generic(combined, params, initial_rep, dict_len)
 }
 
+/// `compress_btopt_dict` over caller-owned persistent match tables.
+///
+/// `bt`/`hash3` are built against the same contiguous `combined` index space
+/// and are NOT cleared — when `combined` is the caller's frame-long history
+/// buffer, dict-region positions are already inserted and `next_to_update`
+/// cursors carry over between blocks.
+pub fn compress_btopt_dict_ext(
+    combined: &[u8],
+    dict_len: usize,
+    params: &CompressionParams,
+    initial_rep: &[u32; 3],
+    bt: &mut BinaryTree,
+    hash3_table: Option<&mut Hash3Table>,
+) -> CompressedBlock {
+    let opt_level: i32 = match params.strategy {
+        Strategy::BtUltra | Strategy::BtUltra2 => 2,
+        _ => 0,
+    };
+
+    let mut opt_state = OptState::new(opt_level);
+    opt_state.init_from_source(&combined[dict_len..]);
+    compress_optimal_core(
+        combined,
+        params,
+        initial_rep,
+        dict_len,
+        &mut opt_state,
+        false,
+        bt,
+        hash3_table,
+    )
+}
+
 fn compress_optimal_generic(
     src: &[u8],
     params: &CompressionParams,
@@ -558,16 +602,8 @@ fn compress_optimal_generic_with_stats(
     opt_state: &mut OptState,
     stats_only: bool,
 ) -> CompressedBlock {
-    let opt_level = opt_state.opt_level;
-
-    let min_match = if params.min_match == 3 { 3 } else { 4 };
-    let sufficient_len = (params.target_length as usize).min(ZSTD_OPT_NUM - 1);
-    let search_depth = params.search_depth();
-    let window_size = params.window_size();
-
     let mut bt = BinaryTree::new(params.hash_log, params.chain_log);
-    let mut rep = *initial_rep;
-
+    let min_match = if params.min_match == 3 { 3 } else { 4 };
     let mut hash3_table = if min_match == 3 {
         Some(Hash3Table::new(params.window_log))
     } else {
@@ -577,6 +613,38 @@ fn compress_optimal_generic_with_stats(
     if start_pos > 0 {
         prefill_binary_tree(&mut bt, src, start_pos, params);
     }
+
+    compress_optimal_core(
+        src,
+        params,
+        initial_rep,
+        start_pos,
+        opt_state,
+        stats_only,
+        &mut bt,
+        hash3_table.as_mut(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compress_optimal_core(
+    src: &[u8],
+    params: &CompressionParams,
+    initial_rep: &[u32; 3],
+    start_pos: usize,
+    opt_state: &mut OptState,
+    stats_only: bool,
+    bt: &mut BinaryTree,
+    mut hash3_table: Option<&mut Hash3Table>,
+) -> CompressedBlock {
+    let opt_level = opt_state.opt_level;
+
+    let min_match = if params.min_match == 3 { 3 } else { 4 };
+    let sufficient_len = (params.target_length as usize).min(ZSTD_OPT_NUM - 1);
+    let search_depth = params.search_depth();
+    let window_size = params.window_size();
+
+    let mut rep = *initial_rep;
 
     if stats_only {
         // First pass: stats are freshly initialized
@@ -599,7 +667,7 @@ fn compress_optimal_generic_with_stats(
         let ll0 = litlen == 0;
 
         get_all_matches(
-            &mut bt,
+            bt,
             src,
             pos,
             &rep,
@@ -608,7 +676,7 @@ fn compress_optimal_generic_with_stats(
             search_depth,
             window_size,
             sufficient_len,
-            hash3_table.as_mut(),
+            hash3_table.as_deref_mut(),
             &mut matches_buf,
         );
 
@@ -674,7 +742,6 @@ fn compress_optimal_generic_with_stats(
 
         let mut last_stretch_mlen = 0u32;
         let mut last_stretch_off = 0u32;
-        let mut last_stretch_litlen = 0u32;
         let mut went_to_shortest = false;
 
         {
@@ -685,7 +752,7 @@ fn compress_optimal_generic_with_stats(
                 }
 
                 let inr = pos + cur;
-                if inr >= src.len() {
+                if inr > src.len() {
                     break;
                 }
 
@@ -737,6 +804,9 @@ fn compress_optimal_generic_with_stats(
                                     opt[cur + 1].price = with_1lit;
                                     if last_pos < cur + 1 {
                                         last_pos = cur + 1;
+                                        if last_pos + 1 < opt.len() {
+                                            opt[last_pos + 1].price = ZSTD_MAX_PRICE;
+                                        }
                                     }
                                 }
                             }
@@ -768,7 +838,7 @@ fn compress_optimal_generic_with_stats(
 
                 let cur_ll0 = opt[cur].litlen == 0;
                 get_all_matches(
-                    &mut bt,
+                    bt,
                     src,
                     inr,
                     &opt[cur].rep,
@@ -777,7 +847,7 @@ fn compress_optimal_generic_with_stats(
                     search_depth,
                     window_size,
                     sufficient_len,
-                    hash3_table.as_mut(),
+                    hash3_table.as_deref_mut(),
                     &mut matches_buf,
                 );
 
@@ -794,7 +864,6 @@ fn compress_optimal_generic_with_stats(
                 {
                     last_stretch_mlen = longest_ml as u32;
                     last_stretch_off = matches_buf.last().unwrap().off_base;
-                    last_stretch_litlen = 0;
                     last_pos = cur + longest_ml;
                     went_to_shortest = true;
                     break 'forward;
@@ -847,65 +916,55 @@ fn compress_optimal_generic_with_stats(
             }
         }
 
-        if !went_to_shortest && last_pos < opt.len() {
-            last_stretch_mlen = opt[last_pos].mlen;
-            last_stretch_off = opt[last_pos].off;
-            last_stretch_litlen = opt[last_pos].litlen;
-        }
-
-        if last_stretch_mlen == 0 {
-            pos += last_pos;
-            continue;
-        }
-
-        let mut cur = last_pos.saturating_sub(last_stretch_mlen as usize);
-
-        if last_stretch_litlen == 0 {
-            rep = new_rep(&opt[cur].rep, last_stretch_off, opt[cur].litlen == 0);
+        let (trailing_lits, first_mlen, first_off, first_start) = if went_to_shortest {
+            (
+                0usize,
+                last_stretch_mlen,
+                last_stretch_off,
+                last_pos - last_stretch_mlen as usize,
+            )
         } else {
-            rep = opt[last_pos.min(opt.len() - 1)].rep;
-            if cur >= last_stretch_litlen as usize {
-                cur -= last_stretch_litlen as usize;
+            let end_node = &opt[last_pos];
+            if end_node.mlen == 0 {
+                pos += last_pos;
+                continue;
             }
-        }
+            let trail = end_node.litlen as usize;
+            let ml = end_node.mlen;
+            let off = end_node.off;
+            let start = last_pos - trail - ml as usize;
+            (trail, ml, off, start)
+        };
 
+        // Compute repcode state after the final emitted match in this stretch.
+        rep = new_rep(
+            &opt[first_start].rep,
+            first_off,
+            opt[first_start].litlen == 0,
+        );
+
+        // Backtrack sequences: each match `(mlen, off)` starting at `cur_start`
+        // is preceded by `opt[cur_start].litlen` literals; the previous match (if
+        // `opt[cur_start].mlen > 0`) ends at `cur_start - opt[cur_start].litlen`.
         let mut seq_list: Vec<(u32, u32, u32)> = Vec::new();
-
-        seq_list.push((last_stretch_litlen, last_stretch_mlen, last_stretch_off));
-
-        let mut stretch_pos = cur;
+        let mut cur_start = first_start;
+        let mut cur_mlen = first_mlen;
+        let mut cur_off = first_off;
         loop {
-            if stretch_pos >= opt.len() {
+            let prev = &opt[cur_start];
+            let llen = prev.litlen;
+            seq_list.push((llen, cur_mlen, cur_off));
+            if prev.mlen == 0 {
                 break;
             }
-            let node = &opt[stretch_pos];
-            let litlen_n = node.litlen;
-            let mlen = node.mlen;
-            let off = node.off;
-
-            if mlen == 0 {
-                if let Some(last) = seq_list.last_mut() {
-                    last.0 = litlen_n;
-                }
-                break;
-            }
-
-            seq_list.push((litlen_n, mlen, off));
-            let advance = (litlen_n + mlen) as usize;
-            if stretch_pos < advance {
-                break;
-            }
-            stretch_pos -= advance;
+            cur_mlen = prev.mlen;
+            cur_off = prev.off;
+            cur_start -= llen as usize + cur_mlen as usize;
         }
 
         seq_list.reverse();
 
         for &(llen, mlen, off) in &seq_list {
-            if mlen == 0 {
-                pos = anchor + llen as usize;
-                continue;
-            }
-
             let lit_start = anchor;
             let lit_end = anchor + llen as usize;
             if !stats_only {
@@ -921,8 +980,10 @@ fn compress_optimal_generic_with_stats(
             opt_state.update_stats(llen, &src[lit_start..lit_end], off, mlen);
 
             anchor = lit_end + mlen as usize;
-            pos = anchor;
         }
+
+        // Preserve any trailing literals after the last match as pending `[anchor..pos]`.
+        pos = anchor + trailing_lits;
 
         opt_state.set_base_prices();
     }
@@ -938,5 +999,58 @@ fn compress_optimal_generic_with_stats(
         build_block(&src[start_pos..], sequences, literals, anchor - start_pos)
     } else {
         build_block(&src[start_pos..], sequences, literals, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use crate::decoding::FrameDecoder;
+    use crate::encoding::{CompressionLevel, compress_to_vec};
+
+    #[test]
+    fn btopt_btultra_l16_to_l22_roundtrip_regression() {
+        // Exercises both the optimal-parser backtracking literal-length /
+        // trailing-literal invariant (`mixed`) and unsorted DUBT chain sorting
+        // in `BinaryTree::insert_and_find_all` (`binary2` past ZSTD_OPT_NUM).
+        let mut s = 0xfeed_faceu32;
+        let mixed: Vec<u8> = (0..10_000)
+            .map(|i| {
+                if i % 2 == 0 {
+                    b'A' + (i % 26) as u8
+                } else {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (s >> 24) as u8
+                }
+            })
+            .collect();
+
+        let mut s2 = 0xdead_beefu32;
+        let binary2: Vec<u8> = (0..5_000)
+            .map(|_| {
+                s2 = s2.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if (s2 >> 24) & 1 == 0 { b'a' } else { b'b' }
+            })
+            .collect();
+
+        let mut dec = FrameDecoder::new();
+        for (name, data) in [("mixed", &mixed), ("binary2", &binary2)] {
+            for level in 16..=22 {
+                let compressed = compress_to_vec(data.as_slice(), CompressionLevel::Level(level));
+
+                let mut decoded = Vec::with_capacity(data.len() + 64);
+                dec.decode_all_to_vec(&compressed, &mut decoded)
+                    .unwrap_or_else(|e| panic!("zenzstd decode failed on {name} L{level}: {e:?}"));
+                assert_eq!(decoded, *data, "zenzstd mismatch on {name} L{level}");
+
+                #[cfg(feature = "std")]
+                {
+                    let c_decoded = zstd::stream::decode_all(compressed.as_slice())
+                        .unwrap_or_else(|e| panic!("C zstd decode failed on {name} L{level}: {e}"));
+                    assert_eq!(c_decoded, *data, "C zstd mismatch on {name} L{level}");
+                }
+            }
+        }
     }
 }

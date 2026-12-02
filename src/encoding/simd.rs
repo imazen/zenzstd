@@ -28,20 +28,57 @@
 /// `simd` feature, falls back to 8-byte scalar chunking.
 #[inline(always)]
 pub fn count_match(a: &[u8], b: &[u8]) -> usize {
-    #[cfg(feature = "simd")]
-    {
-        archmage::incant!(count_match(a, b), [v3, neon, wasm128, scalar])
+    let len = a.len().min(b.len());
+    // Fast inline 8-byte + 16-byte u64 XOR check handles ~95% of LZ match
+    // extensions in 4-6 cycles without any function-call or SIMD dispatch overhead.
+    if len >= 8 {
+        let a0 = u64::from_le_bytes(a[..8].try_into().unwrap());
+        let b0 = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let d0 = a0 ^ b0;
+        if d0 != 0 {
+            return (d0.trailing_zeros() >> 3) as usize;
+        }
+        if len >= 16 {
+            let a1 = u64::from_le_bytes(a[8..16].try_into().unwrap());
+            let b1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
+            let d1 = a1 ^ b1;
+            if d1 != 0 {
+                return 8 + (d1.trailing_zeros() >> 3) as usize;
+            }
+            if len >= 48 {
+                #[cfg(all(feature = "simd", not(target_arch = "aarch64")))]
+                {
+                    return 16
+                        + archmage::incant!(
+                            count_match(&a[16..len], &b[16..len]),
+                            [v3, neon, wasm128, scalar]
+                        );
+                }
+            }
+            return 16 + count_match_u64(&a[16..len], &b[16..len]);
+        }
+        return 8 + count_match_short(&a[8..len], &b[8..len]);
     }
-    #[cfg(not(feature = "simd"))]
-    {
-        count_match_u64(a, b)
+    count_match_short(&a[..len], &b[..len])
+}
+
+#[inline(always)]
+fn count_match_short(a: &[u8], b: &[u8]) -> usize {
+    let len = a.len().min(b.len());
+    let mut i = 0;
+    while i < len && a[i] == b[i] {
+        i += 1;
     }
+    i
 }
 
 /// Scalar fallback for `incant!` dispatch. The `_token` parameter is required
 /// by the `incant!` macro convention (the `_scalar` suffix variant receives a
 /// `ScalarToken` as the first argument).
-#[cfg(feature = "simd")]
+///
+/// Gated the same way the `incant!` above is: aarch64 never reaches the
+/// dispatcher, so compiling this there would be dead code.
+#[cfg(all(feature = "simd", not(target_arch = "aarch64")))]
 #[inline]
 fn count_match_scalar(_token: archmage::ScalarToken, a: &[u8], b: &[u8]) -> usize {
     count_match_u64(a, b)
@@ -49,11 +86,15 @@ fn count_match_scalar(_token: archmage::ScalarToken, a: &[u8], b: &[u8]) -> usiz
 
 /// Generic u8x16 count_match: 16-byte vector XOR + bitmask to find first differing byte.
 ///
-/// Works on all platforms with u8x16 support (NEON, WASM128, SSE2). Processes
-/// 16 bytes per iteration, falling back to the u64 loop for the 0-15 byte tail.
-/// Must be `#[inline(always)]` so it inlines into callers, inheriting their
-/// target_feature context.
-#[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "wasm32")))]
+/// Processes 16 bytes per iteration, falling back to the u64 loop for the 0-15
+/// byte tail. Must be `#[inline(always)]` so it inlines into callers,
+/// inheriting their target_feature context.
+///
+/// The algorithm is backend-generic (any `U8x16Backend`: NEON, WASM128, SSE2),
+/// but wasm32 is the only target that still routes here — aarch64 takes the u64
+/// path for the reasons measured in `count_match` above. To reinstate NEON,
+/// widen this `cfg` and add back the one-line `NeonToken` adapter that calls it.
+#[cfg(all(feature = "simd", target_arch = "wasm32"))]
 #[inline(always)]
 fn count_match_generic<T: magetypes::simd::backends::U8x16Backend>(
     token: T,
@@ -68,10 +109,10 @@ fn count_match_generic<T: magetypes::simd::backends::U8x16Backend>(
     while offset + 16 <= len {
         let chunk_a: &[u8; 16] = a[offset..offset + 16].try_into().unwrap();
         let chunk_b: &[u8; 16] = b[offset..offset + 16].try_into().unwrap();
-        let va = u8x16::load(token, chunk_a);
-        let vb = u8x16::load(token, chunk_b);
+        let va = u8x16::load_t(token, chunk_a);
+        let vb = u8x16::load_t(token, chunk_b);
         let diff = va ^ vb;
-        let zero = u8x16::zero(token);
+        let zero = u8x16::zero_t(token);
         let eq_mask = diff.simd_eq(zero);
         let mask = eq_mask.bitmask();
         if mask != 0xFFFF {
@@ -83,13 +124,6 @@ fn count_match_generic<T: magetypes::simd::backends::U8x16Backend>(
 
     // Tail: u64 path then byte-by-byte
     offset + count_match_u64(&a[offset..], &b[offset..])
-}
-
-/// NEON count_match: real u8x16 SIMD via generic implementation.
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
-#[inline]
-fn count_match_neon(token: archmage::NeonToken, a: &[u8], b: &[u8]) -> usize {
-    count_match_generic(token, a, b)
 }
 
 /// WASM128 count_match: real u8x16 SIMD via generic implementation.
@@ -142,7 +176,7 @@ fn count_match_u64(a: &[u8], b: &[u8]) -> usize {
 ///
 /// Falls back to the u64 loop for the remaining 0-31 byte tail.
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-#[inline]
+#[archmage::arcane]
 fn count_match_v3(token: archmage::X64V3Token, a: &[u8], b: &[u8]) -> usize {
     use magetypes::simd::generic::u8x32;
 
@@ -160,15 +194,15 @@ fn count_match_v3(token: archmage::X64V3Token, a: &[u8], b: &[u8]) -> usize {
         let chunk_a: &[u8; 32] = a[offset..offset + 32].try_into().unwrap();
         let chunk_b: &[u8; 32] = b[offset..offset + 32].try_into().unwrap();
 
-        let va = u8x32::load(token, chunk_a);
-        let vb = u8x32::load(token, chunk_b);
+        let va = u8x32::load_t(token, chunk_a);
+        let vb = u8x32::load_t(token, chunk_b);
 
         // XOR: matching bytes become 0x00, differing bytes become non-zero.
         let diff = va ^ vb;
 
         // Compare each lane against zero. simd_eq returns 0xFF for lanes that
         // are zero (matching bytes), 0x00 for non-zero (differing bytes).
-        let zero = u8x32::zero(token);
+        let zero = u8x32::zero_t(token);
         let eq_mask = diff.simd_eq(zero);
 
         // Extract high bit of each byte lane into a u32. Matching bytes
@@ -218,13 +252,12 @@ pub fn histogram(data: &[u8], counts: &mut [u32; 256]) {
     let mut c2 = [0u32; 256];
     let mut c3 = [0u32; 256];
 
-    let chunks = data.chunks_exact(4);
-    let remainder = chunks.remainder();
+    // `as_chunks::<4>()` hands back `&[u8; 4]` per chunk (no per-chunk
+    // `try_into`) plus the same 0-3 byte tail `chunks_exact(4).remainder()`
+    // produced. Fixed-size arrays keep the inner loop bounds-check free.
+    let (chunks, remainder) = data.as_chunks::<4>();
 
-    for chunk in chunks {
-        // Fixed-size indexing pattern: convert slice to array reference to
-        // eliminate bounds checks in the inner loop.
-        let b: &[u8; 4] = chunk.try_into().unwrap();
+    for b in chunks {
         c0[b[0] as usize] += 1;
         c1[b[1] as usize] += 1;
         c2[b[2] as usize] += 1;
@@ -238,6 +271,70 @@ pub fn histogram(data: &[u8], counts: &mut [u32; 256]) {
     // Merge the 4 sub-histograms into the output.
     for i in 0..256 {
         counts[i] = c0[i] + c1[i] + c2[i] + c3[i];
+    }
+}
+
+// ============================================================================
+// match_tags_16: 16-way SIMD tag comparison for row-based hash tables
+// ============================================================================
+
+/// Zero-overhead strategy trait for comparing a 16-byte row-hash tag array
+/// against a target tag byte, returning a 16-bit mask of matching lanes.
+///
+/// Dispatched ONCE per block via `archmage::incant!` so the inner match loop
+/// inlines `vpbroadcastb` + `vpcmpeqb` + `vpmovmskb` (or NEON / WASM128) with
+/// zero per-position dispatch or function-call overhead.
+pub(crate) trait TagMatcher: Copy {
+    fn match16(self, tags: &[u8; 16], tag: u8) -> u16;
+}
+
+/// Portable scalar / baseline-SSE2 fallback (auto-vectorizes to pcmpeqb+pmovmskb on x86_64).
+#[derive(Clone, Copy)]
+pub(crate) struct ScalarTagMatcher;
+
+impl TagMatcher for ScalarTagMatcher {
+    #[inline(always)]
+    fn match16(self, tags: &[u8; 16], tag: u8) -> u16 {
+        let mut mask = 0u16;
+        let mut i = 0;
+        while i < 16 {
+            mask |= u16::from(tags[i] == tag) << i;
+            i += 1;
+        }
+        mask
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+impl TagMatcher for archmage::X64V3Token {
+    #[inline(always)]
+    fn match16(self, tags: &[u8; 16], tag: u8) -> u16 {
+        use magetypes::simd::generic::u8x16;
+        let v = u8x16::load_t(self, tags);
+        let t = u8x16::splat_t(self, tag);
+        v.simd_eq(t).bitmask() as u16
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+impl TagMatcher for archmage::NeonToken {
+    #[inline(always)]
+    fn match16(self, tags: &[u8; 16], tag: u8) -> u16 {
+        use magetypes::simd::generic::u8x16;
+        let v = u8x16::load_t(self, tags);
+        let t = u8x16::splat_t(self, tag);
+        v.simd_eq(t).bitmask() as u16
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "wasm32"))]
+impl TagMatcher for archmage::Wasm128Token {
+    #[inline(always)]
+    fn match16(self, tags: &[u8; 16], tag: u8) -> u16 {
+        use magetypes::simd::generic::u8x16;
+        let v = u8x16::load_t(self, tags);
+        let t = u8x16::splat_t(self, tag);
+        v.simd_eq(t).bitmask() as u16
     }
 }
 

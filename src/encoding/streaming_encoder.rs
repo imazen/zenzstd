@@ -1,7 +1,7 @@
 //! Streaming encoder that wraps a writer and implements `std::io::Write`.
 //!
 //! Feed data via `write()` and compressed output is written to the inner writer.
-//! Call `finish()` to flush the final block and write the frame footer (checksum).
+//! Call `finish()` to flush the final block and optional frame checksum footer.
 
 use std::io;
 
@@ -9,14 +9,13 @@ use alloc::vec::Vec;
 use core::convert::TryInto;
 
 use super::block_header::BlockHeader;
-use super::frame_compressor::{CompressState, FseTables};
+use super::compress_params::encoder_params_for_level;
+use super::frame_compressor::{CompressState, FseTables, header_window_size};
 use super::frame_header::FrameHeader;
 use super::levels::*;
 use super::match_generator::MatchGeneratorDriver;
 use super::zstd_match::MatchState;
 use super::{CompressionLevel, EncoderDictionary, Matcher};
-
-#[cfg(feature = "hash")]
 use crate::xxhash64::XxHash64;
 
 /// Default block size: 128 KiB (the zstd maximum).
@@ -27,8 +26,9 @@ const DEFAULT_BLOCK_SIZE: usize = 128 * 1024;
 /// Feed data via [`write()`](std::io::Write::write), and compressed output
 /// is written to the inner writer as full blocks become available.
 /// Call [`finish()`](StreamingEncoder::finish) to flush the remaining data
-/// as the last block and write the frame footer (checksum when `hash` feature
-/// is enabled).
+/// as the last block and write the optional content checksum footer (enabled
+/// via [`with_content_checksum`](StreamingEncoder::with_content_checksum) or
+/// [`set_content_checksum`](StreamingEncoder::set_content_checksum)).
 ///
 /// # Example
 /// ```rust
@@ -49,7 +49,7 @@ pub struct StreamingEncoder<W: io::Write> {
     block_size: usize,
     header_written: bool,
     finished: bool,
-    #[cfg(feature = "hash")]
+    content_checksum: bool,
     hasher: XxHash64,
     state: CompressState<MatchGeneratorDriver>,
     is_first_block: bool,
@@ -68,12 +68,15 @@ impl<W: io::Write> StreamingEncoder<W> {
             block_size: DEFAULT_BLOCK_SIZE,
             header_written: false,
             finished: false,
-            #[cfg(feature = "hash")]
+            content_checksum: false,
             hasher: XxHash64::with_seed(0),
             state: CompressState {
                 matcher: MatchGeneratorDriver::new(DEFAULT_BLOCK_SIZE, 1),
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
+                block_scratch: Vec::new(),
+                lit_buf: Vec::new(),
+                seq_buf: Vec::new(),
             },
             is_first_block: true,
             match_state: None,
@@ -87,22 +90,71 @@ impl<W: io::Write> StreamingEncoder<W> {
         enc
     }
 
+    /// Enable or disable the RFC 8878 32-bit XXH64 content checksum footer
+    /// (defaults to `false`, matching reference `libzstd`).
+    ///
+    /// # Panics
+    /// Panics if called after the frame header has already been written.
+    pub fn with_content_checksum(mut self, enable: bool) -> Self {
+        self.set_content_checksum(enable);
+        self
+    }
+
+    /// Enable or disable the RFC 8878 32-bit XXH64 content checksum footer
+    /// before any compressed data is written (defaults to `false`).
+    ///
+    /// # Panics
+    /// Panics if called after the frame header has already been written.
+    pub fn set_content_checksum(&mut self, enable: bool) {
+        assert!(
+            !self.header_written,
+            "cannot change content_checksum after frame header has been written"
+        );
+        self.content_checksum = enable;
+    }
+
+    /// Returns whether this frame includes an RFC 8878 32-bit XXH64 content
+    /// checksum footer.
+    #[inline]
+    pub fn content_checksum(&self) -> bool {
+        self.content_checksum
+    }
+
+    fn effective_level(&self) -> CompressionLevel {
+        if self.dictionary.is_some() && matches!(self.level, CompressionLevel::Fastest) {
+            CompressionLevel::Level(1)
+        } else {
+            self.level
+        }
+    }
+
     /// Write the frame header to the inner writer. Called lazily on first write.
     fn write_header(&mut self) -> io::Result<()> {
         if self.header_written {
             return Ok(());
         }
-        self.state.matcher.reset(self.level);
-        self.state.last_huff_table = None;
+        let effective_level = self.effective_level();
+        self.state.matcher.reset(effective_level);
+        if let Some(dict) = self.dictionary.as_ref() {
+            self.state.last_huff_table = dict.huff_table.clone();
+            self.state.fse_tables.ll_previous = dict.fse_ll.clone();
+            self.state.fse_tables.ml_previous = dict.fse_ml.clone();
+            self.state.fse_tables.of_previous = dict.fse_of.clone();
+        } else {
+            self.state.last_huff_table = None;
+            self.state.fse_tables.ll_previous = None;
+            self.state.fse_tables.ml_previous = None;
+            self.state.fse_tables.of_previous = None;
+        }
         self.match_state = None; // Reset cross-block state for new frame
 
         let dict_id = self.dictionary.as_ref().map(|d| d.id as u64);
         let header = FrameHeader {
             frame_content_size: None,
             single_segment: false,
-            content_checksum: cfg!(feature = "hash"),
+            content_checksum: self.content_checksum,
             dictionary_id: dict_id,
-            window_size: Some(self.state.matcher.window_size()),
+            window_size: Some(header_window_size(effective_level, &self.state.matcher)),
         };
 
         let mut header_bytes = Vec::with_capacity(16);
@@ -134,12 +186,14 @@ impl<W: io::Write> StreamingEncoder<W> {
             return Ok(());
         }
 
-        #[cfg(feature = "hash")]
-        self.hasher.write(&data);
+        if self.content_checksum {
+            self.hasher.write(&data);
+        }
 
         let mut output = Vec::with_capacity(data.len() + 128);
 
-        match self.level {
+        let effective_level = self.effective_level();
+        match effective_level {
             CompressionLevel::Uncompressed => {
                 let header = BlockHeader {
                     last_block,
@@ -156,10 +210,12 @@ impl<W: io::Write> StreamingEncoder<W> {
             | CompressionLevel::Better
             | CompressionLevel::Best
             | CompressionLevel::Level(_) => {
-                let level_num = self.level.to_level();
+                let level_num = effective_level.to_level();
 
-                // Lazily create cross-block match state
-                let params = crate::encoding::compress_params::params_for_level(level_num, None);
+                // Lazily create cross-block match state. Same call as
+                // `header_window_size` makes, so the window this state retains
+                // is the window the frame header declared.
+                let params = encoder_params_for_level(level_num, None);
                 if self.match_state.is_none() {
                     self.match_state = Some(MatchState::new(&params));
                 }
@@ -211,7 +267,7 @@ impl<W: io::Write> StreamingEncoder<W> {
     }
 
     /// Finish the frame: compress any remaining buffered data as the last block,
-    /// write the content checksum (when `hash` feature is enabled), and return
+    /// write the optional content checksum footer (when enabled), and return
     /// the inner writer.
     ///
     /// This **must** be called to produce a valid zstd frame. Dropping the encoder
@@ -224,8 +280,7 @@ impl<W: io::Write> StreamingEncoder<W> {
         self.flush_block(true)?;
         self.finished = true;
 
-        #[cfg(feature = "hash")]
-        {
+        if self.content_checksum {
             let checksum = self.hasher.finish();
             let writer = self.inner.as_mut().unwrap();
             writer.write_all(&(checksum as u32).to_le_bytes())?;

@@ -1,14 +1,13 @@
 //! Utilities and interfaces for encoding an entire frame. Allows reusing resources
 
-#[cfg(feature = "hash")]
 use crate::xxhash64::XxHash64;
 use alloc::vec::Vec;
 use core::convert::TryInto;
 
 use super::{
     CompressionLevel, EncoderDictionary, Matcher, block_header::BlockHeader,
-    frame_header::FrameHeader, levels::*, match_generator::MatchGeneratorDriver,
-    zstd_match::MatchState,
+    compress_params::encoder_params_for_level, frame_header::FrameHeader, levels::*,
+    match_generator::MatchGeneratorDriver, zstd_match::MatchState,
 };
 use crate::fse::fse_encoder::{FSETable, default_ll_table, default_ml_table, default_of_table};
 
@@ -42,7 +41,9 @@ pub struct FrameCompressor<R: Read, W: Write, M: Matcher> {
     /// Cross-block match state for levels >= 3 (zstd match finder).
     /// Created lazily on the first block and reused across blocks within a frame.
     match_state: Option<MatchState>,
-    #[cfg(feature = "hash")]
+    /// Whether to append an RFC 8878 32-bit XXH64 content checksum footer
+    /// (defaults to `false`, matching reference `libzstd`).
+    content_checksum: bool,
     hasher: XxHash64,
 }
 
@@ -72,6 +73,44 @@ pub(crate) struct CompressState<M: Matcher> {
     pub(crate) matcher: M,
     pub(crate) last_huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
     pub(crate) fse_tables: FseTables,
+    /// Reusable per-block scratch buffer for encoded block payload (avoids a
+    /// 128 KiB Vec alloc/free on every block).
+    pub(crate) block_scratch: Vec<u8>,
+    /// Reusable per-block literals buffer for `MatchState::compress_block_into`.
+    pub(crate) lit_buf: Vec<u8>,
+    /// Reusable per-block sequences buffer for `MatchState::compress_block_into`.
+    pub(crate) seq_buf: Vec<super::zstd_match::SequenceOut>,
+}
+
+/// The `Window_Size` the frame header must declare for `level`.
+///
+/// A decoder sizes its history buffer from this number, so it has to be at
+/// least the largest back-reference distance the match finder that will
+/// *actually run* for `level` can emit. Getting it from the wrong match finder
+/// is issue #9: the header said 128 KiB for every level while `MatchState`
+/// reached up to 4 MiB back, and C zstd — which, unlike our own decoder, keeps
+/// exactly what it was told to keep — read the far offsets as garbage.
+///
+/// So this function must stay the *only* place either encoder computes the
+/// declared window, and each arm must ask the same source the corresponding
+/// match finder is bounded by:
+///
+/// * `Uncompressed` emits raw blocks and no back-references at all; the
+///   driver's window is an honest over-declaration.
+/// * `Fastest` matches through the [`Matcher`], so ask the matcher.
+/// * Every other level matches through [`MatchState`], whose search bounds
+///   `dist <= encoder_params_for_level(level, None).window_size()` and whose
+///   retained history is capped at the same value.
+pub(crate) fn header_window_size<M: Matcher>(level: CompressionLevel, matcher: &M) -> u64 {
+    match level {
+        CompressionLevel::Uncompressed | CompressionLevel::Fastest => matcher.window_size(),
+        CompressionLevel::Default
+        | CompressionLevel::Better
+        | CompressionLevel::Best
+        | CompressionLevel::Level(_) => {
+            encoder_params_for_level(level.to_level(), None).window_size() as u64
+        }
+    }
 }
 
 impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
@@ -86,9 +125,12 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 matcher: MatchGeneratorDriver::new(1024 * 128, 1),
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
+                block_scratch: Vec::new(),
+                lit_buf: Vec::new(),
+                seq_buf: Vec::new(),
             },
             match_state: None,
-            #[cfg(feature = "hash")]
+            content_checksum: false,
             hasher: XxHash64::with_seed(0),
         }
     }
@@ -105,10 +147,13 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 matcher,
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
+                block_scratch: Vec::new(),
+                lit_buf: Vec::new(),
+                seq_buf: Vec::new(),
             },
             match_state: None,
             compression_level,
-            #[cfg(feature = "hash")]
+            content_checksum: false,
             hasher: XxHash64::with_seed(0),
         }
     }
@@ -141,6 +186,19 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         self.dictionary.take()
     }
 
+    /// Enable or disable the RFC 8878 32-bit XXH64 content checksum footer
+    /// (defaults to `false`, matching reference `libzstd`).
+    pub fn set_content_checksum(&mut self, enable: bool) {
+        self.content_checksum = enable;
+    }
+
+    /// Returns whether frames compressed by this compressor include an RFC 8878
+    /// 32-bit XXH64 content checksum footer.
+    #[inline]
+    pub fn content_checksum(&self) -> bool {
+        self.content_checksum
+    }
+
     /// Compress the uncompressed data from the provided source as one Zstd frame and write it to the provided drain
     ///
     /// This will repeatedly call [Read::read] on the source to fill up blocks until the source returns 0 on the read call.
@@ -151,10 +209,19 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     pub fn compress(&mut self) {
         // Clearing buffers to allow re-using of the compressor
         self.state.matcher.reset(self.compression_level);
-        self.state.last_huff_table = None;
+        if let Some(dict) = self.dictionary.as_ref() {
+            self.state.last_huff_table = dict.huff_table.clone();
+            self.state.fse_tables.ll_previous = dict.fse_ll.clone();
+            self.state.fse_tables.ml_previous = dict.fse_ml.clone();
+            self.state.fse_tables.of_previous = dict.fse_of.clone();
+        } else {
+            self.state.last_huff_table = None;
+            self.state.fse_tables.ll_previous = None;
+            self.state.fse_tables.ml_previous = None;
+            self.state.fse_tables.of_previous = None;
+        }
         self.match_state = None; // Reset cross-block state for new frame
-        #[cfg(feature = "hash")]
-        {
+        if self.content_checksum {
             self.hasher = XxHash64::with_seed(0);
         }
         let source = self.uncompressed_data.as_mut().unwrap();
@@ -162,20 +229,43 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         let output: &mut Vec<u8> = &mut Vec::with_capacity(1024 * 130);
 
         let dict_id = self.dictionary.as_ref().map(|d| d.id as u64);
+        // When a dictionary is set, route `Fastest` through Level 1 so the
+        // dictionary history and trained entropy tables are actually used.
+        let effective_level = if self.dictionary.is_some()
+            && matches!(self.compression_level, CompressionLevel::Fastest)
+        {
+            CompressionLevel::Level(1)
+        } else {
+            self.compression_level
+        };
 
         let header = FrameHeader {
             frame_content_size: None,
             single_segment: false,
-            content_checksum: cfg!(feature = "hash"),
+            content_checksum: self.content_checksum,
             dictionary_id: dict_id,
-            window_size: Some(self.state.matcher.window_size()),
+            window_size: Some(header_window_size(effective_level, &self.state.matcher)),
         };
         header.serialize(output);
 
         let mut is_first_block = true;
+        // Reusable 128 KiB read buffer for non-Fastest levels (avoids allocating
+        // and zero-filling a fresh 128 KiB Vec from `matcher.get_next_space()` on
+        // every block only to drop it immediately afterward).
+        let use_legacy_matcher = matches!(effective_level, CompressionLevel::Fastest);
+        let mut reusable_block: Vec<u8> = if use_legacy_matcher {
+            Vec::new()
+        } else {
+            alloc::vec![0u8; 1024 * 128]
+        };
 
         loop {
-            let mut uncompressed_data = self.state.matcher.get_next_space();
+            let mut uncompressed_data = if use_legacy_matcher {
+                self.state.matcher.get_next_space()
+            } else {
+                reusable_block.resize(1024 * 128, 0);
+                core::mem::take(&mut reusable_block)
+            };
             let mut read_bytes = 0;
             let last_block;
             'read_loop: loop {
@@ -190,9 +280,10 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     break 'read_loop;
                 }
             }
-            uncompressed_data.resize(read_bytes, 0);
-            #[cfg(feature = "hash")]
-            self.hasher.write(&uncompressed_data);
+            uncompressed_data.truncate(read_bytes);
+            if self.content_checksum {
+                self.hasher.write(&uncompressed_data);
+            }
             if uncompressed_data.is_empty() {
                 let header = BlockHeader {
                     last_block: true,
@@ -208,7 +299,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             let dict_content = self.dictionary.as_ref().map(|d| d.content.as_slice());
             let dict_rep = self.dictionary.as_ref().map(|d| d.offset_hist);
 
-            match self.compression_level {
+            match effective_level {
                 CompressionLevel::Uncompressed => {
                     let header = BlockHeader {
                         last_block,
@@ -217,6 +308,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     };
                     header.serialize(output);
                     output.extend_from_slice(&uncompressed_data);
+                    reusable_block = uncompressed_data;
                 }
                 CompressionLevel::Fastest => {
                     compress_fastest(&mut self.state, last_block, uncompressed_data, output)
@@ -225,12 +317,16 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 | CompressionLevel::Better
                 | CompressionLevel::Best
                 | CompressionLevel::Level(_) => {
-                    let level = self.compression_level.to_level();
+                    let level = effective_level.to_level();
 
                     // Lazily create the cross-block match state on the first
                     // zstd-level block. This persists across all blocks in
                     // the frame, allowing cross-block match references.
-                    let params = crate::encoding::compress_params::params_for_level(level, None);
+                    //
+                    // `encoder_params_for_level`, with the same arguments
+                    // `header_window_size` used above — that is what keeps the
+                    // declared window equal to the reachable one.
+                    let params = encoder_params_for_level(level, None);
                     if self.match_state.is_none() {
                         self.match_state = Some(MatchState::new(&params));
                     }
@@ -275,8 +371,8 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                         );
                     }
 
-                    // MatchState handles cross-block state. Don't feed the old Matcher.
-                    drop(uncompressed_data);
+                    // Recycle the block buffer for the next iteration (zero alloc).
+                    reusable_block = uncompressed_data;
                 }
             }
             is_first_block = false;
@@ -287,12 +383,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             }
         }
 
-        // If the `hash` feature is enabled, then `content_checksum` is set to true in the header
-        // and a 32 bit hash is written at the end of the data.
-        #[cfg(feature = "hash")]
-        {
-            // Because we only have the data as a reader, we need to read all of it to calculate the checksum
-            // Possible TODO: create a wrapper around self.uncompressed data that hashes the data as it's read?
+        // If content checksums are enabled, write the low 32 bits of XXH64 at
+        // the end of the frame (RFC 8878 Section 3.1.2).
+        if self.content_checksum {
             let content_checksum = self.hasher.finish();
             drain
                 .write_all(&(content_checksum as u32).to_le_bytes())

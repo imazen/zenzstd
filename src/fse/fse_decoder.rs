@@ -184,73 +184,80 @@ impl FSETable {
             });
         }
 
-        self.decode.clear();
-
-        let table_size = 1 << self.accuracy_log;
+        let table_size = 1usize << self.accuracy_log;
         if self.decode.len() < table_size {
-            self.decode.reserve(table_size - self.decode.len());
+            self.decode.resize(
+                table_size,
+                Entry {
+                    base_line: 0,
+                    num_bits: 0,
+                    symbol: 0,
+                },
+            );
+        } else {
+            self.decode.truncate(table_size);
         }
-        //fill with dummy entries
-        self.decode.resize(
-            table_size,
-            Entry {
-                base_line: 0,
-                num_bits: 0,
-                symbol: 0,
-            },
-        );
 
-        let mut negative_idx = table_size; //will point to the highest index with is already occupied by a negative-probability-symbol
+        let decode = &mut self.decode[..table_size];
+        let mut negative_idx = table_size;
+        let acc_log = self.accuracy_log;
 
-        //first scan for all -1 probabilities and place them at the top of the table
-        for symbol in 0..self.symbol_probabilities.len() {
-            if self.symbol_probabilities[symbol] == -1 {
+        // First scan for all -1 probabilities and place them at the top of the table.
+        for (symbol, &prob) in self.symbol_probabilities.iter().enumerate() {
+            if prob == -1 {
                 negative_idx -= 1;
-                let entry = &mut self.decode[negative_idx];
-                entry.symbol = symbol as u8;
-                entry.base_line = 0;
-                entry.num_bits = self.accuracy_log;
+                decode[negative_idx] = Entry {
+                    symbol: symbol as u8,
+                    base_line: 0,
+                    num_bits: acc_log,
+                };
             }
         }
 
-        //then place in a semi-random order all of the other symbols
-        let mut position = 0;
-        for idx in 0..self.symbol_probabilities.len() {
-            let symbol = idx as u8;
-            if self.symbol_probabilities[idx] <= 0 {
-                continue;
+        // Spread all positive-probability symbols across the table.
+        let step = (table_size >> 1) + (table_size >> 3) + 3;
+        let mask = table_size - 1;
+        let mut position = 0usize;
+        let mut symbol_next = [0u32; 256];
+
+        if negative_idx == table_size {
+            for (idx, &prob) in self.symbol_probabilities.iter().enumerate() {
+                if prob <= 0 {
+                    continue;
+                }
+                symbol_next[idx] = prob as u32;
+                let symbol = idx as u8;
+                for _ in 0..prob {
+                    decode[position].symbol = symbol;
+                    position = (position + step) & mask;
+                }
             }
-
-            //for each probability point the symbol gets on slot
-            let prob = self.symbol_probabilities[idx];
-            for _ in 0..prob {
-                let entry = &mut self.decode[position];
-                entry.symbol = symbol;
-
-                position = next_position(position, table_size);
-                while position >= negative_idx {
-                    position = next_position(position, table_size);
-                    //everything above negative_idx is already taken
+        } else {
+            for (idx, &prob) in self.symbol_probabilities.iter().enumerate() {
+                if prob <= 0 {
+                    continue;
+                }
+                symbol_next[idx] = prob as u32;
+                let symbol = idx as u8;
+                for _ in 0..prob {
+                    decode[position].symbol = symbol;
+                    position = (position + step) & mask;
+                    while position >= negative_idx {
+                        position = (position + step) & mask;
+                    }
                 }
             }
         }
 
-        // baselines and num_bits can only be calculated when all symbols have been spread
-        self.symbol_counter.clear();
-        self.symbol_counter
-            .resize(self.symbol_probabilities.len(), 0);
-        for idx in 0..negative_idx {
-            let entry = &mut self.decode[idx];
-            let symbol = entry.symbol;
-            let prob = self.symbol_probabilities[symbol as usize];
-
-            let symbol_count = self.symbol_counter[symbol as usize];
-            let (bl, nb) = calc_baseline_and_numbits(table_size as u32, prob as u32, symbol_count);
-
-            //println!("symbol: {:2}, table: {}, prob: {:3}, count: {:3}, bl: {:3}, nb: {:2}", symbol, table_size, prob, symbol_count, bl, nb);
-
-            assert!(nb <= self.accuracy_log);
-            self.symbol_counter[symbol as usize] += 1;
+        // Compute baselines and num_bits for all non-negative slots.
+        let table_size_u32 = table_size as u32;
+        for entry in &mut decode[..negative_idx] {
+            let symbol = entry.symbol as usize;
+            let next_state = symbol_next[symbol];
+            symbol_next[symbol] = next_state + 1;
+            let high_bit = (u32::BITS - 1) - next_state.leading_zeros();
+            let nb = acc_log - high_bit as u8;
+            let bl = (next_state << nb) - table_size_u32;
 
             entry.base_line = bl;
             entry.num_bits = nb;
@@ -367,15 +374,6 @@ fn highest_bit_set(x: u32) -> u32 {
     u32::BITS - x.leading_zeros()
 }
 
-//utility functions for building the decoding table from probabilities
-/// Calculate the position of the next entry of the table given the current
-/// position and size of the table.
-fn next_position(mut p: usize, table_size: usize) -> usize {
-    p += (table_size >> 1) + (table_size >> 3) + 3;
-    p &= table_size - 1;
-    p
-}
-
 /// A pre-resolved FSE table entry for sequence decoding that eliminates
 /// the separate LL_CODE_TABLE / ML_CODE_TABLE lookups.
 ///
@@ -403,6 +401,7 @@ pub struct SeqEntry {
 /// second lookup through LL_CODE_TABLE or ML_CODE_TABLE.
 ///
 /// The table mask is precomputed to avoid a length load on every state update.
+#[allow(dead_code)]
 pub struct SeqFSEDecoder<'table> {
     pub state: usize,
     table: &'table [SeqEntry],
@@ -410,6 +409,7 @@ pub struct SeqFSEDecoder<'table> {
     mask: usize,
 }
 
+#[allow(dead_code)]
 impl<'t> SeqFSEDecoder<'t> {
     #[inline(always)]
     pub fn new(table: &'t [SeqEntry]) -> SeqFSEDecoder<'t> {
@@ -456,73 +456,94 @@ impl<'t> SeqFSEDecoder<'t> {
     }
 }
 
+/// Populate `dst` in-place with pre-resolved SeqEntry values from `fse_table`
+/// and `code_table`, reusing `dst`'s existing allocation.
+pub(crate) fn build_seq_table_into(
+    dst: &mut alloc::vec::Vec<SeqEntry>,
+    fse_table: &FSETable,
+    code_table: &[(u32, u8)],
+) {
+    let active_len = fse_table.decode.len();
+    let cap = active_len.max(512);
+    if dst.len() < cap {
+        dst.resize(
+            cap,
+            SeqEntry {
+                base_value: 0,
+                extra_bits: 0,
+                next_state: 0,
+                state_bits: 0,
+            },
+        );
+    }
+    let out = &mut dst[..active_len];
+    for (slot, entry) in out.iter_mut().zip(&fse_table.decode) {
+        let (base_value, extra_bits) = if (entry.symbol as usize) < code_table.len() {
+            code_table[entry.symbol as usize]
+        } else {
+            (0, 0)
+        };
+        *slot = SeqEntry {
+            base_value,
+            extra_bits,
+            next_state: entry.base_line as u16,
+            state_bits: entry.num_bits,
+        };
+    }
+}
+
 /// Build a pre-resolved SeqEntry table from an FSE decode table and a
 /// code-to-(baseValue, extraBits) mapping.
 ///
 /// `code_table` maps symbol code -> (base_value, extra_bits).
 /// For LL this is LL_CODE_TABLE, for ML this is ML_CODE_TABLE.
 /// For OF, base_value = (1 << code) and extra_bits = code.
+#[allow(dead_code)]
 pub fn build_seq_table(
     fse_table: &FSETable,
     code_table: &[(u32, u8)],
 ) -> alloc::vec::Vec<SeqEntry> {
-    let mut seq = alloc::vec::Vec::with_capacity(fse_table.decode.len());
-    for entry in &fse_table.decode {
-        let (base_value, extra_bits) = if (entry.symbol as usize) < code_table.len() {
-            code_table[entry.symbol as usize]
-        } else {
-            (0, 0)
-        };
-        seq.push(SeqEntry {
-            base_value,
-            extra_bits,
+    let mut seq = alloc::vec::Vec::new();
+    build_seq_table_into(&mut seq, fse_table, code_table);
+    seq
+}
+
+/// Populate `dst` in-place with pre-resolved offset SeqEntry values,
+/// reusing `dst`'s existing allocation.
+pub(crate) fn build_seq_table_offset_into(
+    dst: &mut alloc::vec::Vec<SeqEntry>,
+    fse_table: &FSETable,
+) {
+    let active_len = fse_table.decode.len();
+    let cap = active_len.max(256);
+    if dst.len() < cap {
+        dst.resize(
+            cap,
+            SeqEntry {
+                base_value: 1,
+                extra_bits: 0,
+                next_state: 0,
+                state_bits: 0,
+            },
+        );
+    }
+    let out = &mut dst[..active_len];
+    for (slot, entry) in out.iter_mut().zip(&fse_table.decode) {
+        let code = entry.symbol;
+        *slot = SeqEntry {
+            base_value: 1u32.wrapping_shl(u32::from(code)),
+            extra_bits: code,
             next_state: entry.base_line as u16,
             state_bits: entry.num_bits,
-        });
+        };
     }
-    seq
 }
 
 /// Build a pre-resolved SeqEntry table for offset codes.
 /// Offset codes have base_value = (1 << code) and extra_bits = code.
+#[allow(dead_code)]
 pub fn build_seq_table_offset(fse_table: &FSETable) -> alloc::vec::Vec<SeqEntry> {
-    let mut seq = alloc::vec::Vec::with_capacity(fse_table.decode.len());
-    for entry in &fse_table.decode {
-        let code = entry.symbol;
-        seq.push(SeqEntry {
-            base_value: 1u32 << code,
-            extra_bits: code,
-            next_state: entry.base_line as u16,
-            state_bits: entry.num_bits,
-        });
-    }
+    let mut seq = alloc::vec::Vec::new();
+    build_seq_table_offset_into(&mut seq, fse_table);
     seq
-}
-
-fn calc_baseline_and_numbits(
-    num_states_total: u32,
-    num_states_symbol: u32,
-    state_number: u32,
-) -> (u32, u8) {
-    if num_states_symbol == 0 {
-        return (0, 0);
-    }
-    let num_state_slices = if 1 << (highest_bit_set(num_states_symbol) - 1) == num_states_symbol {
-        num_states_symbol
-    } else {
-        1 << (highest_bit_set(num_states_symbol))
-    }; //always power of two
-
-    let num_double_width_state_slices = num_state_slices - num_states_symbol; //leftovers to the power of two need to be distributed
-    let num_single_width_state_slices = num_states_symbol - num_double_width_state_slices; //these will not receive a double width slice of states
-    let slice_width = num_states_total / num_state_slices; //size of a single width slice of states
-    let num_bits = highest_bit_set(slice_width) - 1; //number of bits needed to read for one slice
-
-    if state_number < num_double_width_state_slices {
-        let baseline = num_single_width_state_slices * slice_width + state_number * slice_width * 2;
-        (baseline, num_bits as u8 + 1)
-    } else {
-        let index_shifted = state_number - num_double_width_state_slices;
-        ((index_shifted * slice_width), num_bits as u8)
-    }
 }
