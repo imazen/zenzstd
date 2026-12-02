@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 /// either 1, 2, 4, or 8 bytes. A value of 0 will still return one byte.
 ///
 /// Used for variable length fields like `Dictionary_ID` or `Frame_Content_Size`.
+#[allow(dead_code)]
 pub fn find_min_size(val: u64) -> usize {
     if val == 0 {
         return 1;
@@ -24,6 +25,7 @@ pub fn find_min_size(val: u64) -> usize {
 /// Returned vector will be 1, 2, 4, or 8 bytes in length. Zero is represented as 1 byte.
 ///
 /// Operates in **little-endian**.
+#[allow(dead_code)]
 pub fn minify_val(val: u64) -> Vec<u8> {
     let new_size = find_min_size(val);
     val.to_le_bytes()[0..new_size].to_vec()

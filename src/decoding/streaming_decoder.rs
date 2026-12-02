@@ -57,6 +57,8 @@ pub struct StreamingDecoder<READ: Read, DEC: BorrowMut<FrameDecoder>> {
     max_output_size: Option<usize>,
     /// Running total of bytes successfully emitted from [`Read::read`].
     bytes_emitted: u64,
+    /// Set once the trailing 32-bit XXH64 content checksum has been verified at EOF.
+    checksum_verified: bool,
 }
 
 /// Default decompression-output cap used by [`crate::stream::decode_all`] and
@@ -77,6 +79,7 @@ impl<READ: Read, DEC: BorrowMut<FrameDecoder>> StreamingDecoder<READ, DEC> {
             source,
             max_output_size: None,
             bytes_emitted: 0,
+            checksum_verified: false,
         })
     }
 }
@@ -92,6 +95,7 @@ impl<READ: Read> StreamingDecoder<READ, FrameDecoder> {
             source,
             max_output_size: None,
             bytes_emitted: 0,
+            checksum_verified: false,
         })
     }
 
@@ -108,6 +112,7 @@ impl<READ: Read> StreamingDecoder<READ, FrameDecoder> {
             source,
             max_output_size: None,
             bytes_emitted: 0,
+            checksum_verified: false,
         })
     }
 }
@@ -196,6 +201,23 @@ impl<READ: Read, DEC: BorrowMut<FrameDecoder>> Read for StreamingDecoder<READ, D
                     // truncating. If the decoder is done, it's a clean EOF.
                     let decoder = self.decoder.borrow_mut();
                     return if decoder.is_finished() && decoder.can_collect() == 0 {
+                        if !self.checksum_verified {
+                            self.checksum_verified = true;
+                            if let (Some(expected), Some(actual)) = (
+                                decoder.get_checksum_from_data(),
+                                decoder.get_calculated_checksum(),
+                            ) && expected != actual
+                            {
+                                let msg = "zenzstd: content checksum mismatch";
+                                #[cfg(feature = "std")]
+                                return Err(Error::new(std::io::ErrorKind::InvalidData, msg));
+                                #[cfg(not(feature = "std"))]
+                                return Err(Error::new(
+                                    ErrorKind::Other,
+                                    alloc::boxed::Box::new(msg),
+                                ));
+                            }
+                        }
                         Ok(0)
                     } else {
                         let msg = "zenzstd: decompressed output exceeded max_output_size";
@@ -216,6 +238,20 @@ impl<READ: Read, DEC: BorrowMut<FrameDecoder>> Read for StreamingDecoder<READ, D
 
         let decoder = self.decoder.borrow_mut();
         if decoder.is_finished() && decoder.can_collect() == 0 {
+            if !self.checksum_verified {
+                self.checksum_verified = true;
+                if let (Some(expected), Some(actual)) = (
+                    decoder.get_checksum_from_data(),
+                    decoder.get_calculated_checksum(),
+                ) && expected != actual
+                {
+                    let msg = "zenzstd: content checksum mismatch";
+                    #[cfg(feature = "std")]
+                    return Err(Error::new(std::io::ErrorKind::InvalidData, msg));
+                    #[cfg(not(feature = "std"))]
+                    return Err(Error::new(ErrorKind::Other, alloc::boxed::Box::new(msg)));
+                }
+            }
             //No more bytes can ever be decoded
             return Ok(0);
         }

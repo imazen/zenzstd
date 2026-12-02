@@ -3,6 +3,23 @@
 //! `zenzstd` is a `#![forbid(unsafe_code)]` fork of [`ruzstd`](https://crates.io/crates/ruzstd),
 //! extended with full compression support (levels 1-22), SIMD acceleration, and conformance testing.
 //!
+//! ## Quick start
+//! Reuse [`Compressor`] and [`Decompressor`] across payloads to amortize
+//! internal table allocations, or use the one-shot [`compress`] / [`decompress`]
+//! wrappers for isolated calls:
+//!
+//! ```
+//! use zenzstd::{CompressionLevel, Compressor, Decompressor, Unstoppable};
+//!
+//! let data = b"the quick brown fox jumps over the lazy dog, again and again";
+//! let mut comp = Compressor::new(CompressionLevel::Default);
+//! let compressed = comp.compress_to_vec(data, Unstoppable).unwrap();
+//!
+//! let mut dec = Decompressor::new().with_max_output_size(Some(64 * 1024));
+//! let restored = dec.decompress_to_vec(&compressed, Unstoppable).unwrap();
+//! assert_eq!(restored, data);
+//! ```
+//!
 //! ## Decompression
 //! The [decoding] module contains the code for decompression.
 //! Decompression can be achieved by using the [`decoding::StreamingDecoder`]
@@ -47,12 +64,65 @@ macro_rules! vprintln {
 
 mod bit_io;
 mod common;
+mod compressor;
 pub mod decoding;
+mod decompressor;
 pub mod dict;
 #[cfg(feature = "dict_builder")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dict_builder")))]
 pub mod dictionary;
 pub mod encoding;
+mod error;
+
+pub use compressor::Compressor;
+pub use decompressor::{ChecksumPolicy, DecompressOutcome, Decompressor};
+pub use encoding::CompressionLevel;
+pub use enough::{Stop, StopReason, Unstoppable};
+pub use error::{CompressError, DecompressError};
+
+/// Compress a whole buffer into a standalone Zstandard frame in one call.
+///
+/// Allocates a fresh [`Compressor`] per call; in hot loops or over many
+/// messages, reuse [`Compressor`] directly to avoid reallocating match-finder
+/// tables.
+///
+/// ```
+/// use zenzstd::CompressionLevel;
+///
+/// let data = b"the quick brown fox jumps over the lazy dog, again and again";
+/// let compressed = zenzstd::compress(data, CompressionLevel::Default);
+/// let restored = zenzstd::decompress(&compressed, 64 * 1024).unwrap();
+/// assert_eq!(restored, data);
+/// ```
+pub fn compress(data: &[u8], level: CompressionLevel) -> alloc::vec::Vec<u8> {
+    Compressor::new(level)
+        .compress_to_vec(data, Unstoppable)
+        .expect("Unstoppable compression into Vec cannot fail")
+}
+
+/// Decompress one or more concatenated Zstandard frames in one call, capping
+/// total output at `max_output_size` bytes.
+///
+/// Allocates a fresh [`Decompressor`] per call; in hot loops, reuse
+/// [`Decompressor`] directly. Verifies 32-bit XXH64 content checksums and
+/// declared `Frame_Content_Size`, and skips RFC 8878 skippable frames.
+///
+/// ```
+/// use zenzstd::CompressionLevel;
+///
+/// let data = b"the quick brown fox jumps over the lazy dog, again and again";
+/// let compressed = zenzstd::compress(data, CompressionLevel::Default);
+/// let restored = zenzstd::decompress(&compressed, 64 * 1024).unwrap();
+/// assert_eq!(restored, data);
+/// ```
+pub fn decompress(
+    data: &[u8],
+    max_output_size: usize,
+) -> Result<alloc::vec::Vec<u8>, DecompressError> {
+    Decompressor::new()
+        .with_max_output_size(Some(max_output_size))
+        .decompress_to_vec(data, Unstoppable)
+}
 
 /// Dev-only access to the match-length kernel, for `benches/kernel_tiers.rs`.
 ///

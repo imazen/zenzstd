@@ -1,7 +1,5 @@
 //! Utilities and representations for a frame header.
-use crate::bit_io::BitWriter;
 use crate::common::MAGIC_NUM;
-use crate::encoding::util::{find_min_size, minify_val};
 use alloc::vec::Vec;
 
 /// A header for a single Zstandard frame.
@@ -28,34 +26,58 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
+    /// Compute `(fcs_flag, fcs_byte_len)` per RFC 8878 §3.1.1.1.1.1.
+    #[inline]
+    fn fcs_encoding(&self) -> (u8, usize) {
+        match self.frame_content_size {
+            None => (0, 0),
+            Some(fcs) if fcs <= 255 && self.single_segment => (0, 1),
+            Some(fcs) if (256..=65_791).contains(&fcs) => (1, 2),
+            Some(fcs) if fcs <= u32::MAX as u64 => (2, 4),
+            Some(_) => (3, 8),
+        }
+    }
+
+    /// Compute `(dict_id_flag, dict_id_byte_len)` per RFC 8878 §3.1.1.1.1.6.
+    #[inline]
+    fn dict_id_encoding(&self) -> (u8, usize) {
+        match self.dictionary_id {
+            None => (0, 0),
+            Some(id) if id <= 0xFF => (1, 1),
+            Some(id) if id <= 0xFFFF => (2, 2),
+            Some(_) => (3, 4),
+        }
+    }
+
     /// Writes the serialized frame header into the provided buffer.
     ///
     /// The returned header *does include* a frame header descriptor.
     pub fn serialize(self, output: &mut Vec<u8>) {
         vprintln!("Serializing frame with header: {self:?}");
-        // https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#frame_header
         // Magic Number:
         output.extend_from_slice(&MAGIC_NUM.to_le_bytes());
 
         // `Frame_Header_Descriptor`:
         output.push(self.descriptor());
 
-        // `Window_Descriptor
-        // TODO: https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#window_descriptor
+        // `Window_Descriptor` (omitted when `single_segment` is set):
         if !self.single_segment {
             if let Some(window_size) = self.window_size {
-                let log = window_size.next_power_of_two().ilog2();
-                let exponent = if log > 10 { log - 10 } else { 1 } as u8;
+                let log = window_size.max(1024).next_power_of_two().ilog2();
+                let exponent = (log - 10) as u8;
                 output.push(exponent << 3);
             }
         }
 
         if let Some(id) = self.dictionary_id {
-            output.extend(minify_val(id));
+            let (_, dict_bytes) = self.dict_id_encoding();
+            output.extend_from_slice(&id.to_le_bytes()[..dict_bytes]);
         }
 
-        if let Some(frame_content_size) = self.frame_content_size {
-            output.extend(minify_val_fcs(frame_content_size));
+        if let Some(fcs) = self.frame_content_size {
+            let (_, fcs_bytes) = self.fcs_encoding();
+            let encoded = if fcs_bytes == 2 { fcs - 256 } else { fcs };
+            output.extend_from_slice(&encoded.to_le_bytes()[..fcs_bytes]);
         }
     }
 
@@ -63,104 +85,24 @@ impl FrameHeader {
     ///
     /// https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#frame_header_descriptor
     fn descriptor(&self) -> u8 {
-        let mut bw = BitWriter::new();
-        // A frame header starts with a frame header descriptor.
-        // It describes what other fields are present
-        // https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#frame_header_descriptor
-        // Writing the frame header descriptor:
-        // `Frame_Content_Size_flag`:
-        // The Frame_Content_Size_flag specifies if
-        // the Frame_Content_Size field is provided within the header.
-        // TODO: The Frame_Content_Size field isn't set at all, we should prefer to include it always.
-        // If the `Single_Segment_flag` is set and this value is zero,
-        // the size of the FCS field is 1 byte.
-        // Otherwise, the FCS field is omitted.
-        // | Value | Size of field (Bytes)
-        // | 0     | 0 or 1
-        // | 1     | 2
-        // | 2     | 4
-        // | 3     | 8
-
-        // `Dictionary_ID_flag`:
-        if let Some(id) = self.dictionary_id {
-            let flag_value: u8 = match find_min_size(id) {
-                0 => 0,
-                1 => 1,
-                2 => 2,
-                4 => 3,
-                _ => panic!(),
-            };
-            bw.write_bits(flag_value, 2);
-        } else {
-            // A `Dictionary_ID` was not provided
-            bw.write_bits(0u8, 2);
-        }
-
-        // `Content_Checksum_flag`:
-        if self.content_checksum {
-            bw.write_bits(1u8, 1);
-        } else {
-            bw.write_bits(0u8, 1);
-        }
-
-        // `Reserved_bit`:
-        // This value must be zero
-        bw.write_bits(0u8, 1);
-
-        // `Unused_bit`:
-        // An encoder compliant with this spec must set this bit to zero
-        bw.write_bits(0u8, 1);
-
-        // `Single_Segment_flag`:
-        // If this flag is set, data must be regenerated within a single continuous memory segment,
-        // and the `Frame_Content_Size` field must be present in the header.
-        // If this flag is not set, the `Window_Descriptor` field must be present in the frame header.
         if self.single_segment {
             assert!(
                 self.frame_content_size.is_some(),
                 "if the `single_segment` flag is set to true, then a frame content size must be provided"
             );
-            bw.write_bits(1u8, 1);
         } else {
             assert!(
                 self.window_size.is_some(),
                 "if the `single_segment` flag is set to false, then a window size must be provided"
             );
-            bw.write_bits(0u8, 1);
         }
 
-        if let Some(frame_content_size) = self.frame_content_size {
-            let field_size = find_min_size(frame_content_size);
-            let flag_value: u8 = match field_size {
-                1 => 0,
-                2 => 1,
-                4 => 2,
-                3 => 8,
-                _ => panic!(),
-            };
-
-            bw.write_bits(flag_value, 2);
-        } else {
-            // `Frame_Content_Size` was not provided
-            bw.write_bits(0u8, 2);
-        }
-
-        bw.dump()[0]
+        let (dict_flag, _) = self.dict_id_encoding();
+        let (fcs_flag, _) = self.fcs_encoding();
+        let checksum_bit = u8::from(self.content_checksum) << 2;
+        let single_seg_bit = u8::from(self.single_segment) << 5;
+        dict_flag | checksum_bit | single_seg_bit | (fcs_flag << 6)
     }
-}
-
-/// Identical to [`minify_val`], but it implements the following edge case:
-///
-/// > When FCS_Field_Size is 1, 4 or 8 bytes, the value is read directly. When FCS_Field_Size is 2, the offset of 256 is added.
-///
-/// https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#frame_content_size
-fn minify_val_fcs(val: u64) -> Vec<u8> {
-    let new_size = find_min_size(val);
-    let mut val = val;
-    if new_size == 2 {
-        val -= 256;
-    }
-    val.to_le_bytes()[0..new_size].to_vec()
 }
 
 #[cfg(test)]

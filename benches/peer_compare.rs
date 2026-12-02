@@ -3,7 +3,6 @@
 //!
 //! Run: `cargo bench --bench peer_compare --features simd`
 
-use std::io::Cursor;
 use zenbench::prelude::*;
 
 fn load_source_corpus() -> Vec<u8> {
@@ -77,10 +76,8 @@ fn peer_encode_benchmarks(suite: &mut Suite) {
         ("small_4k", small_4k.as_slice()),
     ] {
         for level in [1, 3, 7, 11, 15, 19] {
-            let zen = zenzstd::encoding::compress_to_vec(
-                Cursor::new(data),
-                zenzstd::encoding::CompressionLevel::Level(level),
-            );
+            let mut z_enc = zenzstd::Compressor::new(zenzstd::CompressionLevel::Level(level));
+            let zen = z_enc.compress_to_vec(data, zenzstd::Unstoppable).unwrap();
             let c = zstd::bulk::compress(data, level).unwrap();
             let mut m_enc = mzstd::Compressor::new(
                 mzstd::EncoderConfig::default().with_level(mzstd::Level::try_from(level).unwrap()),
@@ -107,15 +104,15 @@ fn peer_encode_benchmarks(suite: &mut Suite) {
             {
                 let data = data.clone();
                 g.bench("zenzstd", move |b| {
-                    let mut out = Vec::with_capacity(len + 1024);
+                    let mut comp =
+                        zenzstd::Compressor::new(zenzstd::CompressionLevel::Level(level));
+                    let mut out = Vec::with_capacity(zenzstd::Compressor::compress_bound(len));
                     b.iter(|| {
                         out.clear();
-                        zenzstd::encoding::compress(
-                            Cursor::new(data.as_slice()),
-                            &mut out,
-                            zenzstd::encoding::CompressionLevel::Level(level),
-                        );
-                        black_box(out.len())
+                        let n = comp
+                            .compress_into(data.as_slice(), &mut out, zenzstd::Unstoppable)
+                            .unwrap();
+                        black_box(n)
                     })
                 });
             }
@@ -158,15 +155,15 @@ fn peer_encode_benchmarks(suite: &mut Suite) {
             {
                 let data = data.clone();
                 g.bench("zenzstd", move |b| {
-                    let mut out = Vec::with_capacity(len + 256);
+                    let mut comp =
+                        zenzstd::Compressor::new(zenzstd::CompressionLevel::Level(level));
+                    let mut out = Vec::with_capacity(zenzstd::Compressor::compress_bound(len));
                     b.iter(|| {
                         out.clear();
-                        zenzstd::encoding::compress(
-                            Cursor::new(data.as_slice()),
-                            &mut out,
-                            zenzstd::encoding::CompressionLevel::Level(level),
-                        );
-                        black_box(out.len())
+                        let n = comp
+                            .compress_into(data.as_slice(), &mut out, zenzstd::Unstoppable)
+                            .unwrap();
+                        black_box(n)
                     })
                 });
             }
@@ -219,11 +216,11 @@ fn peer_decode_benchmarks(suite: &mut Suite) {
             {
                 let cc = compressed.clone();
                 g.bench("zenzstd", move |b| {
-                    let mut dec = zenzstd::decoding::FrameDecoder::new();
+                    let mut dec = zenzstd::Decompressor::new();
                     let mut dst = vec![0u8; raw_len];
                     b.iter(|| {
-                        let n = dec.decode_all(&cc, &mut dst).unwrap();
-                        black_box(n)
+                        let out = dec.decompress(&cc, &mut dst, zenzstd::Unstoppable).unwrap();
+                        black_box(out.output_written())
                     })
                 });
             }

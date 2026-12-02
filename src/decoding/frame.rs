@@ -147,6 +147,16 @@ impl FrameHeader {
     pub fn frame_content_size(&self) -> u64 {
         self.frame_content_size
     }
+
+    /// Returns `Some(size)` if the frame header explicitly carried a
+    /// `Frame_Content_Size` field, or `None` if it was omitted.
+    pub(crate) fn declared_content_size(&self) -> Option<u64> {
+        if self.descriptor.frame_content_size_bytes().ok()? == 0 {
+            None
+        } else {
+            Some(self.frame_content_size)
+        }
+    }
 }
 
 /// The first byte is called the `Frame Header Descriptor`, and it describes what other fields

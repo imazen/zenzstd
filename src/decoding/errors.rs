@@ -521,6 +521,15 @@ pub enum FrameDecoderError {
     /// The installed [`enough::Stop`] token reported cancellation
     /// (see [`FrameDecoder::set_stop`](crate::decoding::FrameDecoder::set_stop)).
     Cancelled(enough::StopReason),
+    /// The frame's actual decompressed byte count did not match the
+    /// `Frame_Content_Size` declared in its header (RFC 8878 §3.1.1.1.4).
+    ContentSizeMismatch {
+        /// Byte count declared in the frame header.
+        declared: u64,
+        /// Actual decoded byte count, if decoding ran to frame end; `None` if
+        /// a block overflowed `declared` before finishing.
+        actual: Option<u64>,
+    },
 }
 
 impl CoreError for FrameDecoderError {
@@ -600,6 +609,24 @@ impl core::fmt::Display for FrameDecoderError {
             }
             FrameDecoderError::Cancelled(reason) => {
                 write!(f, "Decoding cancelled: {reason}")
+            }
+            FrameDecoderError::ContentSizeMismatch {
+                declared,
+                actual: Some(actual),
+            } => {
+                write!(
+                    f,
+                    "Decoded frame size ({actual} bytes) does not match declared Frame_Content_Size ({declared} bytes)"
+                )
+            }
+            FrameDecoderError::ContentSizeMismatch {
+                declared,
+                actual: None,
+            } => {
+                write!(
+                    f,
+                    "Decoded frame exceeded declared Frame_Content_Size ({declared} bytes)"
+                )
             }
         }
     }

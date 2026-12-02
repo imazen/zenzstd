@@ -11,17 +11,21 @@
 #
 #   pub modules                                 1
 #   free functions                              1
-#   inherent methods                            7
-#   trait roster entries (type × trait)         7
+#   inherent methods                           11
+#   trait roster entries (type × trait)        11
 #
 # per-module pub lines:
-#   (root)                            1
+#   (root)                            5
 #   __bench_match                     1
 #   dict                              2
 #   encoding                          5
 
-## items (9 lines)
+## items (13 lines)
 
+pub fn ChecksumPolicy::assert_fields_are_eq(&self)
+pub fn CompressError::assert_fields_are_eq(&self)
+pub fn DecompressError::assert_fields_are_eq(&self)
+pub fn DecompressOutcome::assert_fields_are_eq(&self)
 pub fn __bench_match::count_match(&[u8], &[u8]) -> usize
 pub fn dict::DictTrainConfig::assert_fields_are_eq(&self)
 pub fn dict::DictTrainError::assert_fields_are_eq(&self)
@@ -32,8 +36,12 @@ pub fn encoding::compress_params::Strategy::assert_fields_are_eq(&self)
 pub fn encoding::zstd_match::SequenceOut::assert_fields_are_eq(&self)
 pub mod __bench_match
 
-## trait impls (7 types)
+## trait impls (11 types)
 
+ChecksumPolicy: TrivialClone
+CompressError: TrivialClone
+DecompressError: TrivialClone
+DecompressOutcome: TrivialClone
 encoding::CompressionLevel: TrivialClone
 encoding::compress_params::CompressionParams: TrivialClone
 encoding::compress_params::Strategy: TrivialClone

@@ -13,19 +13,19 @@
 #   pub types (struct/enum/trait/alias)        14
 #   pub consts/statics                          1
 #   free functions                              7
-#   inherent methods                           54
+#   inherent methods                           55
 #   struct fields                              38
 #   trait roster entries (type × trait)        17
 #   auto-trait-complete types                  14
 #
 # per-module pub lines:
-#   (root)                            3
+#   (root)                            4
 #   decoding                         54
 #   dictionary                        2
 #   fse                              41
 #   huff0                            21
 
-## items (117 lines)
+## items (118 lines)
 
 pub mod decoding::dictionary
 pub struct decoding::dictionary::Dictionary
@@ -144,6 +144,7 @@ pub fn huff0::HuffmanTable::new() -> huff0::HuffmanTable
 pub fn huff0::HuffmanTable::reinit_from(&mut self, &Self)
 pub fn huff0::HuffmanTable::reset(&mut self)
 pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new_with_dict(READ, decoding::dictionary::Dictionary) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
+pub fn Decompressor::add_dictionary(&mut self, decoding::dictionary::Dictionary) -> &mut Self
 
 ## trait impls (9 types)
 
@@ -161,7 +162,7 @@ huff0::huff0_encoder::HuffmanTable: Clone
 
 14 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 
-## removed by features (16 lines)
+## removed by features (17 lines)
 
 impl decoding::Dictionary
 pub fn decoding::Dictionary::content(&self) -> &[u8]
@@ -179,3 +180,4 @@ impl core::panic::unwind_safe::UnwindSafe for decoding::Dictionary
 pub fn decoding::FrameDecoder::add_dict(&mut self, decoding::Dictionary) -> core::result::Result<(), decoding::errors::FrameDecoderError>
 pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new_with_dict(READ, decoding::Dictionary) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
 pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new_with_dict(READ, decoding::Dictionary) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
+pub fn Decompressor::add_dictionary(&mut self, decoding::Dictionary) -> &mut Self
