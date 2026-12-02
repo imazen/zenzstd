@@ -350,20 +350,31 @@ fn new_rep(rep: &[u32; 3], off_base: u32, ll0: bool) -> [u32; 3] {
 // Hash3 table for 3-byte matches
 // ---------------------------------------------------------------------------
 
-struct Hash3Table {
+pub struct Hash3Table {
     table: Vec<u32>,
-    hash_log: u32,
+    pub hash_log: u32,
     next_to_update: usize,
 }
 
 impl Hash3Table {
-    fn new(window_log: u32) -> Self {
+    pub fn new(window_log: u32) -> Self {
         let hash_log = window_log.min(17);
         Self {
             table: vec![0; 1 << hash_log],
             hash_log,
             next_to_update: 0,
         }
+    }
+
+    /// Subtract `drop` from every stored position and `next_to_update`
+    /// (the table is hash-keyed, not position-keyed, so no alignment is
+    /// required on `drop`).
+    pub fn reduce(&mut self, drop: usize) {
+        let drop32 = drop.min(u32::MAX as usize) as u32;
+        for e in self.table.iter_mut() {
+            *e = e.saturating_sub(drop32);
+        }
+        self.next_to_update = self.next_to_update.saturating_sub(drop);
     }
 
     fn insert_and_find(&mut self, src: &[u8], pos: usize) -> u32 {
@@ -414,7 +425,7 @@ fn get_all_matches(
 
     // Update tree for skipped positions
     let min_match_u = min_match;
-    bt.update_tree(src, pos, min_match_u, search_depth, window_low);
+    bt.update_tree(src, pos, min_match_u);
 
     let remaining = src.len() - pos;
     if remaining < min_match {
@@ -534,6 +545,39 @@ pub fn compress_btopt_dict(
     compress_optimal_generic(combined, params, initial_rep, dict_len)
 }
 
+/// `compress_btopt_dict` over caller-owned persistent match tables.
+///
+/// `bt`/`hash3` are built against the same contiguous `combined` index space
+/// and are NOT cleared — when `combined` is the caller's frame-long history
+/// buffer, dict-region positions are already inserted and `next_to_update`
+/// cursors carry over between blocks.
+pub fn compress_btopt_dict_ext(
+    combined: &[u8],
+    dict_len: usize,
+    params: &CompressionParams,
+    initial_rep: &[u32; 3],
+    bt: &mut BinaryTree,
+    hash3_table: Option<&mut Hash3Table>,
+) -> CompressedBlock {
+    let opt_level: i32 = match params.strategy {
+        Strategy::BtUltra | Strategy::BtUltra2 => 2,
+        _ => 0,
+    };
+
+    let mut opt_state = OptState::new(opt_level);
+    opt_state.init_from_source(&combined[dict_len..]);
+    compress_optimal_core(
+        combined,
+        params,
+        initial_rep,
+        dict_len,
+        &mut opt_state,
+        false,
+        bt,
+        hash3_table,
+    )
+}
+
 fn compress_optimal_generic(
     src: &[u8],
     params: &CompressionParams,
@@ -558,16 +602,8 @@ fn compress_optimal_generic_with_stats(
     opt_state: &mut OptState,
     stats_only: bool,
 ) -> CompressedBlock {
-    let opt_level = opt_state.opt_level;
-
-    let min_match = if params.min_match == 3 { 3 } else { 4 };
-    let sufficient_len = (params.target_length as usize).min(ZSTD_OPT_NUM - 1);
-    let search_depth = params.search_depth();
-    let window_size = params.window_size();
-
     let mut bt = BinaryTree::new(params.hash_log, params.chain_log);
-    let mut rep = *initial_rep;
-
+    let min_match = if params.min_match == 3 { 3 } else { 4 };
     let mut hash3_table = if min_match == 3 {
         Some(Hash3Table::new(params.window_log))
     } else {
@@ -577,6 +613,38 @@ fn compress_optimal_generic_with_stats(
     if start_pos > 0 {
         prefill_binary_tree(&mut bt, src, start_pos, params);
     }
+
+    compress_optimal_core(
+        src,
+        params,
+        initial_rep,
+        start_pos,
+        opt_state,
+        stats_only,
+        &mut bt,
+        hash3_table.as_mut(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compress_optimal_core(
+    src: &[u8],
+    params: &CompressionParams,
+    initial_rep: &[u32; 3],
+    start_pos: usize,
+    opt_state: &mut OptState,
+    stats_only: bool,
+    bt: &mut BinaryTree,
+    mut hash3_table: Option<&mut Hash3Table>,
+) -> CompressedBlock {
+    let opt_level = opt_state.opt_level;
+
+    let min_match = if params.min_match == 3 { 3 } else { 4 };
+    let sufficient_len = (params.target_length as usize).min(ZSTD_OPT_NUM - 1);
+    let search_depth = params.search_depth();
+    let window_size = params.window_size();
+
+    let mut rep = *initial_rep;
 
     if stats_only {
         // First pass: stats are freshly initialized
@@ -599,7 +667,7 @@ fn compress_optimal_generic_with_stats(
         let ll0 = litlen == 0;
 
         get_all_matches(
-            &mut bt,
+            bt,
             src,
             pos,
             &rep,
@@ -608,7 +676,7 @@ fn compress_optimal_generic_with_stats(
             search_depth,
             window_size,
             sufficient_len,
-            hash3_table.as_mut(),
+            hash3_table.as_deref_mut(),
             &mut matches_buf,
         );
 
@@ -768,7 +836,7 @@ fn compress_optimal_generic_with_stats(
 
                 let cur_ll0 = opt[cur].litlen == 0;
                 get_all_matches(
-                    &mut bt,
+                    bt,
                     src,
                     inr,
                     &opt[cur].rep,
@@ -777,7 +845,7 @@ fn compress_optimal_generic_with_stats(
                     search_depth,
                     window_size,
                     sufficient_len,
-                    hash3_table.as_mut(),
+                    hash3_table.as_deref_mut(),
                     &mut matches_buf,
                 );
 
