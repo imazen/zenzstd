@@ -17,11 +17,719 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::compress_params::CompressionParams;
-use super::hash::{count_match, hash_ptr};
+use super::hash::{PRIME_5, PRIME_6, PRIME_7, count_match, hash_ptr};
 use super::match_state::{
     CompressedBlock, MatchCandidate, MatchFound, RepCodes, SequenceOut, build_block,
-    build_block_dict, insert_hash_chain_ext, prefill_hash_chain_ext, search_hash_chain_ext,
+    build_block_dict, emit_match_fast, insert_hash_chain_ext, prefill_hash_chain_ext,
+    search_hash_chain_ext,
 };
+use super::simd::{ScalarTagMatcher, TagMatcher};
+
+// ---------------------------------------------------------------------------
+// 16-way SIMD Row-Based Hash Table (levels 5-9: Greedy / Lazy / Lazy2)
+// ---------------------------------------------------------------------------
+
+/// Inline 4-byte little-endian load.
+#[inline(always)]
+fn read_u32_le(src: &[u8], pos: usize) -> u32 {
+    u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap())
+}
+
+/// Inline 8-byte little-endian load.
+#[inline(always)]
+fn read_u64_le(src: &[u8], pos: usize) -> u64 {
+    u64::from_le_bytes(src[pos..pos + 8].try_into().unwrap())
+}
+
+/// Compute `(row_index, tag_byte)` for a `RowHashTable` from an already-loaded `u64`.
+///
+/// The top `row_log` bits select the 16-entry row, and the next 7 bits (with MSB
+/// set to `1`, range `0x80..=0xFF`) form the SIMD comparison tag so empty `0x00`
+/// slots never produce false tag matches.
+#[inline(always)]
+fn row_hash_and_tag<const MML: u32>(val: u64, row_log: u32) -> (usize, u8) {
+    let full = match MML {
+        5 => (val << 24).wrapping_mul(PRIME_5),
+        6 => (val << 16).wrapping_mul(PRIME_6),
+        7 => (val << 8).wrapping_mul(PRIME_7),
+        // 4-byte key shifted into top 32 bits for full 64-bit avalanche into row + tag.
+        _ => (val << 32).wrapping_mul(PRIME_5),
+    };
+    let row = (full >> (64 - row_log)) as usize;
+    let tag = 0x80u8 | (((full >> (57 - row_log)) & 0x7F) as u8);
+    (row, tag)
+}
+
+/// 16-way SIMD row-based hash table for Greedy/Lazy/Lazy2 (`search_log <= 4`).
+///
+/// Each row stores 16 positions in a ring buffer (`entries`) alongside a packed
+/// 16-byte tag vector (`tags`). One SIMD compare checks all 16 slots at once,
+/// avoiding serial pointer-chasing and skipping ~99% of non-matching history loads.
+pub(crate) struct RowHashTable {
+    tags: Vec<[u8; 16]>,
+    entries: Vec<[u32; 16]>,
+    heads: Vec<u8>,
+    pub(crate) row_log: u32,
+    pub(crate) next_to_update: usize,
+}
+
+impl RowHashTable {
+    /// Compute row log (`log2` of row count) for the given compression parameters.
+    #[inline]
+    pub(crate) fn row_log_for_params(params: &CompressionParams) -> u32 {
+        params.hash_log.saturating_sub(4).clamp(6, 17)
+    }
+
+    pub(crate) fn new(row_log: u32) -> Self {
+        let num_rows = 1usize << row_log;
+        Self {
+            tags: vec![[0u8; 16]; num_rows],
+            entries: vec![[0u32; 16]; num_rows],
+            heads: vec![0u8; num_rows],
+            row_log,
+            next_to_update: 0,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.tags.fill([0u8; 16]);
+        self.entries.fill([0u32; 16]);
+        self.heads.fill(0);
+        self.next_to_update = 0;
+    }
+
+    /// Shift stored positions down by `drop` after history compaction; clear tags
+    /// for expired entries so they never trigger SIMD tag hits.
+    pub(crate) fn reduce(&mut self, drop: usize) {
+        let drop32 = drop.min(u32::MAX as usize) as u32;
+        for (row_entries, row_tags) in self.entries.iter_mut().zip(self.tags.iter_mut()) {
+            for s in 0..16 {
+                let e = row_entries[s];
+                if e <= drop32 {
+                    row_entries[s] = 0;
+                    row_tags[s] = 0;
+                } else {
+                    row_entries[s] = e - drop32;
+                }
+            }
+        }
+        self.next_to_update = self.next_to_update.saturating_sub(drop);
+    }
+
+    #[inline(always)]
+    fn insert_at<const MML: u32>(&mut self, src: &[u8], pos: usize) {
+        let v = read_u64_le(src, pos);
+        let (row, tag) = row_hash_and_tag::<MML>(v, self.row_log);
+        let row_idx = row & (self.heads.len() - 1);
+        let slot = self.heads[row_idx].wrapping_sub(1) & 15;
+        self.heads[row_idx] = slot;
+        self.tags[row_idx][slot as usize] = tag;
+        self.entries[row_idx][slot as usize] = pos as u32;
+    }
+
+    pub(crate) fn prefill_dict(&mut self, src: &[u8], dict_len: usize, min_match: u32) {
+        let end = dict_len.saturating_sub(7);
+        match min_match {
+            5 => {
+                for p in 1..end {
+                    self.insert_at::<5>(src, p);
+                }
+            }
+            6 => {
+                for p in 1..end {
+                    self.insert_at::<6>(src, p);
+                }
+            }
+            7.. => {
+                for p in 1..end {
+                    self.insert_at::<7>(src, p);
+                }
+            }
+            _ => {
+                for p in 1..end {
+                    self.insert_at::<4>(src, p);
+                }
+            }
+        }
+        self.next_to_update = dict_len;
+    }
+}
+
+/// Search `row_table` at `pos` using `matcher` (16-way SIMD tag comparison),
+/// inserting `pos` into the row right after searching while the cache line is hot.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn search_row<const MML: u32, M: TagMatcher>(
+    matcher: M,
+    src: &[u8],
+    pos: usize,
+    row_table: &mut RowHashTable,
+    rep: &RepCodes,
+    lit_len: u32,
+    depth_mask: u16,
+    window_size: usize,
+    min_useful_len: usize,
+    lazy_skipping: bool,
+) -> Option<MatchCandidate> {
+    let min_match = MML as usize;
+    let src_len = src.len();
+    if pos + 8 > src_len {
+        return None;
+    }
+
+    // Single `u64` load shared across repcode check, row hash, and head comparison.
+    let v = read_u64_le(src, pos);
+    let target4 = v as u32;
+
+    // 1. Inlined primary repcode check (rep[0] when ll > 0, rep[1] when ll == 0)
+    //    plus secondary repcode check — avoids out-of-line `try_repcodes` call
+    //    from `#[arcane]` and reuses `target4` directly.
+    let mut best: Option<MatchCandidate> = None;
+    let primary_off = if lit_len == 0 { rep.rep[1] } else { rep.rep[0] } as usize;
+    if primary_off > 0 && primary_off <= pos && primary_off <= window_size {
+        let ref_pos = pos - primary_off;
+        if read_u32_le(src, ref_pos) == target4 {
+            let ml = 4 + count_match(&src[pos + 4..], &src[ref_pos + 4..]);
+            if ml >= min_match {
+                let mc = MatchCandidate {
+                    off_base: 1,
+                    match_len: ml as u32,
+                };
+                if ml >= 128 {
+                    row_table.next_to_update = row_table.next_to_update.max(pos + 1);
+                    return Some(mc);
+                }
+                best = Some(mc);
+            }
+        }
+    }
+    let secondary_off = if lit_len == 0 { rep.rep[2] } else { rep.rep[1] } as usize;
+    if secondary_off > 0 && secondary_off <= pos && secondary_off <= window_size {
+        let ref_pos = pos - secondary_off;
+        if read_u32_le(src, ref_pos) == target4 {
+            let ml = 4 + count_match(&src[pos + 4..], &src[ref_pos + 4..]);
+            if ml >= min_match && best.is_none_or(|b| ml > b.match_len as usize) {
+                let mc = MatchCandidate {
+                    off_base: 2,
+                    match_len: ml as u32,
+                };
+                if ml >= 128 {
+                    row_table.next_to_update = row_table.next_to_update.max(pos + 1);
+                    return Some(mc);
+                }
+                best = Some(mc);
+            }
+        }
+    }
+
+    // 2. Catch up uninserted positions up to `pos`.
+    let mut idx = row_table.next_to_update;
+    if idx < pos {
+        if lazy_skipping {
+            if idx > 0 && idx + 8 <= src_len {
+                row_table.insert_at::<MML>(src, idx);
+            }
+        } else {
+            // Cap catch-up window after long skips so we never stall.
+            if pos - idx > 64 {
+                idx = pos - 64;
+            }
+            let catch_end = pos.min(src_len.saturating_sub(7));
+            while idx < catch_end {
+                if idx > 0 {
+                    row_table.insert_at::<MML>(src, idx);
+                }
+                idx += 1;
+            }
+        }
+    }
+
+    // 3. SIMD 16-tag compare on the hot row using already-loaded `v`.
+    let (row, tag) = row_hash_and_tag::<MML>(v, row_table.row_log);
+    let row_mask = row_table.heads.len() - 1;
+    let row_idx = row & row_mask;
+
+    let head = row_table.heads[row_idx] & 15;
+    let raw_mask = matcher.match16(&row_table.tags[row_idx], tag);
+    let mut rot_mask = raw_mask.rotate_right(head as u32) & depth_mask;
+
+    let mut req_len = best
+        .map(|b| b.match_len as usize)
+        .unwrap_or(min_useful_len)
+        .max(min_match);
+
+    if rot_mask != 0 && pos + req_len <= src_len {
+        let mut tail_off = req_len - 4;
+        let mut tail4 = read_u32_le(src, pos + tail_off);
+        let row_entries = &row_table.entries[row_idx];
+
+        while rot_mask != 0 {
+            let rel = rot_mask.trailing_zeros() as usize;
+            rot_mask &= rot_mask - 1;
+            let slot = (head as usize + rel) & 15;
+            let cand = row_entries[slot] as usize;
+            if cand == 0 || cand >= pos {
+                continue;
+            }
+            let dist = pos - cand;
+            if dist > window_size {
+                // Entries in the row are ordered newest-to-oldest: remaining slots are older.
+                break;
+            }
+
+            // 4-byte tail check rejects shorter candidates in 1 compare before touching head/count_match.
+            if read_u32_le(src, cand + tail_off) != tail4 {
+                continue;
+            }
+            if read_u32_le(src, cand) != target4 {
+                continue;
+            }
+
+            let ml = 4 + count_match(&src[pos + 4..], &src[cand + 4..]);
+            if ml >= req_len {
+                let mc = MatchCandidate {
+                    off_base: dist as u32 + 3,
+                    match_len: ml as u32,
+                };
+                if best.is_none_or(|b| {
+                    mc.match_len > b.match_len
+                        || (mc.match_len == b.match_len && mc.gain() > b.gain())
+                }) {
+                    best = Some(mc);
+                    req_len = ml;
+                    if req_len >= 128 || pos + req_len > src_len {
+                        break;
+                    }
+                    tail_off = req_len - 4;
+                    tail4 = read_u32_le(src, pos + tail_off);
+                }
+            }
+        }
+    }
+
+    // 4. Insert `pos` into the same already-hot row.
+    if pos > 0 {
+        let new_slot = head.wrapping_sub(1) & 15;
+        row_table.heads[row_idx] = new_slot;
+        row_table.tags[row_idx][new_slot as usize] = tag;
+        row_table.entries[row_idx][new_slot as usize] = pos as u32;
+    }
+    row_table.next_to_update = pos + 1;
+
+    best
+}
+
+/// Minimum match length required for a candidate at `pos + 1` to beat `cur` under `is_better_lazy`.
+#[inline(always)]
+fn lazy_min_useful_len(cur: &MatchCandidate, min_match: usize) -> usize {
+    // Need `other.ml * 4 - offset_cost > cur.gain() + 4`, with `offset_cost >= 1`
+    // => `other.ml * 4 >= cur.gain() + 6` => `other.ml >= (cur.gain() + 9) / 4`.
+    ((cur.gain() + 9) / 4).max(min_match as i64) as usize
+}
+
+/// Generic SIMD row-hash compressor for Greedy (`LAZY_LEVEL = 0`), Lazy (`1`),
+/// and Lazy2 (`2`), const-specialized on `MML` (`4` or `5`) and `TagMatcher`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn compress_row_t<const MML: u32, const LAZY_LEVEL: u8, M: TagMatcher>(
+    matcher: M,
+    src: &[u8],
+    dict_len: usize,
+    params: &CompressionParams,
+    row_table: &mut RowHashTable,
+    initial_rep: &[u32; 3],
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) {
+    literals.clear();
+    sequences.clear();
+
+    let src_len = src.len() - dict_len;
+    literals.reserve(src_len);
+    sequences.reserve(src_len / 32 + 4);
+
+    let window_size = params.window_size();
+    let depth = params.search_depth().min(16);
+    let depth_mask: u16 = if depth >= 16 {
+        u16::MAX
+    } else {
+        (1u16 << depth) - 1
+    };
+
+    let mut rep = RepCodes { rep: *initial_rep };
+    let mut anchor = dict_len;
+    let mut pos = dict_len;
+    let end = src.len().saturating_sub(8);
+    if pos == 0 && pos < end {
+        pos = 1;
+    }
+    row_table.next_to_update = row_table.next_to_update.max(dict_len);
+    let mut lazy_skipping = false;
+
+    while pos < end {
+        let ll = (pos - anchor) as u32;
+        let m0 = match search_row::<MML, M>(
+            matcher,
+            src,
+            pos,
+            row_table,
+            &rep,
+            ll,
+            depth_mask,
+            window_size,
+            MML as usize,
+            lazy_skipping,
+        ) {
+            Some(m) => m,
+            None => {
+                let step = ((pos - anchor) >> 7) + 1;
+                pos += step;
+                lazy_skipping = step > K_LAZY_SKIPPING_STEP;
+                continue;
+            }
+        };
+
+        let mut best_pos = pos;
+        let mut best_match = m0;
+
+        if LAZY_LEVEL >= 1 && best_match.match_len < 128 && pos + 1 < end {
+            let ll1 = (pos + 1 - anchor) as u32;
+            let min_l1 = lazy_min_useful_len(&best_match, MML as usize);
+            if let Some(m1) = search_row::<MML, M>(
+                matcher,
+                src,
+                pos + 1,
+                row_table,
+                &rep,
+                ll1,
+                depth_mask,
+                window_size,
+                min_l1,
+                false,
+            ) {
+                if best_match.is_better_lazy(&m1) {
+                    best_pos = pos + 1;
+                    best_match = m1;
+
+                    if LAZY_LEVEL >= 2 && best_match.match_len < 128 && pos + 2 < end {
+                        let ll2 = (pos + 2 - anchor) as u32;
+                        let min_l2 = lazy_min_useful_len(&best_match, MML as usize);
+                        if let Some(m2) = search_row::<MML, M>(
+                            matcher,
+                            src,
+                            pos + 2,
+                            row_table,
+                            &rep,
+                            ll2,
+                            depth_mask,
+                            window_size,
+                            min_l2,
+                            false,
+                        ) {
+                            if best_match.is_better_lazy(&m2) {
+                                best_pos = pos + 2;
+                                best_match = m2;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Backward match extension up to `anchor` (keeping repcode `lit_len > 0` invariant).
+        let mut m_pos = best_pos;
+        let mut ml = best_match.match_len as usize;
+        if best_match.off_base >= 4 {
+            let real_off = (best_match.off_base - 3) as usize;
+            let mut r_pos = m_pos - real_off;
+            while m_pos > anchor && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
+                m_pos -= 1;
+                r_pos -= 1;
+                ml += 1;
+            }
+        } else {
+            let orig_ll = (best_pos - anchor) as u32;
+            let real_off = rep.get_offset((best_match.off_base - 1) as usize, orig_ll) as usize;
+            if real_off > 0 && real_off <= m_pos {
+                let mut r_pos = m_pos - real_off;
+                let min_pos = if best_pos > anchor {
+                    anchor + 1
+                } else {
+                    anchor
+                };
+                while m_pos > min_pos && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
+                    m_pos -= 1;
+                    r_pos -= 1;
+                    ml += 1;
+                }
+            }
+        }
+
+        emit_match_fast(
+            src,
+            literals,
+            sequences,
+            &mut rep,
+            anchor,
+            m_pos,
+            best_match.off_base,
+            ml as u32,
+        );
+
+        let me = m_pos + ml;
+        // Fast bounded post-match row update: index up to 2 positions at match start
+        // plus 1 near match end, avoiding O(match_len) hash churn inside long matches.
+        let limit = me.min(end);
+        let start = row_table.next_to_update;
+        if start < limit {
+            let eager_end = (start + 2).min(limit);
+            for p in start..eager_end {
+                if p > 0 {
+                    row_table.insert_at::<MML>(src, p);
+                }
+            }
+            if limit >= eager_end + 2 {
+                row_table.insert_at::<MML>(src, limit - 2);
+            }
+        }
+        row_table.next_to_update = me;
+
+        pos = me;
+        anchor = pos;
+        lazy_skipping = false;
+    }
+
+    if anchor < src.len() {
+        literals.extend_from_slice(&src[anchor..]);
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn compress_row_dispatch_inner<M: TagMatcher>(
+    matcher: M,
+    src: &[u8],
+    dict_len: usize,
+    params: &CompressionParams,
+    row_table: &mut RowHashTable,
+    initial_rep: &[u32; 3],
+    lazy_level: u8,
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) {
+    match (params.min_match, lazy_level) {
+        (5, 0) => compress_row_t::<5, 0, M>(
+            matcher,
+            src,
+            dict_len,
+            params,
+            row_table,
+            initial_rep,
+            literals,
+            sequences,
+        ),
+        (5, 1) => compress_row_t::<5, 1, M>(
+            matcher,
+            src,
+            dict_len,
+            params,
+            row_table,
+            initial_rep,
+            literals,
+            sequences,
+        ),
+        (5, _) => compress_row_t::<5, 2, M>(
+            matcher,
+            src,
+            dict_len,
+            params,
+            row_table,
+            initial_rep,
+            literals,
+            sequences,
+        ),
+        (_, 0) => compress_row_t::<4, 0, M>(
+            matcher,
+            src,
+            dict_len,
+            params,
+            row_table,
+            initial_rep,
+            literals,
+            sequences,
+        ),
+        (_, 1) => compress_row_t::<4, 1, M>(
+            matcher,
+            src,
+            dict_len,
+            params,
+            row_table,
+            initial_rep,
+            literals,
+            sequences,
+        ),
+        (_, _) => compress_row_t::<4, 2, M>(
+            matcher,
+            src,
+            dict_len,
+            params,
+            row_table,
+            initial_rep,
+            literals,
+            sequences,
+        ),
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[archmage::arcane]
+#[allow(clippy::too_many_arguments)]
+fn compress_row_impl_v3(
+    token: archmage::X64V3Token,
+    src: &[u8],
+    dict_len: usize,
+    params: &CompressionParams,
+    row_table: &mut RowHashTable,
+    initial_rep: &[u32; 3],
+    lazy_level: u8,
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) {
+    compress_row_dispatch_inner(
+        token,
+        src,
+        dict_len,
+        params,
+        row_table,
+        initial_rep,
+        lazy_level,
+        literals,
+        sequences,
+    );
+}
+
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[archmage::arcane]
+#[allow(clippy::too_many_arguments)]
+fn compress_row_impl_neon(
+    token: archmage::NeonToken,
+    src: &[u8],
+    dict_len: usize,
+    params: &CompressionParams,
+    row_table: &mut RowHashTable,
+    initial_rep: &[u32; 3],
+    lazy_level: u8,
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) {
+    compress_row_dispatch_inner(
+        token,
+        src,
+        dict_len,
+        params,
+        row_table,
+        initial_rep,
+        lazy_level,
+        literals,
+        sequences,
+    );
+}
+
+#[cfg(all(feature = "simd", target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn compress_row_impl_wasm128(
+    token: archmage::Wasm128Token,
+    src: &[u8],
+    dict_len: usize,
+    params: &CompressionParams,
+    row_table: &mut RowHashTable,
+    initial_rep: &[u32; 3],
+    lazy_level: u8,
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) {
+    compress_row_dispatch_inner(
+        token,
+        src,
+        dict_len,
+        params,
+        row_table,
+        initial_rep,
+        lazy_level,
+        literals,
+        sequences,
+    );
+}
+
+#[cfg(feature = "simd")]
+#[allow(clippy::too_many_arguments)]
+fn compress_row_impl_scalar(
+    _token: archmage::ScalarToken,
+    src: &[u8],
+    dict_len: usize,
+    params: &CompressionParams,
+    row_table: &mut RowHashTable,
+    initial_rep: &[u32; 3],
+    lazy_level: u8,
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) {
+    compress_row_dispatch_inner(
+        ScalarTagMatcher,
+        src,
+        dict_len,
+        params,
+        row_table,
+        initial_rep,
+        lazy_level,
+        literals,
+        sequences,
+    );
+}
+
+/// Entry point for SIMD 16-way row-hash compression (`lazy_level`: 0=Greedy, 1=Lazy, 2=Lazy2).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compress_row_dict_ext_into(
+    src: &[u8],
+    dict_len: usize,
+    params: &CompressionParams,
+    row_table: &mut RowHashTable,
+    initial_rep: &[u32; 3],
+    lazy_level: u8,
+    literals: &mut Vec<u8>,
+    sequences: &mut Vec<SequenceOut>,
+) {
+    #[cfg(feature = "simd")]
+    {
+        archmage::incant!(
+            compress_row_impl(
+                src,
+                dict_len,
+                params,
+                row_table,
+                initial_rep,
+                lazy_level,
+                literals,
+                sequences,
+            ),
+            [v3, neon, wasm128, scalar]
+        );
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        compress_row_dispatch_inner(
+            ScalarTagMatcher,
+            src,
+            dict_len,
+            params,
+            row_table,
+            initial_rep,
+            lazy_level,
+            literals,
+            sequences,
+        );
+    }
+}
 
 // ---------------------------------------------------------------------------
 // DUBT sentinel (from C zstd `ZSTD_DUBT_UNSORTED_MARK`)
@@ -49,10 +757,36 @@ const K_LAZY_SKIPPING_STEP: usize = 8;
 // Greedy strategy
 // ---------------------------------------------------------------------------
 
+/// Insert up to `MAX_POST_MATCH_INSERTS` uninserted positions starting at
+/// `next_to_update` (never re-inserting already-indexed positions, avoiding
+/// self-loops in `chain`), then advance `next_to_update` to `match_end`.
+#[inline]
+fn insert_after_match(
+    src: &[u8],
+    next_to_update: &mut usize,
+    match_end: usize,
+    end: usize,
+    htable: &mut [u32],
+    chain: &mut [u32],
+    params: &CompressionParams,
+) {
+    const MAX_EAGER: usize = 8;
+    let limit = match_end.min(end);
+    let start = *next_to_update;
+    if start < limit {
+        let eager_end = (start + MAX_EAGER).min(limit);
+        for p in start..eager_end {
+            insert_hash_chain_ext(src, p, htable, chain, params);
+        }
+        // Also index near the end of long matches for cross-match chaining.
+        if limit >= eager_end + 2 {
+            insert_hash_chain_ext(src, limit - 2, htable, chain, params);
+        }
+    }
+    *next_to_update = match_end;
+}
+
 /// Greedy strategy using externally-owned hash + chain tables.
-///
-/// Now uses `next_to_update` for lazy hash insertion, matching C zstd's
-/// `ZSTD_insertAndFindFirstIndex` catch-up behavior.
 pub fn compress_greedy_ext(
     src: &[u8],
     params: &CompressionParams,
@@ -60,54 +794,7 @@ pub fn compress_greedy_ext(
     chain: &mut [u32],
     initial_rep: &[u32; 3],
 ) -> CompressedBlock {
-    let mut rep = RepCodes { rep: *initial_rep };
-    let mut sequences: Vec<SequenceOut> = Vec::new();
-    let mut literals: Vec<u8> = Vec::new();
-
-    let mut anchor: usize = 0;
-    let mut pos: usize = 0;
-    let end = src.len().saturating_sub(8);
-    let mut next_to_update: usize = 0;
-    let lazy_skipping = false;
-
-    while pos < end {
-        let lit_len = (pos - anchor) as u32;
-        let best = search_hash_chain_ext(
-            src,
-            pos,
-            htable,
-            chain,
-            &rep,
-            params,
-            lit_len,
-            &mut next_to_update,
-            lazy_skipping,
-        );
-
-        if let Some(m) = best {
-            literals.extend_from_slice(&src[anchor..pos]);
-            let seq = SequenceOut {
-                off_base: m.off_base,
-                lit_len,
-                match_len: m.match_len,
-            };
-            rep.update(seq.off_base, lit_len);
-            sequences.push(seq);
-
-            let match_end = pos + m.match_len as usize;
-            // Insert positions within the match
-            for p in (pos + 1)..match_end.min(end) {
-                insert_hash_chain_ext(src, p, htable, chain, params);
-            }
-            next_to_update = match_end;
-            pos = match_end;
-            anchor = pos;
-        } else {
-            pos += 1;
-        }
-    }
-
-    build_block(src, sequences, literals, anchor)
+    compress_greedy_dict_ext(src, 0, params, htable, chain, initial_rep)
 }
 
 /// Greedy strategy with dict prefix, using externally-owned tables.
@@ -119,13 +806,15 @@ pub fn compress_greedy_dict_ext(
     chain: &mut [u32],
     initial_rep: &[u32; 3],
 ) -> CompressedBlock {
+    let src_len = combined.len() - dict_len;
     let mut rep = RepCodes { rep: *initial_rep };
-    let mut sequences: Vec<SequenceOut> = Vec::new();
-    let mut literals: Vec<u8> = Vec::new();
+    let mut sequences: Vec<SequenceOut> = Vec::with_capacity(src_len / 32 + 4);
+    let mut literals: Vec<u8> = Vec::with_capacity(src_len);
     let mut anchor = dict_len;
     let mut pos = dict_len;
     let end = combined.len().saturating_sub(8);
     let mut next_to_update: usize = dict_len;
+    let mut lazy_skipping = false;
 
     while pos < end {
         let ll = (pos - anchor) as u32;
@@ -138,7 +827,7 @@ pub fn compress_greedy_dict_ext(
             params,
             ll,
             &mut next_to_update,
-            false,
+            lazy_skipping,
         );
         if let Some(m) = best {
             literals.extend_from_slice(&combined[anchor..pos]);
@@ -150,14 +839,22 @@ pub fn compress_greedy_dict_ext(
             rep.update(seq.off_base, ll);
             sequences.push(seq);
             let me = pos + m.match_len as usize;
-            for p in (pos + 1)..me.min(end) {
-                insert_hash_chain_ext(combined, p, htable, chain, params);
-            }
-            next_to_update = me;
+            insert_after_match(
+                combined,
+                &mut next_to_update,
+                me,
+                end,
+                htable,
+                chain,
+                params,
+            );
             pos = me;
             anchor = pos;
+            lazy_skipping = false;
         } else {
-            pos += 1;
+            let step = ((pos - anchor) >> 7) + 1;
+            pos += step;
+            lazy_skipping = step > K_LAZY_SKIPPING_STEP;
         }
     }
     build_block_dict(combined, dict_len, sequences, literals, anchor)
@@ -175,101 +872,7 @@ pub fn compress_lazy_ext(
     chain: &mut [u32],
     initial_rep: &[u32; 3],
 ) -> CompressedBlock {
-    let mut rep = RepCodes { rep: *initial_rep };
-    let mut sequences: Vec<SequenceOut> = Vec::new();
-    let mut literals: Vec<u8> = Vec::new();
-
-    let mut anchor: usize = 0;
-    let mut pos: usize = 0;
-    let end = src.len().saturating_sub(8);
-    let mut next_to_update: usize = 0;
-    let mut lazy_skipping = false;
-
-    while pos < end {
-        let lit_len = (pos - anchor) as u32;
-        let match0 = search_hash_chain_ext(
-            src,
-            pos,
-            htable,
-            chain,
-            &rep,
-            params,
-            lit_len,
-            &mut next_to_update,
-            lazy_skipping,
-        );
-
-        let match0 = match match0 {
-            Some(m) => m,
-            None => {
-                let step = ((pos - anchor) >> 8) + 1;
-                pos += step;
-                lazy_skipping = step > K_LAZY_SKIPPING_STEP;
-                continue;
-            }
-        };
-
-        // Lazy: check pos+1 for a better match
-        if pos + 1 < end {
-            let lit_len1 = (pos + 1 - anchor) as u32;
-            let match1 = search_hash_chain_ext(
-                src,
-                pos + 1,
-                htable,
-                chain,
-                &rep,
-                params,
-                lit_len1,
-                &mut next_to_update,
-                false,
-            );
-
-            if let Some(m1) = match1 {
-                if match0.is_better_lazy(&m1) {
-                    let lit_len_out = (pos + 1 - anchor) as u32;
-                    literals.extend_from_slice(&src[anchor..pos + 1]);
-                    let seq = SequenceOut {
-                        off_base: m1.off_base,
-                        lit_len: lit_len_out,
-                        match_len: m1.match_len,
-                    };
-                    rep.update(seq.off_base, lit_len_out);
-                    sequences.push(seq);
-
-                    let match_end = pos + 1 + m1.match_len as usize;
-                    for p in (pos + 2)..match_end.min(end) {
-                        insert_hash_chain_ext(src, p, htable, chain, params);
-                    }
-                    next_to_update = match_end;
-                    pos = match_end;
-                    anchor = pos;
-                    lazy_skipping = false;
-                    continue;
-                }
-            }
-        }
-
-        // Use match at pos
-        literals.extend_from_slice(&src[anchor..pos]);
-        let seq = SequenceOut {
-            off_base: match0.off_base,
-            lit_len,
-            match_len: match0.match_len,
-        };
-        rep.update(seq.off_base, lit_len);
-        sequences.push(seq);
-
-        let match_end = pos + match0.match_len as usize;
-        for p in (pos + 1)..match_end.min(end) {
-            insert_hash_chain_ext(src, p, htable, chain, params);
-        }
-        next_to_update = match_end;
-        pos = match_end;
-        anchor = pos;
-        lazy_skipping = false;
-    }
-
-    build_block(src, sequences, literals, anchor)
+    compress_lazy_dict_ext(src, 0, params, htable, chain, initial_rep)
 }
 
 /// Lazy strategy with dict prefix, using externally-owned tables.
@@ -281,9 +884,10 @@ pub fn compress_lazy_dict_ext(
     chain: &mut [u32],
     initial_rep: &[u32; 3],
 ) -> CompressedBlock {
+    let src_len = combined.len() - dict_len;
     let mut rep = RepCodes { rep: *initial_rep };
-    let mut sequences: Vec<SequenceOut> = Vec::new();
-    let mut literals: Vec<u8> = Vec::new();
+    let mut sequences: Vec<SequenceOut> = Vec::with_capacity(src_len / 32 + 4);
+    let mut literals: Vec<u8> = Vec::with_capacity(src_len);
     let mut anchor = dict_len;
     let mut pos = dict_len;
     let end = combined.len().saturating_sub(8);
@@ -305,7 +909,7 @@ pub fn compress_lazy_dict_ext(
         ) {
             Some(m) => m,
             None => {
-                let step = ((pos - anchor) >> 8) + 1;
+                let step = ((pos - anchor) >> 7) + 1;
                 pos += step;
                 lazy_skipping = step > K_LAZY_SKIPPING_STEP;
                 continue;
@@ -335,10 +939,15 @@ pub fn compress_lazy_dict_ext(
                     rep.update(seq.off_base, llo);
                     sequences.push(seq);
                     let me = pos + 1 + m1.match_len as usize;
-                    for p in (pos + 2)..me.min(end) {
-                        insert_hash_chain_ext(combined, p, htable, chain, params);
-                    }
-                    next_to_update = me;
+                    insert_after_match(
+                        combined,
+                        &mut next_to_update,
+                        me,
+                        end,
+                        htable,
+                        chain,
+                        params,
+                    );
                     pos = me;
                     anchor = pos;
                     lazy_skipping = false;
@@ -355,10 +964,15 @@ pub fn compress_lazy_dict_ext(
         rep.update(seq.off_base, ll);
         sequences.push(seq);
         let me = pos + m0.match_len as usize;
-        for p in (pos + 1)..me.min(end) {
-            insert_hash_chain_ext(combined, p, htable, chain, params);
-        }
-        next_to_update = me;
+        insert_after_match(
+            combined,
+            &mut next_to_update,
+            me,
+            end,
+            htable,
+            chain,
+            params,
+        );
         pos = me;
         anchor = pos;
         lazy_skipping = false;
@@ -378,111 +992,7 @@ pub fn compress_lazy2_ext(
     chain: &mut [u32],
     initial_rep: &[u32; 3],
 ) -> CompressedBlock {
-    let mut rep = RepCodes { rep: *initial_rep };
-    let mut sequences: Vec<SequenceOut> = Vec::new();
-    let mut literals: Vec<u8> = Vec::new();
-
-    let mut anchor: usize = 0;
-    let mut pos: usize = 0;
-    let end = src.len().saturating_sub(8);
-    let mut next_to_update: usize = 0;
-    let mut lazy_skipping = false;
-
-    while pos < end {
-        let lit_len = (pos - anchor) as u32;
-        let match0 = search_hash_chain_ext(
-            src,
-            pos,
-            htable,
-            chain,
-            &rep,
-            params,
-            lit_len,
-            &mut next_to_update,
-            lazy_skipping,
-        );
-
-        let match0 = match match0 {
-            Some(m) => m,
-            None => {
-                let step = ((pos - anchor) >> 8) + 1;
-                pos += step;
-                lazy_skipping = step > K_LAZY_SKIPPING_STEP;
-                continue;
-            }
-        };
-
-        let mut best_pos = pos;
-        let mut best_match = match0;
-
-        if pos + 1 < end {
-            let lit_len1 = (pos + 1 - anchor) as u32;
-            let match1 = search_hash_chain_ext(
-                src,
-                pos + 1,
-                htable,
-                chain,
-                &rep,
-                params,
-                lit_len1,
-                &mut next_to_update,
-                false,
-            );
-
-            if let Some(m1) = match1 {
-                if best_match.is_better_lazy(&m1) {
-                    best_pos = pos + 1;
-                    best_match = m1;
-
-                    if pos + 2 < end {
-                        let lit_len2 = (pos + 2 - anchor) as u32;
-                        let match2 = search_hash_chain_ext(
-                            src,
-                            pos + 2,
-                            htable,
-                            chain,
-                            &rep,
-                            params,
-                            lit_len2,
-                            &mut next_to_update,
-                            false,
-                        );
-                        if let Some(m2) = match2 {
-                            if best_match.is_better_lazy(&m2) {
-                                best_pos = pos + 2;
-                                best_match = m2;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let lit_len_out = (best_pos - anchor) as u32;
-        literals.extend_from_slice(&src[anchor..best_pos]);
-        let seq = SequenceOut {
-            off_base: best_match.off_base,
-            lit_len: lit_len_out,
-            match_len: best_match.match_len,
-        };
-        rep.update(seq.off_base, lit_len_out);
-        sequences.push(seq);
-
-        let match_end = best_pos + best_match.match_len as usize;
-        for p in (pos + 1)..match_end.min(end) {
-            let already_inserted =
-                p == pos || p == pos + 1 || (p == pos + 2 && best_pos >= pos + 2);
-            if !already_inserted {
-                insert_hash_chain_ext(src, p, htable, chain, params);
-            }
-        }
-        next_to_update = match_end;
-        pos = match_end;
-        anchor = pos;
-        lazy_skipping = false;
-    }
-
-    build_block(src, sequences, literals, anchor)
+    compress_lazy2_dict_ext(src, 0, params, htable, chain, initial_rep)
 }
 
 /// Lazy2 strategy with dict prefix, using externally-owned tables.
@@ -494,9 +1004,10 @@ pub fn compress_lazy2_dict_ext(
     chain: &mut [u32],
     initial_rep: &[u32; 3],
 ) -> CompressedBlock {
+    let src_len = combined.len() - dict_len;
     let mut rep = RepCodes { rep: *initial_rep };
-    let mut sequences: Vec<SequenceOut> = Vec::new();
-    let mut literals: Vec<u8> = Vec::new();
+    let mut sequences: Vec<SequenceOut> = Vec::with_capacity(src_len / 32 + 4);
+    let mut literals: Vec<u8> = Vec::with_capacity(src_len);
     let mut anchor = dict_len;
     let mut pos = dict_len;
     let end = combined.len().saturating_sub(8);
@@ -518,7 +1029,7 @@ pub fn compress_lazy2_dict_ext(
         ) {
             Some(m) => m,
             None => {
-                let step = ((pos - anchor) >> 8) + 1;
+                let step = ((pos - anchor) >> 7) + 1;
                 pos += step;
                 lazy_skipping = step > K_LAZY_SKIPPING_STEP;
                 continue;
@@ -574,13 +1085,15 @@ pub fn compress_lazy2_dict_ext(
         rep.update(seq.off_base, llo);
         sequences.push(seq);
         let me = best_pos + best_match.match_len as usize;
-        for p in (pos + 1)..me.min(end) {
-            let already = p == pos || p == pos + 1 || (p == pos + 2 && best_pos >= pos + 2);
-            if !already {
-                insert_hash_chain_ext(combined, p, htable, chain, params);
-            }
-        }
-        next_to_update = me;
+        insert_after_match(
+            combined,
+            &mut next_to_update,
+            me,
+            end,
+            htable,
+            chain,
+            params,
+        );
         pos = me;
         anchor = pos;
         lazy_skipping = false;

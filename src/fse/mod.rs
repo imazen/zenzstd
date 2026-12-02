@@ -30,15 +30,18 @@ fn tables_equal() {
 
 #[cfg(any(test, feature = "fuzz_exports"))]
 fn check_tables(dec_table: &fse_decoder::FSETable, enc_table: &fse_encoder::FSETable) {
+    // Verify that for every decode table state (symbol, base_line, num_bits),
+    // encoding `symbol` from every target index `base_line..base_line + (1 << num_bits)`
+    // transitions to exact state `idx` with exact `diff` and `num_bits`.
     for (idx, dec_state) in dec_table.decode.iter().enumerate() {
-        let enc_states = &enc_table.states[dec_state.symbol as usize];
-        let enc_state = enc_states
-            .states
-            .iter()
-            .find(|state| state.index == idx)
-            .unwrap();
-        assert_eq!(enc_state.baseline, dec_state.base_line as usize);
-        assert_eq!(enc_state.num_bits, dec_state.num_bits);
+        let span = 1usize << dec_state.num_bits;
+        let bl = dec_state.base_line as usize;
+        for target in bl..bl + span {
+            let (next_idx, diff, nb) = enc_table.encode_symbol(dec_state.symbol, target);
+            assert_eq!(next_idx, idx);
+            assert_eq!(nb, dec_state.num_bits as usize);
+            assert_eq!(diff, target - bl);
+        }
     }
 }
 

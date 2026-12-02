@@ -15,16 +15,16 @@ const PRIME_3: u32 = 506_832_829;
 pub(crate) const PRIME_4: u32 = 2_654_435_761;
 
 /// Hash constant for 5-byte keys.
-const PRIME_5: u64 = 889_523_592_379;
+pub(crate) const PRIME_5: u64 = 889_523_592_379;
 
 /// Hash constant for 6-byte keys.
-const PRIME_6: u64 = 227_718_039_650_203;
+pub(crate) const PRIME_6: u64 = 227_718_039_650_203;
 
 /// Hash constant for 7-byte keys.
-const PRIME_7: u64 = 58_295_818_150_454_627;
+pub(crate) const PRIME_7: u64 = 58_295_818_150_454_627;
 
 /// Hash constant for 8-byte keys.
-const PRIME_8: u64 = 0xCF1B_BCDC_B7A5_6463;
+pub(crate) const PRIME_8: u64 = 0xCF1B_BCDC_B7A5_6463;
 
 /// Read a little-endian `u32` from the first 4 bytes of `data`.
 ///
