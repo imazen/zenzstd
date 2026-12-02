@@ -779,28 +779,36 @@ impl BinaryTree {
         }
     }
 
-    /// Update the tree: insert positions from `next_to_update` up to (not including) `target`.
-    /// This is C zstd's `ZSTD_updateDUBT`.
-    pub fn update_tree(
-        &mut self,
-        src: &[u8],
-        target: usize,
-        min_match: usize,
-        search_depth: usize,
-        window_low: usize,
-    ) {
+    /// Chain-link `pos`: update the hash head and store the previous head as
+    /// an unsorted chain entry — O(1). This is the inner step of C zstd's
+    /// `ZSTD_updateDUBT`; the entry gets sorted into the tree lazily by
+    /// [`BinaryTree::sort_unsorted_chain`] when a search reaches it.
+    ///
+    /// Does NOT advance `next_to_update` — callers guard with
+    /// `pos >= next_to_update` so each position is linked exactly once.
+    #[inline]
+    fn chain_insert(&mut self, src: &[u8], pos: usize, min_match: usize) {
+        if pos + 8 > src.len() {
+            return;
+        }
+        let h = hash_ptr(&src[pos..], self.hash_log, min_match as u32);
+        let match_index = self.hash_table[h];
+        let (smaller_idx, larger_idx) = self.children_idx(pos as u32);
+        self.hash_table[h] = pos as u32;
+        self.tree[smaller_idx] = match_index;
+        self.tree[larger_idx] = DUBT_UNSORTED_MARK;
+    }
+
+    /// Update the tree: chain-link positions from `next_to_update` up to
+    /// (not including) `target`. This is C zstd's `ZSTD_updateDUBT` — O(1)
+    /// per position, not a sorted insertion.
+    pub fn update_tree(&mut self, src: &[u8], target: usize, min_match: usize) {
         while self.next_to_update < target {
             if self.next_to_update + 8 > src.len() {
                 self.next_to_update = target;
                 break;
             }
-            self.insert_only(
-                src,
-                self.next_to_update,
-                min_match,
-                search_depth,
-                window_low,
-            );
+            self.chain_insert(src, self.next_to_update, min_match);
             self.next_to_update += 1;
         }
     }
@@ -1026,85 +1034,23 @@ impl BinaryTree {
         self.tree[larger_slot] = 0;
     }
 
-    /// Insert a position into the tree without searching for matches.
-    pub fn insert_only(
-        &mut self,
-        src: &[u8],
-        pos: usize,
-        min_match: usize,
-        search_depth: usize,
-        window_low: usize,
-    ) {
-        if pos + 8 > src.len() {
-            return;
+    /// Subtract `drop` from every stored position and from `next_to_update`,
+    /// keeping `DUBT_UNSORTED_MARK` sentinels intact.
+    ///
+    /// The caller guarantees `drop` is a multiple of `bt_mask + 1`, which
+    /// preserves every node's `children_idx` slot — the DUBT stays correctly
+    /// sorted. This mirrors C zstd's `ZSTD_reduceIndex` overflow correction.
+    pub fn reduce(&mut self, drop: usize) {
+        let drop32 = drop.min(u32::MAX as usize) as u32;
+        for e in self.hash_table.iter_mut() {
+            *e = e.saturating_sub(drop32);
         }
-
-        let h = hash_ptr(&src[pos..], self.hash_log, min_match as u32);
-        let match_index = self.hash_table[h] as usize;
-
-        let bt_low = pos.saturating_sub(self.bt_mask as usize);
-
-        // Sort any unsorted dict-prefix candidates before treating the chain as
-        // a sorted tree (see `insert_and_find` / issue #5).
-        self.sort_unsorted_chain(src, match_index, search_depth, window_low, bt_low);
-
-        self.hash_table[h] = pos as u32;
-
-        let (smaller_idx, larger_idx) = self.children_idx(pos as u32);
-        let mut smaller_slot = smaller_idx;
-        let mut larger_slot = larger_idx;
-
-        let mut common_len_smaller: usize = 0;
-        let mut common_len_larger: usize = 0;
-
-        let mut candidate = match_index;
-        let mut depth = search_depth;
-
-        while depth > 0 && candidate > window_low && candidate < pos {
-            let match_len_min = common_len_smaller.min(common_len_larger);
-
-            let remaining_a = &src[pos + match_len_min..];
-            let remaining_b = if candidate + match_len_min < src.len() {
-                &src[candidate + match_len_min..]
-            } else {
-                &[]
-            };
-            let extra = count_match(remaining_a, remaining_b);
-            let match_len = match_len_min + extra;
-
-            if pos + match_len >= src.len() || candidate + match_len >= src.len() {
-                self.tree[smaller_slot] = 0;
-                self.tree[larger_slot] = 0;
-                return;
+        for e in self.tree.iter_mut() {
+            if *e != DUBT_UNSORTED_MARK {
+                *e = e.saturating_sub(drop32);
             }
-
-            let (child_smaller_idx, child_larger_idx) = self.children_idx(candidate as u32);
-
-            if src[candidate + match_len] < src[pos + match_len] {
-                self.tree[smaller_slot] = candidate as u32;
-                common_len_smaller = match_len;
-                if candidate <= bt_low {
-                    self.tree[smaller_slot] = 0;
-                    break;
-                }
-                smaller_slot = child_larger_idx;
-                candidate = self.tree[child_larger_idx] as usize;
-            } else {
-                self.tree[larger_slot] = candidate as u32;
-                common_len_larger = match_len;
-                if candidate <= bt_low {
-                    self.tree[larger_slot] = 0;
-                    break;
-                }
-                larger_slot = child_smaller_idx;
-                candidate = self.tree[child_smaller_idx] as usize;
-            }
-
-            depth -= 1;
         }
-
-        self.tree[smaller_slot] = 0;
-        self.tree[larger_slot] = 0;
+        self.next_to_update = self.next_to_update.saturating_sub(drop);
     }
 }
 
@@ -1133,7 +1079,7 @@ fn search_binary_tree(
     }
 
     // Update tree: insert deferred positions from next_to_update to pos.
-    bt.update_tree(src, pos, min_match, search_depth, window_low);
+    bt.update_tree(src, pos, min_match);
 
     // Check repcodes first (they're free to encode)
     let mut best = super::match_state::try_repcodes(src, pos, rep, min_match as u32, lit_len);
@@ -1155,10 +1101,7 @@ fn search_binary_tree(
 #[inline]
 fn insert_binary_tree(src: &[u8], pos: usize, bt: &mut BinaryTree, params: &CompressionParams) {
     let min_match = params.min_match.max(4) as usize;
-    let search_depth = params.search_depth();
-    let window_size = params.window_size();
-    let window_low = pos.saturating_sub(window_size);
-    bt.insert_only(src, pos, min_match, search_depth, window_low);
+    bt.chain_insert(src, pos, min_match);
 }
 
 // ---------------------------------------------------------------------------
@@ -1255,6 +1198,23 @@ pub fn compress_btlazy2_dict(
 ) -> CompressedBlock {
     let mut bt = BinaryTree::new(params.hash_log, params.chain_log);
     prefill_binary_tree(&mut bt, combined, dict_len, params);
+    compress_btlazy2_dict_ext(combined, dict_len, params, initial_rep, &mut bt)
+}
+
+/// `compress_btlazy2_dict` over a caller-owned [`BinaryTree`].
+///
+/// The tree must have been built against the same contiguous `combined`
+/// index space. It is *not* cleared: when `combined` is the caller's
+/// persistent history buffer, dict-region positions are already inserted and
+/// `next_to_update` carries over, so blocks cost O(block) instead of
+/// O(window) apiece.
+pub fn compress_btlazy2_dict_ext(
+    combined: &[u8],
+    dict_len: usize,
+    params: &CompressionParams,
+    initial_rep: &[u32; 3],
+    bt: &mut BinaryTree,
+) -> CompressedBlock {
     let mut rep = RepCodes { rep: *initial_rep };
     let mut sequences: Vec<SequenceOut> = Vec::new();
     let mut literals: Vec<u8> = Vec::new();
@@ -1264,7 +1224,7 @@ pub fn compress_btlazy2_dict(
 
     while pos < end {
         let ll = (pos - anchor) as u32;
-        let m0 = match search_binary_tree(combined, pos, &mut bt, &rep, params, ll) {
+        let m0 = match search_binary_tree(combined, pos, bt, &rep, params, ll) {
             Some(m) => m,
             None => {
                 pos += 1;
@@ -1275,14 +1235,14 @@ pub fn compress_btlazy2_dict(
         let mut best_match = m0;
         if pos + 1 < end {
             let ll1 = (pos + 1 - anchor) as u32;
-            if let Some(m1) = search_binary_tree(combined, pos + 1, &mut bt, &rep, params, ll1) {
+            if let Some(m1) = search_binary_tree(combined, pos + 1, bt, &rep, params, ll1) {
                 if best_match.is_better_lazy(&m1) {
                     best_pos = pos + 1;
                     best_match = m1;
                     if pos + 2 < end {
                         let ll2 = (pos + 2 - anchor) as u32;
                         if let Some(m2) =
-                            search_binary_tree(combined, pos + 2, &mut bt, &rep, params, ll2)
+                            search_binary_tree(combined, pos + 2, bt, &rep, params, ll2)
                         {
                             if best_match.is_better_lazy(&m2) {
                                 best_pos = pos + 2;
@@ -1305,7 +1265,7 @@ pub fn compress_btlazy2_dict(
         let me = best_pos + best_match.match_len as usize;
         for p in (pos + 1)..me.min(end) {
             if p >= bt.next_to_update {
-                insert_binary_tree(combined, p, &mut bt, params);
+                insert_binary_tree(combined, p, bt, params);
             }
         }
         bt.next_to_update = bt.next_to_update.max(me);

@@ -581,6 +581,27 @@ pub struct MatchState {
     /// Whether the hash/chain tables contain valid entries from a previous block.
     /// When true, we shift entries instead of clearing and repopulating.
     tables_populated: bool,
+    /// Persistent input history for binary-tree strategies (BtLazy2, BtOpt,
+    /// BtUltra, BtUltra2). A position is always an index into `history` —
+    /// unlike `window`, this buffer never renumbers positions mid-block, so
+    /// the position-keyed DUBT slots stay valid across blocks. Compaction
+    /// drops whole `bt_size`-aligned chunks from the front (see
+    /// `compact_history`).
+    history: Vec<u8>,
+    /// Persistent binary-tree match finder state for `Strategy::Bt*` levels.
+    /// Without it, those strategies re-allocate + zero `2 << chain_log`
+    /// entries *and* re-insert every window position for each 128 KiB block —
+    /// the dominant encode cost at levels 13-22.
+    bt: Option<super::zstd_lazy::BinaryTree>,
+    /// Persistent 3-byte hash table for `min_match == 3` optimal strategies.
+    hash3: Option<super::zstd_opt::Hash3Table>,
+    /// Whether the BT history path is active (first BT block seen). When
+    /// true, raw/RLE blocks must append their bytes to `history` to keep the
+    /// index space continuous.
+    bt_mode: bool,
+    /// Whether the current `bt` has been seeded for this frame (the dict
+    /// prefill ran, or wasn't needed).
+    bt_seeded: bool,
 }
 
 impl MatchState {
@@ -598,6 +619,11 @@ impl MatchState {
             table_chain_log: 0,
             prev_combined_len: 0,
             tables_populated: false,
+            history: Vec::new(),
+            bt: None,
+            hash3: None,
+            bt_mode: false,
+            bt_seeded: false,
         }
     }
 
@@ -608,6 +634,13 @@ impl MatchState {
         self.rep_offsets = [1, 4, 8];
         self.prev_combined_len = 0;
         self.tables_populated = false;
+        self.history.clear();
+        self.bt_mode = false;
+        self.bt_seeded = false;
+        // Drop the BT tables: positions restart at 0 for the new frame, so
+        // existing entries would be stale. `ensure_bt` re-allocates on demand.
+        self.bt = None;
+        self.hash3 = None;
     }
 
     /// Ensure the hash table is sized for `hash_log`, clearing it.
@@ -689,6 +722,12 @@ impl MatchState {
     /// by this delta, and entries that fall below zero (out of the window)
     /// are clamped to zero (treated as empty by the match finder).
     pub fn compress_block(&mut self, src: &[u8], params: &CompressionParams) -> CompressedBlock {
+        if matches!(
+            params.strategy,
+            Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
+        ) {
+            return self.compress_block_bt(src, params);
+        }
         let block = if self.window.is_empty() {
             // First block (no window): clear tables and compress from scratch
             let rep = self.rep_offsets;
@@ -745,6 +784,122 @@ impl MatchState {
         self.update_window(src);
 
         block
+    }
+
+    /// Compress a block with a binary-tree strategy, using persistent tables.
+    ///
+    /// `history` accumulates every byte seen in the frame (seeded once from
+    /// the dict/window tail); positions index `history` directly and never
+    /// renumber, so the DUBT's position-keyed slots and the `next_to_update`
+    /// lazy-insertion cursor stay valid across blocks — no per-block
+    /// allocation, zeroing, or window re-prefill.
+    fn compress_block_bt(&mut self, src: &[u8], params: &CompressionParams) -> CompressedBlock {
+        self.bt_mode = true;
+        if src.is_empty() {
+            return CompressedBlock {
+                literals: Vec::new(),
+                sequences: Vec::new(),
+            };
+        }
+        // First BT block: seed history from any window content (dict seed or
+        // raw/RLE blocks that ran before the strategy kicked in).
+        if self.history.is_empty() && !self.window.is_empty() {
+            self.history.extend_from_slice(&self.window);
+        }
+        self.history.extend_from_slice(src);
+        self.compact_history();
+        let dict_len = self.history.len() - src.len();
+        let rep = self.rep_offsets;
+
+        let bt_fresh = match &self.bt {
+            Some(b) => {
+                b.hash_log != params.hash_log
+                    || b.bt_mask as usize + 1 != 1usize << params.chain_log.saturating_sub(1)
+            }
+            None => true,
+        };
+        if bt_fresh {
+            self.bt = Some(super::zstd_lazy::BinaryTree::new(
+                params.hash_log,
+                params.chain_log,
+            ));
+            self.bt_seeded = false;
+        }
+        if !self.bt_seeded {
+            // Seed dict-region positions as an unsorted chain, exactly as the
+            // standalone dict path does. Subsequent blocks need no prefill:
+            // the tree already covers the window from earlier insertions.
+            super::zstd_lazy::prefill_binary_tree(
+                self.bt.as_mut().unwrap(),
+                &self.history,
+                dict_len,
+                params,
+            );
+            self.bt_seeded = true;
+        }
+
+        let block = match params.strategy {
+            Strategy::BtLazy2 => super::zstd_lazy::compress_btlazy2_dict_ext(
+                &self.history,
+                dict_len,
+                params,
+                &rep,
+                self.bt.as_mut().unwrap(),
+            ),
+            _ => {
+                let h3 = if params.min_match == 3 {
+                    let want_log = params.window_log.min(17);
+                    if self.hash3.as_ref().is_none_or(|h| h.hash_log != want_log) {
+                        self.hash3 = Some(super::zstd_opt::Hash3Table::new(params.window_log));
+                    }
+                    self.hash3.as_mut()
+                } else {
+                    None
+                };
+                super::zstd_opt::compress_btopt_dict_ext(
+                    &self.history,
+                    dict_len,
+                    params,
+                    &rep,
+                    self.bt.as_mut().unwrap(),
+                    h3,
+                )
+            }
+        };
+
+        self.update_rep_offsets(&block.sequences);
+        // `window` is only read to seed `history` on the first BT block or by
+        // the non-BT combined-buffer path — skip maintaining it here.
+        block
+    }
+
+    /// Drop the oldest `bt_size`-aligned chunk of `history` once it outgrows
+    /// `window_size + slack`, subtracting the dropped length from every
+    /// table entry.
+    ///
+    /// The alignment is what makes this sound: a node's children live at
+    /// `tree[2 * (pos & bt_mask)]`, so shifting every stored position by a
+    /// multiple of `bt_size` leaves each node's slot assignment (and hence
+    /// the DUBT's sorted structure) unchanged — the same guarantee C zstd
+    /// relies on in `ZSTD_reduceIndex` for overflow correction.
+    fn compact_history(&mut self) {
+        let Some(bt) = &self.bt else { return };
+        let modulus = bt.bt_mask as usize + 1;
+        let slack = (8usize * modulus).min(64 << 20);
+        if self.history.len() <= self.window_size + slack {
+            return;
+        }
+        let drop = ((self.history.len() - self.window_size) / modulus) * modulus;
+        if drop == 0 {
+            return;
+        }
+        self.history.drain(..drop);
+        if let Some(bt) = &mut self.bt {
+            bt.reduce(drop);
+        }
+        if let Some(h3) = &mut self.hash3 {
+            h3.reduce(drop);
+        }
     }
 
     /// Compress a block without dict prefix, using owned tables.
@@ -1079,7 +1234,14 @@ impl MatchState {
 
     /// Update window with block data stored as-is (RLE or raw).
     pub fn update_window_only(&mut self, src: &[u8]) {
-        self.update_window(src);
+        if self.bt_mode {
+            // BT history mode: the index space must stay continuous, so
+            // uncompressed blocks still append to `history`.
+            self.history.extend_from_slice(src);
+            self.compact_history();
+        } else {
+            self.update_window(src);
+        }
     }
 
     /// Update the window buffer after compressing a block.
