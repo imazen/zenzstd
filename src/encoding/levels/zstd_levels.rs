@@ -115,7 +115,7 @@ pub fn compress_level<M: Matcher>(
     // If no sequences were found, store as raw — unless a trained Huffman table
     // is already loaded (e.g., from a formatted dictionary), in which case
     // Treeless literals can still beat a raw block with zero table overhead.
-    if seq_buf.is_empty() && (state.last_huff_table.is_none() || uncompressed_data.len() < 16) {
+    if seq_buf.is_empty() && (state.last_huff_table.is_none() || uncompressed_data.len() < 4) {
         let header = BlockHeader {
             last_block,
             block_type: crate::blocks::block::BlockType::Raw,

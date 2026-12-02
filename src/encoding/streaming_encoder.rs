@@ -1,7 +1,7 @@
 //! Streaming encoder that wraps a writer and implements `std::io::Write`.
 //!
 //! Feed data via `write()` and compressed output is written to the inner writer.
-//! Call `finish()` to flush the final block and write the frame footer (checksum).
+//! Call `finish()` to flush the final block and optional frame checksum footer.
 
 use std::io;
 
@@ -16,8 +16,6 @@ use super::levels::*;
 use super::match_generator::MatchGeneratorDriver;
 use super::zstd_match::MatchState;
 use super::{CompressionLevel, EncoderDictionary, Matcher};
-
-#[cfg(feature = "hash")]
 use crate::xxhash64::XxHash64;
 
 /// Default block size: 128 KiB (the zstd maximum).
@@ -28,8 +26,9 @@ const DEFAULT_BLOCK_SIZE: usize = 128 * 1024;
 /// Feed data via [`write()`](std::io::Write::write), and compressed output
 /// is written to the inner writer as full blocks become available.
 /// Call [`finish()`](StreamingEncoder::finish) to flush the remaining data
-/// as the last block and write the frame footer (checksum when `hash` feature
-/// is enabled).
+/// as the last block and write the optional content checksum footer (enabled
+/// via [`with_content_checksum`](StreamingEncoder::with_content_checksum) or
+/// [`set_content_checksum`](StreamingEncoder::set_content_checksum)).
 ///
 /// # Example
 /// ```rust
@@ -50,7 +49,7 @@ pub struct StreamingEncoder<W: io::Write> {
     block_size: usize,
     header_written: bool,
     finished: bool,
-    #[cfg(feature = "hash")]
+    content_checksum: bool,
     hasher: XxHash64,
     state: CompressState<MatchGeneratorDriver>,
     is_first_block: bool,
@@ -69,7 +68,7 @@ impl<W: io::Write> StreamingEncoder<W> {
             block_size: DEFAULT_BLOCK_SIZE,
             header_written: false,
             finished: false,
-            #[cfg(feature = "hash")]
+            content_checksum: false,
             hasher: XxHash64::with_seed(0),
             state: CompressState {
                 matcher: MatchGeneratorDriver::new(DEFAULT_BLOCK_SIZE, 1),
@@ -89,6 +88,36 @@ impl<W: io::Write> StreamingEncoder<W> {
         let mut enc = Self::new(writer, level);
         enc.dictionary = Some(dict);
         enc
+    }
+
+    /// Enable or disable the RFC 8878 32-bit XXH64 content checksum footer
+    /// (defaults to `false`, matching reference `libzstd`).
+    ///
+    /// # Panics
+    /// Panics if called after the frame header has already been written.
+    pub fn with_content_checksum(mut self, enable: bool) -> Self {
+        self.set_content_checksum(enable);
+        self
+    }
+
+    /// Enable or disable the RFC 8878 32-bit XXH64 content checksum footer
+    /// before any compressed data is written (defaults to `false`).
+    ///
+    /// # Panics
+    /// Panics if called after the frame header has already been written.
+    pub fn set_content_checksum(&mut self, enable: bool) {
+        assert!(
+            !self.header_written,
+            "cannot change content_checksum after frame header has been written"
+        );
+        self.content_checksum = enable;
+    }
+
+    /// Returns whether this frame includes an RFC 8878 32-bit XXH64 content
+    /// checksum footer.
+    #[inline]
+    pub fn content_checksum(&self) -> bool {
+        self.content_checksum
     }
 
     fn effective_level(&self) -> CompressionLevel {
@@ -123,7 +152,7 @@ impl<W: io::Write> StreamingEncoder<W> {
         let header = FrameHeader {
             frame_content_size: None,
             single_segment: false,
-            content_checksum: cfg!(feature = "hash"),
+            content_checksum: self.content_checksum,
             dictionary_id: dict_id,
             window_size: Some(header_window_size(effective_level, &self.state.matcher)),
         };
@@ -157,8 +186,9 @@ impl<W: io::Write> StreamingEncoder<W> {
             return Ok(());
         }
 
-        #[cfg(feature = "hash")]
-        self.hasher.write(&data);
+        if self.content_checksum {
+            self.hasher.write(&data);
+        }
 
         let mut output = Vec::with_capacity(data.len() + 128);
 
@@ -237,7 +267,7 @@ impl<W: io::Write> StreamingEncoder<W> {
     }
 
     /// Finish the frame: compress any remaining buffered data as the last block,
-    /// write the content checksum (when `hash` feature is enabled), and return
+    /// write the optional content checksum footer (when enabled), and return
     /// the inner writer.
     ///
     /// This **must** be called to produce a valid zstd frame. Dropping the encoder
@@ -250,8 +280,7 @@ impl<W: io::Write> StreamingEncoder<W> {
         self.flush_block(true)?;
         self.finished = true;
 
-        #[cfg(feature = "hash")]
-        {
+        if self.content_checksum {
             let checksum = self.hasher.finish();
             let writer = self.inner.as_mut().unwrap();
             writer.write_all(&(checksum as u32).to_le_bytes())?;

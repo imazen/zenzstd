@@ -909,8 +909,8 @@ fn large_data_roundtrip_1mb() {
     }
 }
 
-/// Verify that checksums produced by our encoder are accepted by C zstd.
-/// The hash feature must be enabled for checksum generation.
+/// Verify that RFC 8878 XXH64 checksums produced by our encoder when enabled
+/// are accepted and verified by both C zstd and our decoder.
 #[test]
 fn checksum_verification() {
     extern crate std;
@@ -937,11 +937,14 @@ fn checksum_verification() {
     ];
 
     for (name, data) in &patterns {
-        // Compress with our encoder (includes xxhash64 checksum when hash feature is on)
-        let compressed = crate::encoding::compress_to_vec(
-            data.as_slice(),
-            crate::encoding::CompressionLevel::Default,
-        );
+        // Compress with content checksum explicitly enabled
+        let mut compressed = Vec::new();
+        let mut fc =
+            crate::encoding::FrameCompressor::new(crate::encoding::CompressionLevel::Default);
+        fc.set_content_checksum(true);
+        fc.set_source(data.as_slice());
+        fc.set_drain(&mut compressed);
+        fc.compress();
 
         // C zstd should decode and verify the checksum
         let mut decoded = Vec::new();
@@ -954,42 +957,29 @@ fn checksum_verification() {
         let our_decoded = our_decompress(&compressed);
         assert_eq!(data.as_slice(), &our_decoded[..]);
 
-        #[cfg(feature = "hash")]
-        {
-            // Verify the frame actually has a checksum set by doing manual decode
-            let mut check_decoder = crate::decoding::FrameDecoder::new();
-            let mut check_source = compressed.as_slice();
-            check_decoder.reset(&mut check_source).unwrap();
-            check_decoder
-                .decode_blocks(
-                    &mut check_source,
-                    crate::decoding::BlockDecodingStrategy::All,
-                )
-                .unwrap();
-            let _ = check_decoder.collect().unwrap();
-            if let Some(checksum_from_data) = check_decoder.get_checksum_from_data() {
-                let calculated = check_decoder.get_calculated_checksum().unwrap();
-                assert_eq!(
-                    checksum_from_data, calculated,
-                    "Checksum mismatch for '{}': frame={} calculated={}",
-                    name, checksum_from_data, calculated
-                );
-                println!(
-                    "  checksum OK: pattern='{}' checksum=0x{:08X}",
-                    name, calculated
-                );
-            } else {
-                println!(
-                    "  checksum: pattern='{}' (no checksum in frame header)",
-                    name
-                );
-            }
-        }
-
-        #[cfg(not(feature = "hash"))]
+        // Verify the frame actually has a matching checksum in header/footer
+        let mut check_decoder = crate::decoding::FrameDecoder::new();
+        let mut check_source = compressed.as_slice();
+        check_decoder.reset(&mut check_source).unwrap();
+        check_decoder
+            .decode_blocks(
+                &mut check_source,
+                crate::decoding::BlockDecodingStrategy::All,
+            )
+            .unwrap();
+        let _ = check_decoder.collect().unwrap();
+        let checksum_from_data = check_decoder
+            .get_checksum_from_data()
+            .expect("frame must contain checksum when set_content_checksum(true)");
+        let calculated = check_decoder.get_calculated_checksum().unwrap();
+        assert_eq!(
+            checksum_from_data, calculated,
+            "Checksum mismatch for '{}': frame={} calculated={}",
+            name, checksum_from_data, calculated
+        );
         println!(
-            "  checksum: pattern='{}' (hash feature disabled, skipping verification)",
-            name
+            "  checksum OK: pattern='{}' checksum=0x{:08X}",
+            name, calculated
         );
     }
 }

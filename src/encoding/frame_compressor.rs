@@ -1,6 +1,5 @@
 //! Utilities and interfaces for encoding an entire frame. Allows reusing resources
 
-#[cfg(feature = "hash")]
 use crate::xxhash64::XxHash64;
 use alloc::vec::Vec;
 use core::convert::TryInto;
@@ -42,7 +41,9 @@ pub struct FrameCompressor<R: Read, W: Write, M: Matcher> {
     /// Cross-block match state for levels >= 3 (zstd match finder).
     /// Created lazily on the first block and reused across blocks within a frame.
     match_state: Option<MatchState>,
-    #[cfg(feature = "hash")]
+    /// Whether to append an RFC 8878 32-bit XXH64 content checksum footer
+    /// (defaults to `false`, matching reference `libzstd`).
+    content_checksum: bool,
     hasher: XxHash64,
 }
 
@@ -129,7 +130,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 seq_buf: Vec::new(),
             },
             match_state: None,
-            #[cfg(feature = "hash")]
+            content_checksum: false,
             hasher: XxHash64::with_seed(0),
         }
     }
@@ -152,7 +153,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             },
             match_state: None,
             compression_level,
-            #[cfg(feature = "hash")]
+            content_checksum: false,
             hasher: XxHash64::with_seed(0),
         }
     }
@@ -185,6 +186,19 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         self.dictionary.take()
     }
 
+    /// Enable or disable the RFC 8878 32-bit XXH64 content checksum footer
+    /// (defaults to `false`, matching reference `libzstd`).
+    pub fn set_content_checksum(&mut self, enable: bool) {
+        self.content_checksum = enable;
+    }
+
+    /// Returns whether frames compressed by this compressor include an RFC 8878
+    /// 32-bit XXH64 content checksum footer.
+    #[inline]
+    pub fn content_checksum(&self) -> bool {
+        self.content_checksum
+    }
+
     /// Compress the uncompressed data from the provided source as one Zstd frame and write it to the provided drain
     ///
     /// This will repeatedly call [Read::read] on the source to fill up blocks until the source returns 0 on the read call.
@@ -207,8 +221,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             self.state.fse_tables.of_previous = None;
         }
         self.match_state = None; // Reset cross-block state for new frame
-        #[cfg(feature = "hash")]
-        {
+        if self.content_checksum {
             self.hasher = XxHash64::with_seed(0);
         }
         let source = self.uncompressed_data.as_mut().unwrap();
@@ -229,7 +242,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         let header = FrameHeader {
             frame_content_size: None,
             single_segment: false,
-            content_checksum: cfg!(feature = "hash"),
+            content_checksum: self.content_checksum,
             dictionary_id: dict_id,
             window_size: Some(header_window_size(effective_level, &self.state.matcher)),
         };
@@ -268,8 +281,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 }
             }
             uncompressed_data.truncate(read_bytes);
-            #[cfg(feature = "hash")]
-            self.hasher.write(&uncompressed_data);
+            if self.content_checksum {
+                self.hasher.write(&uncompressed_data);
+            }
             if uncompressed_data.is_empty() {
                 let header = BlockHeader {
                     last_block: true,
@@ -369,12 +383,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             }
         }
 
-        // If the `hash` feature is enabled, then `content_checksum` is set to true in the header
-        // and a 32 bit hash is written at the end of the data.
-        #[cfg(feature = "hash")]
-        {
-            // Because we only have the data as a reader, we need to read all of it to calculate the checksum
-            // Possible TODO: create a wrapper around self.uncompressed data that hashes the data as it's read?
+        // If content checksums are enabled, write the low 32 bits of XXH64 at
+        // the end of the frame (RFC 8878 Section 3.1.2).
+        if self.content_checksum {
             let content_checksum = self.hasher.finish();
             drain
                 .write_all(&(content_checksum as u32).to_le_bytes())

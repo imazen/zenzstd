@@ -584,6 +584,21 @@ impl HuffmanTable {
         Some(out)
     }
 
+    /// Sum the exact Huffman bit cost of encoding `data` directly without
+    /// building a 256-bin histogram. Returns `None` if any byte has zero weight.
+    #[inline]
+    pub(crate) fn estimate_bits_slice(&self, data: &[u8]) -> Option<usize> {
+        let mut bits = 0usize;
+        for &b in data {
+            let nb = self.codes[b as usize].1;
+            if nb == 0 {
+                return None;
+            }
+            bits += nb as usize;
+        }
+        Some(bits)
+    }
+
     /// Assign zstd canonical Huffman codes in ascending `(weight, symbol)` order
     /// using bucket counts (zero sorting, zero heap allocation).
     pub(crate) fn build_from_weights_u8(weights: &[u8], max_num_bits: u8) -> Self {
