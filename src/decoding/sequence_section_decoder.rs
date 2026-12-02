@@ -10,10 +10,6 @@ use crate::decoding::errors::{DecodeSequenceError, DecompressBlockError, Execute
 use crate::fse::FSEDecoder;
 use alloc::vec::Vec;
 
-#[cfg(feature = "simd")]
-#[allow(unused_imports)]
-use archmage::prelude::*;
-
 /// Decode the provided source as a series of sequences into the supplied `target`.
 /// This is the old two-pass decode path, kept as a fallback for testing/validation.
 /// The fused decode_and_execute_sequences is used by default.
@@ -1082,7 +1078,6 @@ fn decode_seq_over56(
 /// stay strictly in registers.
 #[cfg_attr(feature = "simd", archmage::autoversion)]
 #[cfg_attr(not(feature = "simd"), inline(never))]
-#[allow(dead_code, clippy::too_many_arguments)]
 fn decode_seq_batch_fast(
     tabs: &PackedSeqTables,
     src_rem_io: &mut &[u8],
@@ -1182,7 +1177,6 @@ fn decode_seq_batch_fast(
 /// every hot path stays in GP registers without stack spills.
 #[cfg_attr(feature = "simd", archmage::autoversion)]
 #[cfg_attr(not(feature = "simd"), inline(never))]
-#[allow(dead_code, clippy::too_many_arguments)]
 fn execute_batch_fast_direct_in_window(
     batch: &[DecodedSeq],
     literals_buf: &[u8],
@@ -1407,7 +1401,6 @@ fn execute_batch_fast_direct_in_window(
 /// Stage 2b (general fast executor for streaming `window_base > 0` or `above_window == true`).
 #[cfg_attr(feature = "simd", archmage::autoversion)]
 #[cfg_attr(not(feature = "simd"), inline(never))]
-#[allow(dead_code, clippy::too_many_arguments)]
 fn execute_batch_fast_inner(
     batch: &[DecodedSeq],
     literals_buf: &[u8],
@@ -1744,32 +1737,15 @@ fn batched_decode_execute_to_slice(
 
             while seq_idx < last_idx && src_rem.len() >= 24 {
                 let target = (last_idx - seq_idx).min(SEQ_BATCH_SIZE);
-                let (count, packed_sums) = {
-                    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                    {
-                        archmage::incant!(decode_seq_batch_fast(
-                            tabs,
-                            &mut src_rem,
-                            &mut bits_consumed,
-                            &mut ll_st,
-                            &mut ml_st,
-                            &mut of_st,
-                            &mut batch[..target]
-                        ))
-                    }
-                    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-                    {
-                        decode_seq_batch_fast(
-                            tabs,
-                            &mut src_rem,
-                            &mut bits_consumed,
-                            &mut ll_st,
-                            &mut ml_st,
-                            &mut of_st,
-                            &mut batch[..target],
-                        )
-                    }
-                };
+                let (count, packed_sums) = decode_seq_batch_fast(
+                    tabs,
+                    &mut src_rem,
+                    &mut bits_consumed,
+                    &mut ll_st,
+                    &mut ml_st,
+                    &mut of_st,
+                    &mut batch[..target],
+                );
 
                 seq_idx += count;
                 let batch_ll = (packed_sums & 0xFFFF_FFFF) as usize;
@@ -1787,65 +1763,30 @@ fn batched_decode_execute_to_slice(
                     && pos + batch_out + 48 <= out.len()
                 {
                     let fast_res = if window_base == 0 && below_window {
-                        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                        {
-                            archmage::incant!(execute_batch_fast_direct_in_window(
-                                &batch[..count],
-                                literals_buf,
-                                &mut lit_pos,
-                                out,
-                                &mut pos,
-                                &mut off1,
-                                &mut off2,
-                                &mut off3
-                            ))
-                        }
-                        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-                        {
-                            execute_batch_fast_direct_in_window(
-                                &batch[..count],
-                                literals_buf,
-                                &mut lit_pos,
-                                out,
-                                &mut pos,
-                                &mut off1,
-                                &mut off2,
-                                &mut off3,
-                            )
-                        }
+                        execute_batch_fast_direct_in_window(
+                            &batch[..count],
+                            literals_buf,
+                            &mut lit_pos,
+                            out,
+                            &mut pos,
+                            &mut off1,
+                            &mut off2,
+                            &mut off3,
+                        )
                     } else {
-                        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                        {
-                            archmage::incant!(execute_batch_fast_inner(
-                                &batch[..count],
-                                literals_buf,
-                                &mut lit_pos,
-                                out,
-                                &mut pos,
-                                window_base,
-                                window_size,
-                                &mut off1,
-                                &mut off2,
-                                &mut off3,
-                                above_window
-                            ))
-                        }
-                        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-                        {
-                            execute_batch_fast_inner(
-                                &batch[..count],
-                                literals_buf,
-                                &mut lit_pos,
-                                out,
-                                &mut pos,
-                                window_base,
-                                window_size,
-                                &mut off1,
-                                &mut off2,
-                                &mut off3,
-                                above_window,
-                            )
-                        }
+                        execute_batch_fast_inner(
+                            &batch[..count],
+                            literals_buf,
+                            &mut lit_pos,
+                            out,
+                            &mut pos,
+                            window_base,
+                            window_size,
+                            &mut off1,
+                            &mut off2,
+                            &mut off3,
+                            above_window,
+                        )
                     };
                     match fast_res {
                         Ok(()) => Ok(()),
