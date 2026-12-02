@@ -2,7 +2,7 @@
 
 use crate::bit_io::BitReaderReversed;
 use crate::decoding::errors::HuffmanTableError;
-use crate::fse::{FSEDecoder, FSETable};
+use crate::fse::FSETable;
 use alloc::vec::Vec;
 
 /// The Zstandard specification limits the maximum length of a code to 11 bits.
@@ -270,7 +270,8 @@ impl HuffmanTable {
         self.bits.clear();
         self.bit_ranks.clear();
         self.rank_indexes.clear();
-        self.fse_table.reset();
+        // Keep `fse_table.decode` backing vec warm (clearing accuracy_log suffices).
+        self.fse_table.accuracy_log = 0;
     }
 
     /// Read from `source` and decode the input, populating the huffman decoding table.
@@ -328,9 +329,6 @@ impl HuffmanTable {
                 // Huffman headers are compressed using two interleaved
                 // FSE bitstreams, where the first state (decoder) handles
                 // even symbols, and the second handles odd symbols.
-                let mut dec1 = FSEDecoder::new(&self.fse_table);
-                let mut dec2 = FSEDecoder::new(&self.fse_table);
-
                 let compressed_start = bytes_used_by_fse_header;
                 let compressed_length = header as usize - bytes_used_by_fse_header;
 
@@ -360,39 +358,74 @@ impl HuffmanTable {
                     return Err(err::ExtraPadding { skipped_bits });
                 }
 
-                dec1.init_state(&mut br)?;
-                dec2.init_state(&mut br)?;
+                // Fast interleaved FSE weight decompression using table slice directly
+                // and a stack buffer (eliminates per-symbol Vec::push + BitReader overhead).
+                let fse_decode = &self.fse_table.decode;
+                let fse_mask = fse_decode.len() - 1;
+                let acc_log = self.fse_table.accuracy_log;
+                if acc_log == 0 {
+                    return Err(
+                        crate::decoding::errors::FSEDecoderError::TableIsUninitialized.into(),
+                    );
+                }
+                let mut st1 = fse_decode[(br.get_bits(acc_log) as usize) & fse_mask];
+                let mut st2 = fse_decode[(br.get_bits(acc_log) as usize) & fse_mask];
 
-                self.weights.clear();
+                let mut wbuf = [0u8; 256];
+                let mut wlen = 0usize;
 
-                // The two decoders take turns decoding a single symbol and updating their state.
+                // Fast loop while plenty of bits remain (acc_log <= 6 => 2 updates <= 12 bits).
+                while br.bits_remaining() >= 64 && wlen + 2 <= 255 {
+                    if br.bits_consumed() > 48 {
+                        br.refill_unconditional();
+                    }
+                    wbuf[wlen] = st1.symbol;
+                    wbuf[wlen + 1] = st2.symbol;
+                    wlen += 2;
+                    let add1 = br.peek_and_advance(st1.num_bits) as usize;
+                    let add2 = br.peek_and_advance(st2.num_bits) as usize;
+                    st1 = fse_decode[(st1.base_line as usize + add1) & fse_mask];
+                    st2 = fse_decode[(st2.base_line as usize + add2) & fse_mask];
+                }
+
+                // Exact tail loop matching the zstd end-of-stream check.
                 loop {
-                    let w = dec1.decode_symbol();
-                    self.weights.push(w);
-                    dec1.update_state(&mut br);
+                    wbuf[wlen] = st1.symbol;
+                    wlen += 1;
+                    let add1 = br.get_bits(st1.num_bits) as usize;
+                    st1 = fse_decode[(st1.base_line as usize + add1) & fse_mask];
 
                     if br.bits_remaining() <= -1 {
-                        //collect final states
-                        self.weights.push(dec2.decode_symbol());
+                        if wlen > 255 {
+                            return Err(err::TooManyWeights { got: wlen });
+                        }
+                        wbuf[wlen] = st2.symbol;
+                        wlen += 1;
                         break;
                     }
 
-                    let w = dec2.decode_symbol();
-                    self.weights.push(w);
-                    dec2.update_state(&mut br);
+                    if wlen >= 256 {
+                        return Err(err::TooManyWeights { got: wlen });
+                    }
+                    wbuf[wlen] = st2.symbol;
+                    wlen += 1;
+                    let add2 = br.get_bits(st2.num_bits) as usize;
+                    st2 = fse_decode[(st2.base_line as usize + add2) & fse_mask];
 
                     if br.bits_remaining() <= -1 {
-                        //collect final states
-                        self.weights.push(dec1.decode_symbol());
+                        if wlen > 255 {
+                            return Err(err::TooManyWeights { got: wlen });
+                        }
+                        wbuf[wlen] = st1.symbol;
+                        wlen += 1;
                         break;
                     }
-                    //maximum number of weights is 255 because we use u8 symbols and the last weight is inferred from the sum of all others
-                    if self.weights.len() > 255 {
-                        return Err(err::TooManyWeights {
-                            got: self.weights.len(),
-                        });
+                    if wlen > 255 {
+                        return Err(err::TooManyWeights { got: wlen });
                     }
                 }
+                self.weights.clear();
+                self.weights.extend_from_slice(&wbuf[..wlen]);
             }
             // If the header byte is greater than or equal to 128,
             // weights are directly represented, where each weight is

@@ -134,6 +134,10 @@ pub(super) struct SymEncode {
 pub struct FSETable {
     /// Per-symbol O(1) encoding parameters, indexed by symbol byte.
     pub(super) syms: [SymEncode; 256],
+    /// Compact hot-loop encoding table for sequence symbols `0..64`:
+    /// low 32 bits = `delta_nb_bits`, high 32 bits = `delta_find_state as u32`.
+    /// Fits in 512 bytes (8 cache lines) vs 4096 bytes for `syms`.
+    pub(super) syms_fast: [u64; 64],
     /// Flat state table storing `table_size + table_idx` values, padded to at
     /// least 512 entries when `table_size <= 512` for bounds-check-free indexing.
     pub(super) state_table: Vec<u16>,
@@ -159,7 +163,8 @@ impl FSETable {
 
     /// Zero-branch, zero-bounds-check FSE transition operating directly on
     /// `state = table_size + table_idx` with a fixed `&[u16; 512]` state table
-    /// (for all zstd sequence tables where `acc_log <= 9`, `table_size <= 512`).
+    /// (for all zstd sequence tables where `acc_log <= 9`, `table_size <= 512`,
+    /// `symbol < 64`).
     #[inline(always)]
     pub(crate) fn encode_state_512(
         &self,
@@ -167,10 +172,12 @@ impl FSETable {
         state: u32,
         st: &[u16; 512],
     ) -> (u32, u32, u32) {
-        let info = &self.syms[symbol as usize];
-        let nb = (state + info.delta_nb_bits) >> 16;
+        let packed = self.syms_fast[(symbol as usize) & 63];
+        let delta_nb_bits = packed as u32;
+        let delta_find_state = (packed >> 32) as i32;
+        let nb = (state + delta_nb_bits) >> 16;
         let diff = state & ((1u32 << nb) - 1);
-        let slot = (info.delta_find_state + (state >> nb) as i32) as usize;
+        let slot = (delta_find_state + (state >> nb) as i32) as usize;
         let next_state = st[slot & 511] as u32;
         (next_state, diff, nb)
     }
@@ -209,6 +216,7 @@ impl FSETable {
 
     /// Compute the exact serialized table description size in bits without
     /// allocating a temporary `Vec<u8>`.
+    #[allow(dead_code)]
     pub(crate) fn table_description_bits(&self) -> usize {
         let mut bits = 4usize; // acc_log - 5
         let mut probability_counter = 0usize;
@@ -312,13 +320,57 @@ pub fn build_table_from_data(
     build_table_from_counts(&counts[..=max_symbol], max_log, avoid_0_numbit)
 }
 
-pub(crate) fn build_table_from_counts(
+/// Compute the exact serialized FSE table description size in bits directly
+/// from normalized probabilities (without constructing `FSETable`).
+pub(crate) fn table_description_bits_from_probs(probs: &[i32], acc_log: u8) -> usize {
+    let mut bits = 4usize; // acc_log - 5
+    let mut probability_counter = 0usize;
+    let probability_sum = 1usize << acc_log;
+    let mut prob_idx = 0usize;
+
+    while probability_counter < probability_sum && prob_idx < probs.len() {
+        let max_remaining_value = probability_sum - probability_counter + 1;
+        let bits_to_write = max_remaining_value.ilog2() as usize + 1;
+        let low_threshold = ((1usize << bits_to_write) - 1) - max_remaining_value;
+
+        let prob = probs[prob_idx];
+        prob_idx += 1;
+        let value = (prob + 1) as usize;
+        if value < low_threshold {
+            bits += bits_to_write - 1;
+        } else {
+            bits += bits_to_write;
+        }
+
+        if prob == -1 {
+            probability_counter += 1;
+        } else if prob > 0 {
+            probability_counter += prob as usize;
+        } else {
+            let mut zeros = 0u8;
+            while prob_idx < probs.len() && probs[prob_idx] == 0 {
+                zeros += 1;
+                prob_idx += 1;
+                if zeros == 3 {
+                    bits += 2;
+                    zeros = 0;
+                }
+            }
+            bits += 2;
+        }
+    }
+    bits.div_ceil(8) * 8
+}
+
+/// Normalize symbol counts into `probs_out` (same length as `counts`) on the
+/// stack and return `acc_log`, without allocating or building `FSETable`.
+pub(crate) fn normalize_counts_into(
     counts: &[usize],
     max_log: u8,
     avoid_0_numbit: bool,
-) -> FSETable {
-    let mut probs = [0i32; 256];
-    let probs = &mut probs[..counts.len()];
+    probs: &mut [i32],
+) -> u8 {
+    probs.fill(0);
     let mut total = 0usize;
     let mut distinct = 0usize;
     let mut max_idx = 0usize;
@@ -353,8 +405,6 @@ pub(crate) fn build_table_from_counts(
     if distinct <= 1 {
         probs[max_idx] = table_size as i32;
     } else {
-        // Proportional normalization: prob[s] ≈ round(count[s] * table_size / total),
-        // with minimum 1 for every present symbol.
         let half_total = (total as u64) >> 1;
         let ts64 = table_size as u64;
         let tot64 = total as u64;
@@ -371,9 +421,6 @@ pub(crate) fn build_table_from_counts(
             probs[max_idx] += (table_size - sum) as i32;
         } else if sum > table_size {
             let mut excess = (sum - table_size) as i32;
-            // Absorb excess into the largest symbol when it can take it cleanly
-            // without distorting small probabilities; otherwise shave the largest
-            // symbols iteratively.
             if probs[max_idx] > excess + 1 {
                 probs[max_idx] -= excess;
             } else {
@@ -407,14 +454,23 @@ pub(crate) fn build_table_from_counts(
             probs[second_i] += redistribute;
             debug_assert!(probs[second_i] <= half);
         } else if let Some(dummy) = probs.iter_mut().find(|x| **x == 0) {
-            // Single non-zero symbol: give remainder to a zero-prob slot.
             *dummy = redistribute;
         } else {
-            // Only one element in slice, can't redistribute; undo.
             probs[max_idx] += redistribute;
         }
     }
 
+    acc_log
+}
+
+pub(crate) fn build_table_from_counts(
+    counts: &[usize],
+    max_log: u8,
+    avoid_0_numbit: bool,
+) -> FSETable {
+    let mut probs = [0i32; 256];
+    let probs = &mut probs[..counts.len()];
+    let acc_log = normalize_counts_into(counts, max_log, avoid_0_numbit, probs);
     build_table_from_probabilities(probs, acc_log)
 }
 
@@ -545,6 +601,7 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
     }
 
     // Step 2: compute per-symbol prefix offsets and branchless transition metadata.
+    let mut syms_fast = [0u64; 64];
     let mut sym_offset = [0u32; 256];
     let mut offset = 0u32;
     let ts32 = table_size as u32;
@@ -574,6 +631,10 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
             syms[symbol].delta_find_state = offset as i32 - p as i32;
             offset += p;
         }
+        if symbol < 64 {
+            syms_fast[symbol] = (syms[symbol].delta_nb_bits as u64)
+                | ((syms[symbol].delta_find_state as u32 as u64) << 32);
+        }
     }
     debug_assert_eq!(offset as usize, table_size);
 
@@ -597,6 +658,7 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
 
     FSETable {
         syms,
+        syms_fast,
         state_table,
         table_size,
         acc_log_val: acc_log,

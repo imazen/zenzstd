@@ -77,6 +77,7 @@ impl<W: io::Write> StreamingEncoder<W> {
                 block_scratch: Vec::new(),
                 lit_buf: Vec::new(),
                 seq_buf: Vec::new(),
+                seq_codes: Vec::new(),
             },
             is_first_block: true,
             match_state: None,

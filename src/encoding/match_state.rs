@@ -596,7 +596,7 @@ fn use_row_hash(params: &CompressionParams) -> bool {
     matches!(
         params.strategy,
         Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2
-    ) && params.search_log <= 4
+    ) && params.search_log <= 6
 }
 
 #[inline(always)]
@@ -768,7 +768,8 @@ impl MatchState {
     pub fn compress_block(&mut self, src: &[u8], params: &CompressionParams) -> CompressedBlock {
         let mut literals = Vec::new();
         let mut sequences = Vec::new();
-        self.compress_block_into(src, params, &mut literals, &mut sequences);
+        let lit_len = self.compress_block_into(src, params, &mut literals, &mut sequences);
+        literals.truncate(lit_len);
         CompressedBlock {
             literals,
             sequences,
@@ -779,8 +780,10 @@ impl MatchState {
     /// `full_prefix` (`&input[..block_end]`) starting at `block_start`, with
     /// zero copy into `self.history` and zero per-frame hash-table zeroing.
     ///
+    /// Returns the number of valid literal bytes written into `literals[..lit_len]`.
     /// Caller must call [`Self::prepare_for_slice`] once before block 0 and
     /// guarantee `full_prefix.len() < (1 << 29)`.
+    #[must_use]
     pub(crate) fn compress_slice_block_into(
         &mut self,
         full_prefix: &[u8],
@@ -788,7 +791,7 @@ impl MatchState {
         params: &CompressionParams,
         literals: &mut Vec<u8>,
         sequences: &mut Vec<SequenceOut>,
-    ) {
+    ) -> usize {
         if matches!(
             params.strategy,
             Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
@@ -796,41 +799,47 @@ impl MatchState {
             let block = self.compress_block_bt_on_slice(full_prefix, block_start, params);
             *literals = block.literals;
             *sequences = block.sequences;
-            return;
+            return literals.len();
         }
-        literals.clear();
         sequences.clear();
         if block_start >= full_prefix.len() {
-            return;
+            return 0;
         }
 
         let rep = self.rep_offsets;
         self.init_tables_for_strategy_epoch(params);
         let buf_base = self.buf_base;
 
-        match params.strategy {
-            Strategy::Fast => super::zstd_fast::compress_fast_dict_ext_into(
-                full_prefix,
-                block_start,
-                buf_base,
-                params,
-                &mut self.hash_table,
-                &rep,
-                literals,
-                sequences,
-            ),
-            Strategy::DFast => super::zstd_fast::compress_dfast_dict_ext_into(
-                full_prefix,
-                block_start,
-                buf_base,
-                params,
-                &mut self.hash_table,
-                &mut self.hash_table2,
-                &rep,
-                literals,
-                sequences,
-            ),
+        let (lit_len, rep_from_core) = match params.strategy {
+            Strategy::Fast => {
+                let (ll, final_rep) = super::zstd_fast::compress_fast_dict_ext_into(
+                    full_prefix,
+                    block_start,
+                    buf_base,
+                    params,
+                    &mut self.hash_table,
+                    &rep,
+                    literals,
+                    sequences,
+                );
+                (ll, Some(final_rep))
+            }
+            Strategy::DFast => {
+                let (ll, final_rep) = super::zstd_fast::compress_dfast_dict_ext_into(
+                    full_prefix,
+                    block_start,
+                    buf_base,
+                    params,
+                    &mut self.hash_table,
+                    &mut self.hash_table2,
+                    &rep,
+                    literals,
+                    sequences,
+                );
+                (ll, Some(final_rep))
+            }
             Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => {
+                literals.clear();
                 if use_row_hash(params) {
                     let row_table = self.row_hash.as_mut().unwrap();
                     super::zstd_lazy::compress_row_dict_ext_into(
@@ -878,28 +887,37 @@ impl MatchState {
                     *literals = block.literals;
                     *sequences = block.sequences;
                 }
+                (literals.len(), None)
             }
             Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
                 unreachable!()
             }
-        }
+        };
 
         self.high_water_mark = self
             .high_water_mark
             .max(buf_base.saturating_add(full_prefix.len() as u32));
         self.tables_populated = true;
-        self.update_rep_offsets(sequences);
+        if let Some(final_rep) = rep_from_core {
+            self.rep_offsets = final_rep;
+        } else {
+            self.update_rep_offsets(sequences);
+        }
+        lit_len
     }
 
     /// Compress a block into caller-owned reusable `literals` and `sequences`
     /// buffers, avoiding per-block heap allocations.
+    ///
+    /// Returns the number of valid literal bytes written into `literals[..lit_len]`.
+    #[must_use]
     pub(crate) fn compress_block_into(
         &mut self,
         src: &[u8],
         params: &CompressionParams,
         literals: &mut Vec<u8>,
         sequences: &mut Vec<SequenceOut>,
-    ) {
+    ) -> usize {
         if matches!(
             params.strategy,
             Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
@@ -907,12 +925,11 @@ impl MatchState {
             let block = self.compress_block_bt(src, params);
             *literals = block.literals;
             *sequences = block.sequences;
-            return;
+            return literals.len();
         }
-        literals.clear();
         sequences.clear();
         if src.is_empty() {
-            return;
+            return 0;
         }
 
         let rep = self.rep_offsets;
@@ -935,29 +952,36 @@ impl MatchState {
             self.prefill_tables_for_strategy(params, dict_len, buf_base);
         }
 
-        match params.strategy {
-            Strategy::Fast => super::zstd_fast::compress_fast_dict_ext_into(
-                &self.history,
-                dict_len,
-                buf_base,
-                params,
-                &mut self.hash_table,
-                &rep,
-                literals,
-                sequences,
-            ),
-            Strategy::DFast => super::zstd_fast::compress_dfast_dict_ext_into(
-                &self.history,
-                dict_len,
-                buf_base,
-                params,
-                &mut self.hash_table,
-                &mut self.hash_table2,
-                &rep,
-                literals,
-                sequences,
-            ),
+        let (lit_len, rep_from_core) = match params.strategy {
+            Strategy::Fast => {
+                let (ll, final_rep) = super::zstd_fast::compress_fast_dict_ext_into(
+                    &self.history,
+                    dict_len,
+                    buf_base,
+                    params,
+                    &mut self.hash_table,
+                    &rep,
+                    literals,
+                    sequences,
+                );
+                (ll, Some(final_rep))
+            }
+            Strategy::DFast => {
+                let (ll, final_rep) = super::zstd_fast::compress_dfast_dict_ext_into(
+                    &self.history,
+                    dict_len,
+                    buf_base,
+                    params,
+                    &mut self.hash_table,
+                    &mut self.hash_table2,
+                    &rep,
+                    literals,
+                    sequences,
+                );
+                (ll, Some(final_rep))
+            }
             Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => {
+                literals.clear();
                 if use_row_hash(params) {
                     let row_table = self.row_hash.as_mut().unwrap();
                     super::zstd_lazy::compress_row_dict_ext_into(
@@ -1005,11 +1029,12 @@ impl MatchState {
                     *literals = block.literals;
                     *sequences = block.sequences;
                 }
+                (literals.len(), None)
             }
             Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
                 unreachable!()
             }
-        }
+        };
 
         self.high_water_mark = self
             .high_water_mark
@@ -1017,7 +1042,12 @@ impl MatchState {
         if first_block || need_prefill {
             self.tables_populated = true;
         }
-        self.update_rep_offsets(sequences);
+        if let Some(final_rep) = rep_from_core {
+            self.rep_offsets = final_rep;
+        } else {
+            self.update_rep_offsets(sequences);
+        }
+        lit_len
     }
 
     fn prefill_tables_for_strategy(
@@ -1077,11 +1107,11 @@ impl MatchState {
         }
     }
 
-    fn ensure_row_hash_epoch(&mut self, row_log: u32) {
+    fn ensure_row_hash_epoch(&mut self, row_log: u32, chunks: usize) {
         match &mut self.row_hash {
-            Some(rh) if rh.row_log == row_log => {}
+            Some(rh) if rh.row_log == row_log && rh.chunks == chunks => {}
             _ => {
-                self.row_hash = Some(super::zstd_lazy::RowHashTable::new(row_log));
+                self.row_hash = Some(super::zstd_lazy::RowHashTable::new(row_log, chunks));
             }
         }
     }
@@ -1101,8 +1131,8 @@ impl MatchState {
             }
             Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => {
                 if use_row_hash(params) {
-                    let row_log = super::zstd_lazy::RowHashTable::row_log_for_params(params);
-                    self.ensure_row_hash_epoch(row_log);
+                    let (row_log, chunks) = super::zstd_lazy::RowHashTable::row_params(params);
+                    self.ensure_row_hash_epoch(row_log, chunks);
                 } else {
                     self.ensure_hash_table_no_clear(params.hash_log);
                     self.ensure_chain_table_no_clear(params.chain_log);
@@ -1380,7 +1410,7 @@ mod epoch_tests {
 
             // Prime tables at a normal epoch.
             ms.prepare_for_slice(&params, data.len());
-            ms.compress_slice_block_into(&data, 0, &params, &mut lits, &mut seqs);
+            let _ = ms.compress_slice_block_into(&data, 0, &params, &mut lits, &mut seqs);
             assert!(ms.high_water_mark > 1);
             assert!(!seqs.is_empty());
 
@@ -1391,15 +1421,15 @@ mod epoch_tests {
                 ms.buf_base, 1,
                 "wraparound must reset buf_base for L{level}"
             );
-            ms.compress_slice_block_into(&data, 0, &params, &mut lits, &mut seqs);
+            let _ = ms.compress_slice_block_into(&data, 0, &params, &mut lits, &mut seqs);
             assert!(!seqs.is_empty());
 
             // Also verify mid-frame history compaction wraparound.
             ms.reset(&params);
             ms.buf_base = (EPOCH_WRAP_LIMIT as u32) - (data.len() as u32) - 512;
             ms.high_water_mark = ms.buf_base;
-            ms.compress_block_into(&data[..4096], &params, &mut lits, &mut seqs);
-            ms.compress_block_into(&data[4096..], &params, &mut lits, &mut seqs);
+            let _ = ms.compress_block_into(&data[..4096], &params, &mut lits, &mut seqs);
+            let _ = ms.compress_block_into(&data[4096..], &params, &mut lits, &mut seqs);
             assert!(ms.buf_base < (EPOCH_WRAP_LIMIT as u32));
         }
     }

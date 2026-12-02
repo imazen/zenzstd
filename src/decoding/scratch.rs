@@ -27,6 +27,17 @@ pub(crate) const fn pack_seq_entry(
         | ((base_value as u64) << 32)
 }
 
+/// Decoded sequence tuple stored in `FSEScratch::seq_batch` between
+/// Stage 1 (bitstream decode) and Stage 2 (literal + match execution).
+#[derive(Copy, Clone, Default)]
+pub(crate) struct DecodedSeq {
+    pub(crate) ll: u32,
+    pub(crate) ml: u32,
+    pub(crate) of: u32,
+}
+
+pub(crate) const SEQ_BATCH_SIZE: usize = 128;
+
 /// Contiguous storage for all three pre-resolved sequence FSE tables so the
 /// hot sequence decoder uses a single base pointer register (`+0`, `+4096`, `+8192`)
 /// and loads each entry as a single `u64` instead of four narrow fields.
@@ -208,9 +219,16 @@ pub struct FSEScratch {
     /// Contiguous packed copy of `(ll, ml, of)` sequence tables for single-register
     /// addressing in the hot sequence decoder. Lazily allocated once per decoder.
     pub(crate) packed: Option<Box<PackedSeqTables>>,
+    /// Reusable batch buffer for Stage 1 -> Stage 2 sequence decode/execute
+    /// (avoids zeroing 1.5 KiB on the stack on every compressed block).
+    pub(crate) seq_batch: Vec<DecodedSeq>,
     pub(crate) packed_ll_ready: bool,
     pub(crate) packed_ml_ready: bool,
     pub(crate) packed_of_ready: bool,
+    /// Cached check: every active entry in `packed.of` has `extra_bits <= MAX_OFFSET_CODE`.
+    pub(crate) of_all_valid: bool,
+    /// Cached check: every active entry in `packed.ml` has `base_value >= 3`.
+    pub(crate) ml_all_nonzero: bool,
 
     /// Cached predefined decode tables. Built once on first use, then
     /// `restore_from_prebuilt` copies the decode array instead of recomputing.
@@ -242,13 +260,104 @@ impl FSEScratch {
             seq_ml: Vec::new(),
             seq_of: Vec::new(),
             packed: None,
+            seq_batch: Vec::new(),
             packed_ll_ready: false,
             packed_ml_ready: false,
             packed_of_ready: false,
+            of_all_valid: false,
+            ml_all_nonzero: false,
             predefined_ll: None,
             predefined_ml: None,
             predefined_of: None,
         }
+    }
+
+    /// Ensure `seq_batch` is allocated to `SEQ_BATCH_SIZE` once (never zeroed again).
+    #[inline(always)]
+    pub(crate) fn ensure_seq_batch(&mut self) {
+        if self.seq_batch.len() < SEQ_BATCH_SIZE {
+            self.seq_batch.resize(SEQ_BATCH_SIZE, DecodedSeq::default());
+        }
+    }
+
+    /// Lazily materialize `decode: Vec<Entry>` on all active FSE tables when an
+    /// RLE block or legacy decoder needs `FSEDecoder`.
+    pub(crate) fn ensure_decodes_built(
+        &mut self,
+    ) -> Result<(), crate::decoding::errors::FSETableError> {
+        self.literal_lengths.ensure_decode_built()?;
+        self.match_lengths.ensure_decode_built()?;
+        self.offsets.ensure_decode_built()?;
+        Ok(())
+    }
+
+    /// Single-pass FSECompressed table decode directly into `packed.ll`.
+    pub(crate) fn build_fse_packed_ll(
+        &mut self,
+        source: &[u8],
+        max_log: u8,
+        code_table: &[(u32, u8)],
+    ) -> Result<usize, crate::decoding::errors::FSETableError> {
+        let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
+        let bytes = self.literal_lengths.build_packed_decoder(
+            source,
+            max_log,
+            &mut dst.ll,
+            Some(code_table),
+        )?;
+        #[cfg(feature = "fuzz_exports")]
+        {
+            self.literal_lengths.ensure_decode_built()?;
+            crate::fse::build_seq_table_into(&mut self.seq_ll, &self.literal_lengths, code_table);
+        }
+        self.packed_ll_ready = true;
+        Ok(bytes)
+    }
+
+    /// Single-pass FSECompressed table decode directly into `packed.ml`.
+    pub(crate) fn build_fse_packed_ml(
+        &mut self,
+        source: &[u8],
+        max_log: u8,
+        code_table: &[(u32, u8)],
+    ) -> Result<usize, crate::decoding::errors::FSETableError> {
+        let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
+        let bytes = self.match_lengths.build_packed_decoder(
+            source,
+            max_log,
+            &mut dst.ml,
+            Some(code_table),
+        )?;
+        // Every symbol in 0..=MAX_MATCH_LENGTH_CODE has base_value >= 3 in ML_CODE_TABLE.
+        self.ml_all_nonzero = self.match_lengths.symbol_probabilities.len() <= code_table.len();
+        #[cfg(feature = "fuzz_exports")]
+        {
+            self.match_lengths.ensure_decode_built()?;
+            crate::fse::build_seq_table_into(&mut self.seq_ml, &self.match_lengths, code_table);
+        }
+        self.packed_ml_ready = true;
+        Ok(bytes)
+    }
+
+    /// Single-pass FSECompressed table decode directly into `packed.of`.
+    pub(crate) fn build_fse_packed_of(
+        &mut self,
+        source: &[u8],
+        max_log: u8,
+    ) -> Result<usize, crate::decoding::errors::FSETableError> {
+        let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
+        let bytes = self
+            .offsets
+            .build_packed_decoder(source, max_log, &mut dst.of, None)?;
+        // `offsets.max_symbol == MAX_OFFSET_CODE`, validated by `read_probabilities`.
+        self.of_all_valid = self.offsets.symbol_probabilities.len() <= MAX_OFFSET_CODE as usize + 1;
+        #[cfg(feature = "fuzz_exports")]
+        {
+            self.offsets.ensure_decode_built()?;
+            crate::fse::build_seq_table_offset_into(&mut self.seq_of, &self.offsets);
+        }
+        self.packed_of_ready = true;
+        Ok(bytes)
     }
 
     #[inline(always)]
@@ -283,10 +392,14 @@ impl FSEScratch {
             self.packed_ll_ready = other.packed_ll_ready;
             self.packed_ml_ready = other.packed_ml_ready;
             self.packed_of_ready = other.packed_of_ready;
+            self.of_all_valid = other.of_all_valid;
+            self.ml_all_nonzero = other.ml_all_nonzero;
         } else {
             self.packed_ll_ready = false;
             self.packed_ml_ready = false;
             self.packed_of_ready = false;
+            self.of_all_valid = false;
+            self.ml_all_nonzero = false;
         }
         // Don't copy predefined caches — they are decoder-lifetime, not per-frame.
     }
@@ -320,12 +433,17 @@ impl FSEScratch {
     pub(crate) fn update_packed_ml(&mut self, code_table: &[(u32, u8)]) {
         let active = self.match_lengths.decode.len().min(512);
         let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
+        let mut all_nonzero = true;
         for (slot, entry) in dst.ml[..active].iter_mut().zip(&self.match_lengths.decode) {
             let (base_value, extra_bits) = if (entry.symbol as usize) < code_table.len() {
                 code_table[entry.symbol as usize]
             } else {
+                all_nonzero = false;
                 (0, 0)
             };
+            if base_value < 3 {
+                all_nonzero = false;
+            }
             *slot = pack_seq_entry(
                 base_value,
                 entry.base_line as u16,
@@ -335,6 +453,7 @@ impl FSEScratch {
         }
         #[cfg(feature = "fuzz_exports")]
         crate::fse::build_seq_table_into(&mut self.seq_ml, &self.match_lengths, code_table);
+        self.ml_all_nonzero = all_nonzero;
         self.packed_ml_ready = true;
     }
 
@@ -342,8 +461,10 @@ impl FSEScratch {
     pub(crate) fn update_packed_of(&mut self) {
         let active = self.offsets.decode.len().min(256);
         let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
+        let mut max_eb = 0u8;
         for (slot, entry) in dst.of[..active].iter_mut().zip(&self.offsets.decode) {
             let code = entry.symbol;
+            max_eb = max_eb.max(code);
             *slot = pack_seq_entry(
                 1u32.wrapping_shl(u32::from(code)),
                 entry.base_line as u16,
@@ -353,6 +474,7 @@ impl FSEScratch {
         }
         #[cfg(feature = "fuzz_exports")]
         crate::fse::build_seq_table_offset_into(&mut self.seq_of, &self.offsets);
+        self.of_all_valid = max_eb <= MAX_OFFSET_CODE;
         self.packed_of_ready = true;
     }
 
@@ -467,6 +589,7 @@ impl FSEScratch {
                     }
                     self.seq_ml[..active].copy_from_slice(&cache.seq);
                 }
+                self.ml_all_nonzero = true;
                 self.packed_ml_ready = true;
                 return Ok(());
             }
@@ -530,6 +653,7 @@ impl FSEScratch {
                     }
                     self.seq_of[..active].copy_from_slice(&cache.seq);
                 }
+                self.of_all_valid = true;
                 self.packed_of_ready = true;
                 return Ok(());
             }

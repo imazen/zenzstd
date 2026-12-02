@@ -63,34 +63,37 @@ fn peer_encode_benchmarks(suite: &mut Suite) {
     let binary = load_decode_corpus();
     let small_4k = make_small_json(4096);
 
-    // Print ratio table once (outside timed loops).
-    eprintln!(
-        "\n=== Ratio table: zenzstd vs C zstd (1.6.0) vs mzstd (0.2.17) ===\n(source={} B, binary={} B, small_4k={} B)",
-        source.len(),
-        binary.len(),
-        small_4k.len()
-    );
-    for (name, data) in [
-        ("source", source.as_slice()),
-        ("binary", binary.as_slice()),
-        ("small_4k", small_4k.as_slice()),
-    ] {
-        for level in [-5, 1, 3, 7, 11, 15, 19] {
-            let mut z_enc = zenzstd::Compressor::new(zenzstd::CompressionLevel::Level(level));
-            let zen = z_enc.compress_to_vec(data, zenzstd::Unstoppable).unwrap();
-            let c = zstd::bulk::compress(data, level).unwrap();
-            let mut m_enc = mzstd::Compressor::new(
-                mzstd::EncoderConfig::default().with_level(mzstd::Level::try_from(level).unwrap()),
-            )
-            .unwrap();
-            let m = m_enc.compress(data).unwrap();
-            eprintln!(
-                "RATIO {name:<8} L{level:>2}: zen={:>7} ({:.3}x C)  c={:>7}  mzstd={:>7}",
-                zen.len(),
-                zen.len() as f64 / c.len() as f64,
-                c.len(),
-                m.len(),
-            );
+    // Print ratio table once (outside timed loops) unless skipped for focused profiling.
+    if std::env::var_os("ZENZSTD_SKIP_RATIOS").is_none() {
+        eprintln!(
+            "\n=== Ratio table: zenzstd vs C zstd (1.6.0) vs mzstd (0.2.17) ===\n(source={} B, binary={} B, small_4k={} B)",
+            source.len(),
+            binary.len(),
+            small_4k.len()
+        );
+        for (name, data) in [
+            ("source", source.as_slice()),
+            ("binary", binary.as_slice()),
+            ("small_4k", small_4k.as_slice()),
+        ] {
+            for level in [-5, 1, 3, 7, 11, 15, 19] {
+                let mut z_enc = zenzstd::Compressor::new(zenzstd::CompressionLevel::Level(level));
+                let zen = z_enc.compress_to_vec(data, zenzstd::Unstoppable).unwrap();
+                let c = zstd::bulk::compress(data, level).unwrap();
+                let mut m_enc = mzstd::Compressor::new(
+                    mzstd::EncoderConfig::default()
+                        .with_level(mzstd::Level::try_from(level).unwrap()),
+                )
+                .unwrap();
+                let m = m_enc.compress(data).unwrap();
+                eprintln!(
+                    "RATIO {name:<8} L{level:>2}: zen={:>7} ({:.3}x C)  c={:>7}  mzstd={:>7}",
+                    zen.len(),
+                    zen.len() as f64 / c.len() as f64,
+                    c.len(),
+                    m.len(),
+                );
+            }
         }
     }
 

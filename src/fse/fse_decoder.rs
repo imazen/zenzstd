@@ -1,4 +1,4 @@
-use crate::bit_io::{BitReader, BitReaderReversed};
+use crate::bit_io::BitReaderReversed;
 use crate::decoding::errors::{FSEDecoderError, FSETableError};
 use alloc::vec::Vec;
 
@@ -23,6 +23,7 @@ impl<'t> FSEDecoder<'t> {
     }
 
     /// Returns the byte associated with the symbol the internal cursor is pointing at.
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn decode_symbol(&self) -> u8 {
         self.state.symbol
@@ -42,6 +43,7 @@ impl<'t> FSEDecoder<'t> {
     }
 
     /// Advance the internal state to decode the next symbol in the bitstream.
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn update_state(&mut self, bits: &mut BitReaderReversed<'_>) {
         let num_bits = self.state.num_bits;
@@ -175,13 +177,153 @@ impl FSETable {
         self.symbol_counter.clear();
     }
 
+    /// Read probabilities from `source` and build directly into a pre-resolved
+    /// packed `u64` sequence table (`dst[..1 << acc_log]`) in a single pass,
+    /// avoiding building the intermediate `Vec<Entry>` table when decoding
+    /// non-RLE sequence blocks.
+    ///
+    /// `code_table`: `Some(&LL_CODE_TABLE)` or `Some(&ML_CODE_TABLE)` for LL/ML,
+    /// or `None` for offsets (`base_value = 1 << sym`, `extra_bits = sym`).
+    pub(crate) fn build_packed_decoder(
+        &mut self,
+        source: &[u8],
+        max_log: u8,
+        dst: &mut [u64],
+        code_table: Option<&[(u32, u8)]>,
+    ) -> Result<usize, FSETableError> {
+        self.accuracy_log = 0;
+        let bytes_read = self.read_probabilities(source, max_log)?;
+        self.build_packed_from_probabilities_inner(dst, code_table)?;
+        // Mark `self.decode` stale so `ensure_decode_built()` can lazily rebuild
+        // it if an RLE block later repeats this table.
+        self.decode.clear();
+        Ok(bytes_read)
+    }
+
+    /// Lazily materialize `self.decode` from `self.symbol_probabilities` if a
+    /// table was previously built directly into packed form and is later needed
+    /// by the RLE sequence decoder or dictionary copy path.
+    pub(crate) fn ensure_decode_built(&mut self) -> Result<(), FSETableError> {
+        if self.accuracy_log > 0
+            && self.decode.len() != (1usize << self.accuracy_log)
+            && !self.symbol_probabilities.is_empty()
+        {
+            self.build_decoding_table()?;
+        }
+        Ok(())
+    }
+
+    fn build_packed_from_probabilities_inner(
+        &self,
+        dst: &mut [u64],
+        code_table: Option<&[(u32, u8)]>,
+    ) -> Result<(), FSETableError> {
+        use crate::decoding::scratch::pack_seq_entry;
+
+        let num_syms = self.symbol_probabilities.len();
+        if num_syms > self.max_symbol as usize + 1 {
+            return Err(FSETableError::TooManySymbols { got: num_syms });
+        }
+
+        let acc_log = self.accuracy_log;
+        let table_size = 1usize << acc_log;
+        debug_assert!(table_size <= 512 && dst.len() >= table_size);
+        let dst = &mut dst[..table_size];
+
+        let mut negative_idx = table_size;
+        let mut sym_buf = [0u8; 512];
+        // Sequence tables have at most 53 symbols (LL<=36, ML<=53, OF<=32).
+        let mut symbol_next = [0u16; 64];
+
+        // 1. Place -1 probabilities at the top of the table directly in packed form.
+        for (symbol, &prob) in self.symbol_probabilities.iter().enumerate() {
+            if prob == -1 {
+                negative_idx -= 1;
+                let (base_value, extra_bits) = match code_table {
+                    Some(ct) => {
+                        if symbol < ct.len() {
+                            ct[symbol]
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                    None => (1u32.wrapping_shl(symbol as u32), symbol as u8),
+                };
+                dst[negative_idx] = pack_seq_entry(base_value, 0, extra_bits, acc_log);
+            }
+        }
+
+        // 2. Spread positive-probability symbols into compact byte buffer.
+        let step = (table_size >> 1) + (table_size >> 3) + 3;
+        let mask = table_size - 1;
+        let mut position = 0usize;
+
+        if negative_idx == table_size {
+            for (idx, &prob) in self.symbol_probabilities.iter().enumerate() {
+                if prob <= 0 {
+                    continue;
+                }
+                symbol_next[idx] = prob as u16;
+                let symbol = idx as u8;
+                for _ in 0..prob {
+                    sym_buf[position] = symbol;
+                    position = (position + step) & mask;
+                }
+            }
+        } else {
+            for (idx, &prob) in self.symbol_probabilities.iter().enumerate() {
+                if prob <= 0 {
+                    continue;
+                }
+                symbol_next[idx] = prob as u16;
+                let symbol = idx as u8;
+                for _ in 0..prob {
+                    sym_buf[position] = symbol;
+                    position = (position + step) & mask;
+                    while position >= negative_idx {
+                        position = (position + step) & mask;
+                    }
+                }
+            }
+        }
+
+        // 3. Emit packed entries directly in one pass.
+        let table_size_u32 = table_size as u32;
+        match code_table {
+            Some(ct) => {
+                for (slot, &sym) in dst[..negative_idx].iter_mut().zip(&sym_buf[..negative_idx]) {
+                    let s = sym as usize;
+                    let next_state = symbol_next[s] as u32;
+                    symbol_next[s] = (next_state + 1) as u16;
+                    let high_bit = (u32::BITS - 1) - next_state.leading_zeros();
+                    let nb = acc_log - high_bit as u8;
+                    let bl = ((next_state << nb) - table_size_u32) as u16;
+                    let (base_value, extra_bits) = if s < ct.len() { ct[s] } else { (0, 0) };
+                    *slot = pack_seq_entry(base_value, bl, extra_bits, nb);
+                }
+            }
+            None => {
+                for (slot, &sym) in dst[..negative_idx].iter_mut().zip(&sym_buf[..negative_idx]) {
+                    let s = sym as usize;
+                    let next_state = symbol_next[s] as u32;
+                    symbol_next[s] = (next_state + 1) as u16;
+                    let high_bit = (u32::BITS - 1) - next_state.leading_zeros();
+                    let nb = acc_log - high_bit as u8;
+                    let bl = ((next_state << nb) - table_size_u32) as u16;
+                    *slot = pack_seq_entry(1u32.wrapping_shl(s as u32), bl, sym, nb);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Build the actual decoding table after probabilities have been read into the table.
     /// After this function is called, the decoding process can begin.
     fn build_decoding_table(&mut self) -> Result<(), FSETableError> {
-        if self.symbol_probabilities.len() > self.max_symbol as usize + 1 {
-            return Err(FSETableError::TooManySymbols {
-                got: self.symbol_probabilities.len(),
-            });
+        let num_syms = self.symbol_probabilities.len();
+        if num_syms > self.max_symbol as usize + 1 {
+            return Err(FSETableError::TooManySymbols { got: num_syms });
         }
 
         let table_size = 1usize << self.accuracy_log;
@@ -218,14 +360,15 @@ impl FSETable {
         let step = (table_size >> 1) + (table_size >> 3) + 3;
         let mask = table_size - 1;
         let mut position = 0usize;
-        let mut symbol_next = [0u32; 256];
+        let mut symbol_next = [0u16; 256];
+        let sym_next = &mut symbol_next[..num_syms];
 
         if negative_idx == table_size {
             for (idx, &prob) in self.symbol_probabilities.iter().enumerate() {
                 if prob <= 0 {
                     continue;
                 }
-                symbol_next[idx] = prob as u32;
+                sym_next[idx] = prob as u16;
                 let symbol = idx as u8;
                 for _ in 0..prob {
                     decode[position].symbol = symbol;
@@ -237,7 +380,7 @@ impl FSETable {
                 if prob <= 0 {
                     continue;
                 }
-                symbol_next[idx] = prob as u32;
+                sym_next[idx] = prob as u16;
                 let symbol = idx as u8;
                 for _ in 0..prob {
                     decode[position].symbol = symbol;
@@ -253,8 +396,8 @@ impl FSETable {
         let table_size_u32 = table_size as u32;
         for entry in &mut decode[..negative_idx] {
             let symbol = entry.symbol as usize;
-            let next_state = symbol_next[symbol];
-            symbol_next[symbol] = next_state + 1;
+            let next_state = sym_next[symbol] as u32;
+            sym_next[symbol] = (next_state + 1) as u16;
             let high_bit = (u32::BITS - 1) - next_state.leading_zeros();
             let nb = acc_log - high_bit as u8;
             let bl = (next_state << nb) - table_size_u32;
@@ -268,10 +411,37 @@ impl FSETable {
     /// Read the accuracy log and the probability table from the source and return the number of bytes
     /// read. If the size of the table is larger than the provided `max_log`, return an error.
     fn read_probabilities(&mut self, source: &[u8], max_log: u8) -> Result<usize, FSETableError> {
-        self.symbol_probabilities.clear(); //just clear, we will fill a probability for each entry anyways. No need to force new allocs here
+        use crate::bit_io::GetBitsError;
 
-        let mut br = BitReader::new(source);
-        self.accuracy_log = ACC_LOG_OFFSET + (br.get_bits(4)? as u8);
+        self.symbol_probabilities.clear();
+        let total_bits = source.len() * 8;
+        if total_bits < 4 {
+            return Err(FSETableError::GetBitsError(
+                GetBitsError::NotEnoughRemainingBits {
+                    requested: 4,
+                    remaining: total_bits,
+                },
+            ));
+        }
+
+        #[inline(always)]
+        fn load_window(source: &[u8], byte_pos: usize) -> u64 {
+            if byte_pos + 8 <= source.len() {
+                u64::from_le_bytes(source[byte_pos..byte_pos + 8].try_into().unwrap())
+            } else {
+                let mut buf = [0u8; 8];
+                let avail = source.len().saturating_sub(byte_pos);
+                buf[..avail].copy_from_slice(&source[byte_pos..byte_pos + avail]);
+                u64::from_le_bytes(buf)
+            }
+        }
+
+        let mut byte_pos = 0usize;
+        let mut bit_buf = load_window(source, 0);
+        let mut bit_pos = 0u32;
+
+        self.accuracy_log = ACC_LOG_OFFSET + ((bit_buf & 0xF) as u8);
+        bit_pos += 4;
         if self.accuracy_log > max_log {
             return Err(FSETableError::AccLogTooBig {
                 got: self.accuracy_log,
@@ -282,51 +452,100 @@ impl FSETable {
             return Err(FSETableError::AccLogIsZero);
         }
 
-        let probability_sum = 1 << self.accuracy_log;
-        let mut probability_counter = 0;
+        let probability_sum = 1u32 << self.accuracy_log;
+        let mut probability_counter = 0u32;
+        let max_syms = self.max_symbol as usize + 1;
 
         while probability_counter < probability_sum {
+            if bit_pos >= 32 {
+                byte_pos += (bit_pos >> 3) as usize;
+                bit_pos &= 7;
+                bit_buf = load_window(source, byte_pos);
+            }
+
             let max_remaining_value = probability_sum - probability_counter + 1;
             let bits_to_read = highest_bit_set(max_remaining_value);
+            let consumed = byte_pos * 8 + bit_pos as usize;
+            if consumed + bits_to_read as usize > total_bits {
+                // Match BitReader's exact EOF error if fewer than `bits_to_read` bits remain
+                // (unless the smaller code fits in remaining bits, wait: preserve strict check).
+                let remaining = total_bits.saturating_sub(consumed);
+                let low_threshold = ((1u32 << bits_to_read) - 1) - max_remaining_value;
+                let mask = (1u32 << (bits_to_read - 1)) - 1;
+                let peek = (bit_buf >> bit_pos) as u32;
+                let small_value = peek & mask;
+                if !(remaining >= (bits_to_read - 1) as usize && small_value < low_threshold) {
+                    return Err(FSETableError::GetBitsError(
+                        GetBitsError::NotEnoughRemainingBits {
+                            requested: bits_to_read as usize,
+                            remaining,
+                        },
+                    ));
+                }
+            }
 
-            let unchecked_value = br.get_bits(bits_to_read as usize)? as u32;
-
-            let low_threshold = ((1 << bits_to_read) - 1) - (max_remaining_value);
-            let mask = (1 << (bits_to_read - 1)) - 1;
+            let unchecked_value = ((bit_buf >> bit_pos) as u32) & ((1u32 << bits_to_read) - 1);
+            let low_threshold = ((1u32 << bits_to_read) - 1) - max_remaining_value;
+            let mask = (1u32 << (bits_to_read - 1)) - 1;
             let small_value = unchecked_value & mask;
 
             let value = if small_value < low_threshold {
-                br.return_bits(1);
+                bit_pos += bits_to_read - 1;
                 small_value
-            } else if unchecked_value > mask {
-                unchecked_value - low_threshold
             } else {
-                unchecked_value
+                bit_pos += bits_to_read;
+                if unchecked_value > mask {
+                    unchecked_value - low_threshold
+                } else {
+                    unchecked_value
+                }
             };
-            //println!("{}, {}, {}", self.symbol_probablilities.len(), unchecked_value, value);
 
             let prob = (value as i32) - 1;
-
             self.symbol_probabilities.push(prob);
+
             if prob != 0 {
                 if prob > 0 {
                     probability_counter += prob as u32;
                 } else {
-                    // probability -1 counts as 1
-                    assert!(prob == -1);
+                    debug_assert!(prob == -1);
                     probability_counter += 1;
                 }
             } else {
-                //fast skip further zero probabilities
+                // Fast skip further zero probabilities (2 bits each).
                 loop {
-                    let skip_amount = br.get_bits(2)? as usize;
-
-                    self.symbol_probabilities
-                        .resize(self.symbol_probabilities.len() + skip_amount, 0);
+                    if bit_pos >= 56 {
+                        byte_pos += (bit_pos >> 3) as usize;
+                        bit_pos &= 7;
+                        bit_buf = load_window(source, byte_pos);
+                    }
+                    let c = byte_pos * 8 + bit_pos as usize;
+                    if c + 2 > total_bits {
+                        return Err(FSETableError::GetBitsError(
+                            GetBitsError::NotEnoughRemainingBits {
+                                requested: 2,
+                                remaining: total_bits.saturating_sub(c),
+                            },
+                        ));
+                    }
+                    let skip_amount = ((bit_buf >> bit_pos) & 3) as usize;
+                    bit_pos += 2;
+                    if skip_amount > 0 {
+                        let new_len = self.symbol_probabilities.len() + skip_amount;
+                        if new_len > max_syms {
+                            return Err(FSETableError::TooManySymbols { got: new_len });
+                        }
+                        self.symbol_probabilities.resize(new_len, 0);
+                    }
                     if skip_amount != 3 {
                         break;
                     }
                 }
+            }
+            if self.symbol_probabilities.len() > max_syms {
+                return Err(FSETableError::TooManySymbols {
+                    got: self.symbol_probabilities.len(),
+                });
             }
         }
 
@@ -337,19 +556,9 @@ impl FSETable {
                 symbol_probabilities: self.symbol_probabilities.clone(),
             });
         }
-        if self.symbol_probabilities.len() > self.max_symbol as usize + 1 {
-            return Err(FSETableError::TooManySymbols {
-                got: self.symbol_probabilities.len(),
-            });
-        }
 
-        let bytes_read = if br.bits_read().is_multiple_of(8) {
-            br.bits_read() / 8
-        } else {
-            (br.bits_read() / 8) + 1
-        };
-
-        Ok(bytes_read)
+        let bits_read = byte_pos * 8 + bit_pos as usize;
+        Ok(bits_read.div_ceil(8))
     }
 }
 
