@@ -432,7 +432,7 @@ pub enum DictionaryDecodeError {
         got: [u8; 4],
     },
     /// Dictionary header is shorter than the minimum 8 bytes (4-byte magic + 4-byte dict_id).
-    /// Returned by [`crate::decoding::dictionary::Dictionary::decode_dict`] before any indexing
+    /// Returned by [`crate::decoding::Dictionary::decode_dict`] before any indexing
     /// to prevent panics on truncated input.
     DictionaryTooShort {
         got: usize,

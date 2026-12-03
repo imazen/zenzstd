@@ -61,11 +61,11 @@ pub struct StreamingDecoder<READ: Read, DEC: BorrowMut<FrameDecoder>> {
     checksum_verified: bool,
 }
 
-/// Default decompression-output cap used by [`crate::stream::decode_all`] and
-/// [`crate::stream::copy_decode`]. 1 GiB is generous for legitimate use while
-/// still bounding the worst-case decompression-bomb output that fits in a Vec
-/// on a typical host. Use the `_unbounded` helpers if you genuinely trust the
-/// source.
+/// Default decompression-output cap used by [`crate::Decompressor`],
+/// `stream::decode_all`, and `stream::copy_decode`. 1 GiB is generous for
+/// legitimate use while still bounding the worst-case decompression-bomb output
+/// that fits in a `Vec` on a typical host. Disable the cap only when the source
+/// is fully trusted.
 pub const DEFAULT_DECODE_OUTPUT_CAP: usize = 1024 * 1024 * 1024;
 
 impl<READ: Read, DEC: BorrowMut<FrameDecoder>> StreamingDecoder<READ, DEC> {
@@ -153,8 +153,8 @@ impl<READ: Read, DEC: BorrowMut<FrameDecoder>> StreamingDecoder<READ, DEC> {
 
     /// Cap the total number of decompressed bytes this decoder will emit
     /// across all [`Read::read`] calls. Reads that would push the running
-    /// total past `max` fail with [`crate::io::ErrorKind::InvalidData`] rather
-    /// than continuing to allocate.
+    /// total past `max` fail with `InvalidData` (`std`) or [`crate::io::ErrorKind::Other`]
+    /// (`no_std`) rather than continuing to allocate.
     ///
     /// This protects against zstd "decompression bombs" where a small
     /// compressed payload (e.g. chained RLE blocks) expands to gigabytes or

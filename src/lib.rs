@@ -1,12 +1,27 @@
-//! A pure Rust implementation of the [Zstandard compression format](https://www.rfc-editor.org/rfc/rfc8878.pdf).
+//! A pure Rust implementation of the [Zstandard compression format](https://www.rfc-editor.org/rfc/rfc8878.pdf) (RFC 8878).
 //!
-//! `zenzstd` is a `#![forbid(unsafe_code)]` fork of [`ruzstd`](https://crates.io/crates/ruzstd),
-//! extended with full compression support (levels 1-22), SIMD acceleration, and conformance testing.
+//! `zenzstd` is an unconditionally `#![forbid(unsafe_code)]`, `#![no_std] + alloc`
+//! compressor and decompressor built on [`ruzstd`](https://crates.io/crates/ruzstd),
+//! extended with full compression (negative fast acceleration levels through
+//! optimal-parse level 22), Long-Distance Matching (LDM), `no_std` dictionary
+//! training ([`dict`]), cooperative cancellation ([`enough::Stop`]), and optional
+//! runtime-dispatched SIMD acceleration.
 //!
 //! ## Quick start
+//!
+//! For isolated calls, use the one-shot [`compress`] and [`decompress`] helpers:
+//!
+//! ```
+//! use zenzstd::CompressionLevel;
+//!
+//! let data = b"the quick brown fox jumps over the lazy dog, again and again";
+//! let compressed = zenzstd::compress(data, CompressionLevel::Default);
+//! let restored = zenzstd::decompress(&compressed, 64 * 1024).unwrap();
+//! assert_eq!(restored, data);
+//! ```
+//!
 //! Reuse [`Compressor`] and [`Decompressor`] across payloads to amortize
-//! internal table allocations, or use the one-shot [`compress`] / [`decompress`]
-//! wrappers for isolated calls:
+//! internal table and scratch buffer allocations:
 //!
 //! ```
 //! use zenzstd::{CompressionLevel, Compressor, Decompressor, Unstoppable};
@@ -20,29 +35,15 @@
 //! assert_eq!(restored, data);
 //! ```
 //!
-//! ## Decompression
-//! The [decoding] module contains the code for decompression.
-//! Decompression can be achieved by using the [`decoding::StreamingDecoder`]
-//! or the more low-level [`decoding::FrameDecoder`]
-//!
-//! ## Compression
-//! The [encoding] module contains the code for compression.
-//! Compression can be achieved by using the [`encoding::compress`]/[`encoding::compress_to_vec`]
-//! functions or [`encoding::FrameCompressor`]
+//! ## Streaming & low-level modules
+//! - `stream` (`std` feature): `zstd`-compatible `encode_all`, `decode_all`, `copy_encode`, `copy_decode`, `Encoder`, `Decoder`.
+//! - [`decoding`]: [`decoding::StreamingDecoder`], [`decoding::FrameDecoder`], [`decoding::Dictionary`].
+//! - [`encoding`]: `StreamingEncoder` (`std`), [`encoding::FrameCompressor`], [`encoding::EncoderDictionary`].
+//! - [`dict`]: `#![no_std] + alloc` RFC 8878 dictionary training.
 //!
 #![no_std]
-// Safe by default. The `unsafe-decompress` and `unsafe-compress` features
-// enable targeted unsafe optimizations in hot paths (unchecked indexing,
-// raw pointer copies). All unsafe code is isolated in `unsafe_ops` modules
-// and only active when the feature is explicitly opted into.
-#![cfg_attr(
-    not(any(feature = "unsafe-decompress", feature = "unsafe-compress")),
-    forbid(unsafe_code)
-)]
-#![cfg_attr(
-    any(feature = "unsafe-decompress", feature = "unsafe-compress"),
-    deny(unsafe_code)
-)]
+#![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(trivial_casts, trivial_numeric_casts)]
 
 #[cfg(feature = "std")]
@@ -158,18 +159,19 @@ pub(crate) mod xxhash64;
 /// Provides `encode_all`, `decode_all`, `copy_encode`, `copy_decode`,
 /// plus `Encoder` and `Decoder` type aliases.
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod stream;
 
+/// Minimal `Read`/`Write`/`Error` I/O abstraction (re-exports `std::io` when
+/// the `std` feature is enabled, or provides a `no_std + alloc` subset otherwise).
 #[cfg(feature = "std")]
-pub mod io_std;
+#[path = "io_std.rs"]
+pub mod io;
 
-#[cfg(feature = "std")]
-pub use io_std as io;
-
+/// Minimal `Read`/`Write`/`Error` I/O abstraction (re-exports `std::io` when
+/// the `std` feature is enabled, or provides a `no_std + alloc` subset otherwise).
 #[cfg(not(feature = "std"))]
-pub mod io_nostd;
-
-#[cfg(not(feature = "std"))]
-pub use io_nostd as io;
+#[path = "io_nostd.rs"]
+pub mod io;
 
 mod tests;

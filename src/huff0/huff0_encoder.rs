@@ -660,10 +660,8 @@ impl HuffmanTable {
     #[inline]
     pub(crate) fn estimate_bits(&self, counts: &[u32; 256], max_sym: usize) -> Option<usize> {
         let mut total = 0usize;
-        for sym in 0..=max_sym {
-            let c = counts[sym];
+        for (&c, &(_, nb)) in counts[..=max_sym].iter().zip(&self.codes[..=max_sym]) {
             if c > 0 {
-                let nb = self.codes[sym].1;
                 if nb == 0 {
                     return None;
                 }

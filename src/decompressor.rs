@@ -29,13 +29,13 @@ pub struct DecompressOutcome {
 impl DecompressOutcome {
     /// Number of compressed input bytes consumed.
     #[inline]
-    pub fn input_consumed(&self) -> usize {
+    pub const fn input_consumed(&self) -> usize {
         self.input_consumed
     }
 
     /// Number of decompressed output bytes written.
     #[inline]
-    pub fn output_written(&self) -> usize {
+    pub const fn output_written(&self) -> usize {
         self.output_written
     }
 }
@@ -65,6 +65,15 @@ pub struct Decompressor {
     decoder: FrameDecoder,
     max_output_size: Option<usize>,
     checksum_policy: ChecksumPolicy,
+}
+
+impl core::fmt::Debug for Decompressor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Decompressor")
+            .field("max_output_size", &self.max_output_size)
+            .field("checksum_policy", &self.checksum_policy)
+            .finish()
+    }
 }
 
 impl Default for Decompressor {
@@ -120,6 +129,18 @@ impl Decompressor {
     #[inline]
     pub fn checksum_policy(&self) -> ChecksumPolicy {
         self.checksum_policy
+    }
+
+    /// Builder-style registration of a pre-parsed [`Dictionary`].
+    pub fn with_dictionary(mut self, dict: Dictionary) -> Self {
+        self.add_dictionary(dict);
+        self
+    }
+
+    /// Builder-style parsing and registration of a formatted RFC 8878 dictionary.
+    pub fn with_dictionary_bytes(mut self, raw_dict: &[u8]) -> Result<Self, DecompressError> {
+        self.add_dictionary_bytes(raw_dict)?;
+        Ok(self)
     }
 
     /// Register a pre-parsed [`Dictionary`] for frames referencing its ID.

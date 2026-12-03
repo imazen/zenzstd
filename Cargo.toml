@@ -10,32 +10,44 @@ keywords = ["zstd", "zstandard", "compression", "decompression", "no_std"]
 categories = ["compression", "no-std"]
 readme = "README.crates.md"
 exclude = [
-    "docs/",
-    "apidoc/",
-    "vendor/",
-    "decodecorpus_files/",
-    "fuzz/",
-    "dict_tests/",
-    "benchmarks/",
-    ".github/",
-    "benches/",
-    "test_fixtures/",
-    ".gitignore",
-    ".gitattributes",
-    "perf.data",
-    "perf.data.old",
-    "flamegraph.svg",
-    "CLAUDE.md",
-    "CONTEXT-HANDOFF.md",
-    "FEEDBACK.md",
-    ".claude/",
-    ".superwork/",
-    ".zenbench/",
-    "copter-report/",
-    "Cross.toml",
-    "justfile",
-    "Cargo.toml.original.txt",
+    "/docs/",
+    "/apidoc/",
+    "/vendor/",
+    "/decodecorpus_files/",
+    "/fuzz/",
+    "/dict_tests/",
+    "/benchmarks/",
+    "/.github/",
+    "/benches/",
+    "/tests/",
+    "/examples/",
+    "/assets/",
+    "/test_fixtures/",
+    "/.gitignore",
+    "/.gitattributes",
+    "/.gitmodules",
+    "/codecov.yml",
+    "/perf.data",
+    "/perf.data.old",
+    "/flamegraph.svg",
+    "/AGENTS.md",
+    "/CLAUDE.md",
+    "/CONTEXT-HANDOFF.md",
+    "/FEEDBACK.md",
+    "/.agents/",
+    "/.claude/",
+    "/.debug/",
+    "/.superwork/",
+    "/.zenbench/",
+    "/copter-report/",
+    "/Cross.toml",
+    "/justfile",
+    "/Cargo.toml.original.txt",
 ]
+
+[package.metadata.docs.rs]
+features = ["std", "simd", "dict_builder"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["hash", "std", "simd"]
@@ -46,14 +58,6 @@ hash = []
 dict_builder = ["std", "dep:fastrand"]
 fuzz_exports = []
 simd = ["dep:archmage", "dep:magetypes"]
-# Unsafe optimizations — opt-in only. These use unchecked indexing and raw
-# pointer copies in hot paths to eliminate bounds checks. All unsafe code is
-# isolated in `unsafe_ops` modules with safety invariants documented.
-unsafe-decompress = []
-unsafe-compress = []
-
-[lints.rust]
-unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("avx512", "unsafe-decompress", "unsafe-compress"))'] }
 
 [lints.clippy]
 too_many_arguments = "allow"

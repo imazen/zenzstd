@@ -8,14 +8,14 @@ use alloc::vec::Vec;
 extern crate std;
 
 #[cfg(all(test, not(feature = "std")))]
-impl crate::io_nostd::Read for std::fs::File {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::io_nostd::Error> {
+impl crate::io::Read for std::fs::File {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::io::Error> {
         std::io::Read::read(self, buf).map_err(|e| {
             if e.get_ref().is_none() {
-                crate::io_nostd::Error::from(crate::io_nostd::ErrorKind::Other)
+                crate::io::Error::from(crate::io::ErrorKind::Other)
             } else {
-                crate::io_nostd::Error::new(
-                    crate::io_nostd::ErrorKind::Other,
+                crate::io::Error::new(
+                    crate::io::ErrorKind::Other,
                     alloc::boxed::Box::new(e.into_inner().unwrap()),
                 )
             }

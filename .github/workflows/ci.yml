@@ -2,15 +2,15 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    tags: ['v*', '*-v*']
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
 
-# Superseded runs only waste runner queue — particularly the macOS
-# jobs, which wait on GitHub's scarcest pool. Only the newest
-# commit's run matters per ref.
+# Superseded runs only waste runner queue — particularly the macOS and
+# Windows ARM jobs, which wait on GitHub's scarcest pools.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -18,46 +18,80 @@ concurrency:
 jobs:
   test:
     name: Test (${{ matrix.os }})
+    if: github.repository_owner == 'imazen'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-11-arm, macos-latest]
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+          - windows-11-arm
+          - ubuntu-24.04-arm
     steps:
       - name: Disable CRLF conversion
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test
+      - run: cargo test --lib --tests --examples
+      - run: cargo test --doc
 
-  test-no-default:
-    name: Test (no_std)
+  test-features:
+    name: Test (no_std, features, regression, wasm32)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --no-default-features --lib
-
-  test-all-features:
-    name: Test (hash + dict_builder)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --features "hash,dict_builder"
+      - name: Test no_std (scalar)
+        run: cargo test --no-default-features --lib
+      - name: Test no_std (simd)
+        run: cargo test --no-default-features --features simd --lib
+      - name: Test hash + dict_builder
+        run: cargo test --features "hash,dict_builder" --lib --tests
+      - name: Test fuzz regression seeds
+        run: cargo test --features fuzz_exports --test fuzz_regression
+      - name: Check benches compile
+        run: cargo test --no-run --benches --features simd
+      - name: Check wasm32-unknown-unknown (scalar & simd128)
+        run: |
+          cargo check --target wasm32-unknown-unknown --no-default-features
+          cargo check --target wasm32-unknown-unknown --no-default-features --features simd
+          RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --no-default-features --features simd
+
+  test-i686:
+    name: Test (i686-unknown-linux-gnu)
+    if: github.repository_owner == 'imazen'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-unknown-linux-gnu
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - uses: Swatinem/rust-cache@v2
+      - name: Test lib on 32-bit i686
+        run: cross test --target i686-unknown-linux-gnu --lib --features "hash,std,simd,dict_builder"
 
   conformance:
     name: Conformance
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
@@ -67,34 +101,58 @@ jobs:
 
   clippy:
     name: Clippy
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy -- -D warnings
-      - run: cargo clippy --no-default-features -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --no-default-features --lib -- -D warnings
 
   fmt:
     name: Format
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - run: cargo fmt --check
 
-  msrv:
-    name: MSRV (1.89)
+  docs:
+    name: Rustdoc
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
+
+  package:
+    name: Package
+    if: github.repository_owner == 'imazen'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo package
+
+  msrv:
+    name: MSRV (1.89)
+    if: github.repository_owner == 'imazen'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.89"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check
+      - run: cargo check --all-features
       - run: cargo check --no-default-features

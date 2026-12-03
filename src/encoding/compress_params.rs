@@ -50,12 +50,14 @@ impl CompressionParams {
     }
 
     /// Returns the hash table size in entries: `1 << hash_log`.
+    #[cfg(test)]
     #[inline]
     pub fn hash_table_size(&self) -> usize {
         1 << self.hash_log
     }
 
     /// Returns the chain table size in entries: `1 << chain_log`.
+    #[cfg(test)]
     #[inline]
     pub fn chain_table_size(&self) -> usize {
         1 << self.chain_log

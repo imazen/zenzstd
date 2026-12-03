@@ -1,5 +1,5 @@
 # zenzstd public API — additions from non-default features
-# features: dict_builder,fuzz_exports,hash,simd,std,unsafe-compress,unsafe-decompress
+# features: dict_builder,fuzz_exports,hash,simd,std
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -13,19 +13,19 @@
 #   pub types (struct/enum/trait/alias)        14
 #   pub consts/statics                          1
 #   free functions                              7
-#   inherent methods                           55
+#   inherent methods                           56
 #   struct fields                              38
-#   trait roster entries (type × trait)        17
+#   trait roster entries (type × trait)        22
 #   auto-trait-complete types                  14
 #
 # per-module pub lines:
-#   (root)                            4
+#   (root)                            5
 #   decoding                         54
 #   dictionary                        2
 #   fse                              41
 #   huff0                            21
 
-## items (118 lines)
+## items (119 lines)
 
 pub mod decoding::dictionary
 pub struct decoding::dictionary::Dictionary
@@ -145,24 +145,26 @@ pub fn huff0::HuffmanTable::reinit_from(&mut self, &Self)
 pub fn huff0::HuffmanTable::reset(&mut self)
 pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new_with_dict(READ, decoding::dictionary::Dictionary) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
 pub fn Decompressor::add_dictionary(&mut self, decoding::dictionary::Dictionary) -> &mut Self
+pub fn Decompressor::with_dictionary(self, decoding::dictionary::Dictionary) -> Self
 
-## trait impls (9 types)
+## trait impls (10 types)
 
-decoding::scratch::FSEScratch: Default
-decoding::scratch::HuffmanScratch: Default
+decoding::dictionary::Dictionary: Clone, Debug
+decoding::scratch::FSEScratch: Clone, Default
+decoding::scratch::HuffmanScratch: Clone, Default
 fse::Entry: Clone, Copy, Debug
 fse::FSETable: Clone, Debug
 fse::SeqEntry: Clone, Copy, Debug
 fse::fse_encoder::FSETable: Clone, Debug
 huff0::Entry: Clone, Copy, Debug
-huff0::HuffmanTable: Default
+huff0::HuffmanTable: Clone, Default
 huff0::huff0_encoder::HuffmanTable: Clone
 
 ## auto traits
 
 14 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 
-## removed by features (17 lines)
+## removed by features (22 lines)
 
 impl decoding::Dictionary
 pub fn decoding::Dictionary::content(&self) -> &[u8]
@@ -170,6 +172,10 @@ pub fn decoding::Dictionary::decode_dict(&[u8]) -> core::result::Result<decoding
 pub fn decoding::Dictionary::id(&self) -> u32
 pub fn decoding::Dictionary::new_raw(u32, alloc::vec::Vec<u8>) -> Self
 pub fn decoding::Dictionary::offset_history(&self) -> [u32; 3]
+impl core::clone::Clone for decoding::Dictionary
+pub fn decoding::Dictionary::clone(&self) -> decoding::Dictionary
+impl core::fmt::Debug for decoding::Dictionary
+pub fn decoding::Dictionary::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Freeze for decoding::Dictionary
 impl core::marker::Send for decoding::Dictionary
 impl core::marker::Sync for decoding::Dictionary
@@ -181,3 +187,4 @@ pub fn decoding::FrameDecoder::add_dict(&mut self, decoding::Dictionary) -> core
 pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new_with_dict(READ, decoding::Dictionary) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
 pub fn decoding::StreamingDecoder<READ, decoding::FrameDecoder>::new_with_dict(READ, decoding::Dictionary) -> core::result::Result<decoding::StreamingDecoder<READ, decoding::FrameDecoder>, decoding::errors::FrameDecoderError>
 pub fn Decompressor::add_dictionary(&mut self, decoding::Dictionary) -> &mut Self
+pub fn Decompressor::with_dictionary(self, decoding::Dictionary) -> Self

@@ -9,6 +9,7 @@ use crate::decoding::scratch::HuffmanScratch;
 /// during sequence execution.
 ///
 /// <https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#dictionary-format>
+#[derive(Clone)]
 pub struct Dictionary {
     /// A 4 byte value used by decoders to check if they can use
     /// the correct dictionary. This value must not be zero.
@@ -48,6 +49,16 @@ pub struct Dictionary {
 
 /// This 4 byte (little endian) magic number refers to the start of a dictionary
 pub const MAGIC_NUM: [u8; 4] = [0x37, 0xA4, 0x30, 0xEC];
+
+impl core::fmt::Debug for Dictionary {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Dictionary")
+            .field("id", &self.id)
+            .field("content_len", &self.dict_content.len())
+            .field("offset_hist", &self.offset_hist)
+            .finish()
+    }
+}
 
 impl Dictionary {
     /// Create a raw-content dictionary (without pre-trained entropy tables)

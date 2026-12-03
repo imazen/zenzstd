@@ -188,6 +188,7 @@ impl DecoderScratch {
     }
 }
 
+#[derive(Clone)]
 pub struct HuffmanScratch {
     pub table: HuffmanTable,
     pub(crate) weight_fse: [u32; 64],
@@ -210,6 +211,7 @@ impl Default for HuffmanScratch {
     }
 }
 
+#[derive(Clone)]
 pub struct FSEScratch {
     pub offsets: FSETable,
     pub of_rle: Option<u8>,

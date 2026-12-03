@@ -64,10 +64,10 @@ impl RepCodes {
 
     /// Update repcodes after encoding a sequence with the given `off_base`.
     ///
-    /// - off_base 1: rep[0] used, no rotation needed.
-    /// - off_base 2: swap rep[0] and rep[1].
-    /// - off_base 3: rotate rep[2] to front.
-    /// - off_base >= 4: push real offset, shift others down.
+    /// - `off_base` 1: `rep[0]` used, no rotation needed.
+    /// - `off_base` 2: swap `rep[0]` and `rep[1]`.
+    /// - `off_base` 3: rotate `rep[2]` to front.
+    /// - `off_base >= 4`: push real offset, shift others down.
     #[inline]
     pub fn update(&mut self, off_base: u32, lit_len: u32) {
         if off_base >= 4 {
@@ -693,36 +693,6 @@ impl MatchState {
             .max(self.buf_base.saturating_add(block_end as u32));
     }
 
-    /// Ensure the hash table is sized for `hash_log`, clearing it.
-    pub fn ensure_hash_table(&mut self, hash_log: u32) {
-        let size = 1usize << hash_log;
-        if self.table_hash_log != hash_log || self.hash_table.len() != size {
-            self.hash_table.resize(size, 0);
-            self.table_hash_log = hash_log;
-        }
-        self.hash_table.fill(0);
-    }
-
-    /// Ensure the secondary hash table is sized for `hash_log`, clearing it.
-    pub fn ensure_hash_table2(&mut self, hash_log: u32) {
-        let size = 1usize << hash_log;
-        if self.table_hash_log2 != hash_log || self.hash_table2.len() != size {
-            self.hash_table2.resize(size, 0);
-            self.table_hash_log2 = hash_log;
-        }
-        self.hash_table2.fill(0);
-    }
-
-    /// Ensure the chain table is sized for `chain_log`, clearing it.
-    pub fn ensure_chain_table(&mut self, chain_log: u32) {
-        let size = 1usize << chain_log;
-        if self.table_chain_log != chain_log || self.chain_table.len() != size {
-            self.chain_table.resize(size, 0);
-            self.table_chain_log = chain_log;
-        }
-        self.chain_table.fill(0);
-    }
-
     /// Get the current repeat offsets.
     pub fn rep_offsets(&self) -> &[u32; 3] {
         &self.rep_offsets
@@ -748,21 +718,6 @@ impl MatchState {
         self.window_size
     }
 
-    /// Get mutable reference to hash table.
-    pub fn hash_table_mut(&mut self) -> &mut Vec<u32> {
-        &mut self.hash_table
-    }
-
-    /// Get mutable reference to secondary hash table.
-    pub fn hash_table2_mut(&mut self) -> &mut Vec<u32> {
-        &mut self.hash_table2
-    }
-
-    /// Get mutable reference to chain table.
-    pub fn chain_table_mut(&mut self) -> &mut Vec<u32> {
-        &mut self.chain_table
-    }
-
     /// Compress a block using persistent cross-block state.
     ///
     /// Appends `src` directly to the continuous `history` buffer so hash/chain
@@ -770,6 +725,7 @@ impl MatchState {
     /// or table shifts. Compaction only triggers once `history` exceeds
     /// `window_size + slack`, and always drops a `chain_table.len()`-aligned
     /// prefix so `pos & chain_mask` slot alignment is preserved.
+    #[cfg(test)]
     pub fn compress_block(&mut self, src: &[u8], params: &CompressionParams) -> CompressedBlock {
         let mut literals = Vec::new();
         let mut sequences = Vec::new();

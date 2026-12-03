@@ -48,6 +48,18 @@ pub struct Compressor {
     frame_scratch: Vec<u8>,
 }
 
+impl core::fmt::Debug for Compressor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Compressor")
+            .field("level", &self.level)
+            .field("content_checksum", &self.content_checksum)
+            .field("ldm", &self.ldm)
+            .field("window_log", &self.window_log)
+            .field("dictionary_id", &self.dictionary.as_ref().map(|d| d.id))
+            .finish()
+    }
+}
+
 impl Default for Compressor {
     fn default() -> Self {
         Self::new(CompressionLevel::Default)
@@ -161,9 +173,7 @@ impl Compressor {
 
     /// Parse a formatted RFC 8878 dictionary and attach it to this compressor.
     pub fn with_formatted_dictionary(mut self, raw_dict: &[u8]) -> Result<Self, CompressError> {
-        let dict = EncoderDictionary::from_formatted(raw_dict)
-            .map_err(|_| CompressError::InvalidDictionary)?;
-        self.dictionary = Some(dict);
+        self.set_formatted_dictionary(raw_dict)?;
         Ok(self)
     }
 
@@ -171,6 +181,17 @@ impl Compressor {
     pub fn set_dictionary(&mut self, dict: EncoderDictionary) -> &mut Self {
         self.dictionary = Some(dict);
         self
+    }
+
+    /// Parse a formatted RFC 8878 dictionary and set it for subsequent frames.
+    pub fn set_formatted_dictionary(
+        &mut self,
+        raw_dict: &[u8],
+    ) -> Result<&mut Self, CompressError> {
+        let dict = EncoderDictionary::from_formatted(raw_dict)
+            .map_err(|_| CompressError::InvalidDictionary)?;
+        self.dictionary = Some(dict);
+        Ok(self)
     }
 
     /// Remove any attached dictionary.
@@ -182,7 +203,7 @@ impl Compressor {
     /// Conservative upper bound on the compressed Zstandard frame size (in
     /// bytes) for an input of `input_len` bytes, matching `ZSTD_compressBound`.
     #[inline]
-    pub fn compress_bound(input_len: usize) -> usize {
+    pub const fn compress_bound(input_len: usize) -> usize {
         let extra = if input_len < 128 * 1024 {
             (128 * 1024 - input_len) >> 11
         } else {

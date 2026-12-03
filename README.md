@@ -14,9 +14,14 @@
   </picture>
 </a>
 
-A pure-Rust [Zstandard](https://www.rfc-editor.org/rfc/rfc8878) (RFC 8878, Yann Collet) compressor and decompressor. `#![forbid(unsafe_code)]` by default and `no_std + alloc`, so it runs anywhere from servers to embedded targets to WebAssembly.
+A pure-Rust [Zstandard](https://www.rfc-editor.org/rfc/rfc8878) (RFC 8878, Yann Collet) compressor and decompressor. Unconditionally `#![forbid(unsafe_code)]`, `#![no_std] + alloc`, MSRV 1.89, running on x86_64, aarch64, i686, and WebAssembly (`wasm32` / `simd128`).
 
-The decoder builds on the well-maintained [`ruzstd`](https://crates.io/crates/ruzstd) decoder (39M+ downloads). `zenzstd` adds a full compressor (fast negative levels through optimal-parse level 22), Long-Distance Matching (LDM), `no_std` dictionary training, `std::io` streaming encode/decode, cooperative cancellation, and optional SIMD acceleration via [archmage](https://crates.io/crates/archmage).
+The decoder builds on the well-maintained [`ruzstd`](https://crates.io/crates/ruzstd) decoder (39M+ downloads). `zenzstd` adds a full compressor (fast negative levels through optimal-parse level 22), Long-Distance Matching (LDM), `no_std` dictionary training, `std::io` streaming encode/decode, cooperative cancellation, and optional runtime-dispatched SIMD acceleration via [archmage](https://crates.io/crates/archmage).
+
+## Status
+
+- **Production-tested codec core, pre-1.0 evolving API:** Bidirectionally verified against reference C `libzstd` across compression levels `-131_072..=22`, dictionaries, LDM, multi-frame streams, and the RFC 8878 decode corpus, backed by 6 continuous `cargo-fuzz` targets.
+- **Not yet supported:** Built-in multi-threaded single-frame compression (both `Compressor` and `Decompressor` are `Send + Sync` so callers can parallelize across independent payloads).
 
 ## Quick start
 
@@ -25,7 +30,18 @@ The decoder builds on the well-maintained [`ruzstd`](https://crates.io/crates/ru
 zenzstd = "0.1.0"
 ```
 
-Reuse a [`Compressor`](https://docs.rs/zenzstd/latest/zenzstd/struct.Compressor.html) and [`Decompressor`](https://docs.rs/zenzstd/latest/zenzstd/struct.Decompressor.html) across payloads to amortize hash-table and scratch allocations (works in both `std` and `no_std + alloc`):
+For isolated in-memory calls, use the crate-root [`compress`](https://docs.rs/zenzstd/latest/zenzstd/fn.compress.html) and [`decompress`](https://docs.rs/zenzstd/latest/zenzstd/fn.decompress.html) helpers (works in both `std` and `no_std + alloc`):
+
+```rust
+use zenzstd::CompressionLevel;
+
+let data = b"the quick brown fox jumps over the lazy dog, again and again";
+let compressed = zenzstd::compress(data, CompressionLevel::Default);
+let restored = zenzstd::decompress(&compressed, 64 * 1024).unwrap();
+assert_eq!(restored.as_slice(), data);
+```
+
+Reuse a [`Compressor`](https://docs.rs/zenzstd/latest/zenzstd/struct.Compressor.html) and [`Decompressor`](https://docs.rs/zenzstd/latest/zenzstd/struct.Decompressor.html) across payloads to amortize match-finder and scratch allocations (zero-allocation steady state via `compress`/`compress_into` and `decompress`/`decompress_into`):
 
 ```rust
 use zenzstd::{CompressionLevel, Compressor, Decompressor, Unstoppable};
@@ -42,11 +58,9 @@ let restored = decompressor.decompress_to_vec(&compressed, Unstoppable).unwrap()
 assert_eq!(restored.as_slice(), data);
 ```
 
-For zero-allocation steady-state hot loops, pass caller-owned buffers to `compressor.compress(input, &mut out_slice, stop)` / `compressor.compress_into(input, &mut vec, stop)` and `decompressor.decompress(input, &mut out_slice, stop)` / `decompressor.decompress_into(input, &mut vec, stop)`.
+### Streaming `std::io` helpers (`std` feature)
 
-### One-shot & streaming `std::io` helpers (`std`)
-
-The `stream` module mirrors the [`zstd`](https://crates.io/crates/zstd) crate's one-shot helpers (requires the default `std` feature):
+The [`stream`](https://docs.rs/zenzstd/latest/zenzstd/stream/index.html) module mirrors the [`zstd`](https://crates.io/crates/zstd) crate's `std::io` helpers:
 
 ```rust
 use zenzstd::stream;
@@ -60,19 +74,17 @@ assert_eq!(original.as_slice(), &b"hello hello hello world"[..]);
 // stream::copy_decode(compressed_reader, &mut dest)?;
 ```
 
-For incremental `std::io::Write` / `std::io::Read` streaming:
+For incremental `std::io::Write` / `std::io::Read` streaming, use [`stream::Encoder`](https://docs.rs/zenzstd/latest/zenzstd/stream/type.Encoder.html) (`encoding::StreamingEncoder`) and [`stream::Decoder`](https://docs.rs/zenzstd/latest/zenzstd/stream/type.Decoder.html) (`decoding::StreamingDecoder`):
 
 ```rust
 use std::io::Write;
-use zenzstd::encoding::{StreamingEncoder, CompressionLevel};
+use zenzstd::encoding::{CompressionLevel, StreamingEncoder};
 
 let mut output = Vec::new();
 let mut encoder = StreamingEncoder::new(&mut output, CompressionLevel::Level(3));
 encoder.write_all(b"streamed payload").unwrap();
 encoder.finish().unwrap();
 ```
-
-For incremental decoding, [`decoding::StreamingDecoder`](https://docs.rs/zenzstd/latest/zenzstd/decoding/struct.StreamingDecoder.html) implements `std::io::Read`.
 
 ## Compression levels & Long-Distance Matching (LDM)
 
@@ -86,7 +98,7 @@ For incremental decoding, [`decoding::StreamingDecoder`](https://docs.rs/zenzstd
 | `Default` | `3` | DFast strategy (Zstandard default) |
 | `Better` | `7` | SIMD 16-way row-hash Lazy strategy |
 | `Best` | `11` | SIMD 64-way row-hash Lazy2 strategy |
-| `Level(1..=22)` | `1..=22` | All 9 `libzstd` strategies (`Fast` through `BtUltra2`), round-trip fuzzed and verified bidirectionally against C `libzstd` |
+| `Level(1..=22)` | `1..=22` | All 9 `libzstd` strategies (`Fast` through `BtUltra2`), verified bidirectionally against C `libzstd` |
 
 For large inputs with distant duplicates (tarballs, logs, VM/database snapshots), enable **Long-Distance Matching** and an expanded window (up to 128 MiB, `window_log = 27`):
 
@@ -95,8 +107,7 @@ use zenzstd::{CompressionLevel, Compressor, Unstoppable};
 
 let mut compressor = Compressor::new(CompressionLevel::Default)
     .with_ldm(true)
-    .with_window_log(Some(27))
-    .unwrap();
+    .with_window_log(Some(27));
 let _compressed = compressor.compress_to_vec(b"large repetitive payload", Unstoppable).unwrap();
 ```
 
@@ -111,7 +122,7 @@ let _compressed = compressor.compress_to_vec(b"large repetitive payload", Unstop
 
 ## Dictionaries (`no_std + alloc`)
 
-`zenzstd::dict::train_from_samples` trains standard RFC 8878 formatted Zstandard dictionaries in pure `#![forbid(unsafe_code)]`, `#![no_std] + alloc` Rust (interoperable both directions with C `libzstd`). Register with `Compressor::with_dictionary` / `EncoderDictionary::from_formatted` and `Decompressor::add_dictionary_bytes` (or `decoding::decode_with_dict` / `FrameDecoder::add_dict_bytes`).
+[`zenzstd::dict::train_from_samples`](https://docs.rs/zenzstd/latest/zenzstd/dict/fn.train_from_samples.html) trains standard RFC 8878 formatted Zstandard dictionaries in pure `#![forbid(unsafe_code)]`, `#![no_std] + alloc` Rust (interoperable both directions with C `libzstd`). Attach them with `Compressor::with_formatted_dictionary` / `with_dictionary` and `Decompressor::with_dictionary_bytes` / `add_dictionary_bytes`.
 
 ## Features
 
@@ -120,21 +131,26 @@ let _compressed = compressor.compress_to_vec(b"large repetitive payload", Unstop
 | `std` | yes | `std::io` traits, `StreamingEncoder`/`StreamingDecoder`, and the `stream` module |
 | `hash` | yes | Compatibility no-op; RFC 8878 XXH64 checksums are always compiled (zero deps) |
 | `simd` | yes | Runtime-dispatched AVX2/BMI2, NEON, and WASM128 acceleration via [archmage](https://crates.io/crates/archmage) / [magetypes](https://crates.io/crates/magetypes) |
-| `dict_builder` | no | Legacy ruzstd dictionary trainer (`dictionary` module; pulls in `fastrand`; implies `std`). Prefer the zero-dep `no_std` `dict` module. |
-| `unsafe-decompress` | no | Unchecked indexing in decode hot paths |
-| `unsafe-compress` | no | Unchecked indexing in encode hot paths (reserved) |
+| `dict_builder` | no | Legacy `ruzstd` dictionary trainer (`dictionary` module; pulls in `fastrand`; implies `std`). Prefer the zero-dep `no_std` `dict` module. |
 | `fuzz_exports` | no | Exposes FSE/Huffman internals for fuzz targets |
 
-For `no_std`, disable default features (optionally re-enabling `simd`):
+For `no_std + alloc`, disable default features (optionally re-enabling `simd`):
 
 ```toml
 [dependencies]
 zenzstd = { version = "0.1.0", default-features = false, features = ["simd"] }
 ```
 
-## Safety
+## Safety & Supply Chain
 
-By default the crate is `#![forbid(unsafe_code)]`. Enabling `unsafe-decompress` or `unsafe-compress` switches it to `#![deny(unsafe_code)]`, with `unsafe` permitted only inside small, documented `unsafe_ops` modules in the hot paths. The safe-by-default build is the one fuzzed and tested in CI.
+The entire `zenzstd` crate is unconditionally `#![forbid(unsafe_code)]` — zero `unsafe` blocks in compression, decompression, dictionary training, or streaming.
+
+### Production Supply Chain
+
+- **Always (`no_std + alloc`):** [`enough`](https://crates.io/crates/enough) (`0.4`, zero-dep cooperative cancellation trait; `#![forbid(unsafe_code)]`).
+- **Optional (`simd`, default on):** [`archmage`](https://crates.io/crates/archmage) and [`magetypes`](https://crates.io/crates/magetypes) (Imazen token-gated runtime SIMD dispatch; never exposed in `zenzstd`'s public API).
+- **Optional (`dict_builder`, default off):** [`fastrand`](https://crates.io/crates/fastrand) (only for the legacy `ruzstd`-compatible `dictionary` module).
+- Zero C dependencies, zero build scripts in `zenzstd`, zero third-party codecs in `[dependencies]`.
 
 <!-- crates.io:skip-start -->
 ## Benchmarks
@@ -162,7 +178,11 @@ cargo +nightly fuzz run fuzz_streaming_roundtrip
 
 ## Minimum supported Rust version
 
-zenzstd builds on Rust **1.89** and newer. Bumping the MSRV is treated as a minor-version change while the crate is pre-1.0.
+`zenzstd` builds on Rust **1.89** and newer. Bumping the MSRV is treated as a minor-version change while the crate is pre-1.0.
+
+## AI-Generated Code Notice
+
+Developed with AI coding assistance. Not all code has been manually line-reviewed; review critical paths before production use.
 
 ## License & Support
 **Imazen-Supported:** Tier 1 — Core Production · **API (Semver):** Evolving

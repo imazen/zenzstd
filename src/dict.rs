@@ -529,9 +529,10 @@ impl DmerIndex {
                     continue;
                 }
                 let limit = end - d + 1;
-                for pos in start..limit {
+                for (offset, slot) in hashes[start..limit].iter_mut().enumerate() {
+                    let pos = start + offset;
                     let h = hash_dmer(&corpus.data[pos..pos + d], shift);
-                    hashes[pos] = h;
+                    *slot = h;
                     freqs[h as usize] = freqs[h as usize].saturating_add(1);
                 }
             }
@@ -555,9 +556,10 @@ impl DmerIndex {
                 }
                 let sid_u32 = sid as u32;
                 let limit = end - d + 1;
-                for pos in start..limit {
+                for (offset, slot) in hashes[start..limit].iter_mut().enumerate() {
+                    let pos = start + offset;
                     let h = hash_dmer(&corpus.data[pos..pos + d], shift);
-                    hashes[pos] = h;
+                    *slot = h;
                     let idx = h as usize;
                     if last_sample[idx] != sid_u32 {
                         last_sample[idx] = sid_u32;

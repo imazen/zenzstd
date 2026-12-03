@@ -11,16 +11,16 @@
 #
 #   pub modules                                 1
 #   free functions                              1
-#   inherent methods                           11
-#   trait roster entries (type × trait)        11
+#   inherent methods                            8
+#   trait roster entries (type × trait)         8
 #
 # per-module pub lines:
 #   (root)                            5
 #   __bench_match                     1
 #   dict                              2
-#   encoding                          5
+#   encoding                          2
 
-## items (13 lines)
+## items (10 lines)
 
 pub fn ChecksumPolicy::assert_fields_are_eq(&self)
 pub fn CompressError::assert_fields_are_eq(&self)
@@ -31,21 +31,15 @@ pub fn dict::DictTrainConfig::assert_fields_are_eq(&self)
 pub fn dict::DictTrainError::assert_fields_are_eq(&self)
 pub fn encoding::CompressionLevel::assert_fields_are_eq(&self)
 pub fn encoding::Sequence<'data>::assert_fields_are_eq(&self)
-pub fn encoding::compress_params::CompressionParams::assert_fields_are_eq(&self)
-pub fn encoding::compress_params::Strategy::assert_fields_are_eq(&self)
-pub fn encoding::zstd_match::SequenceOut::assert_fields_are_eq(&self)
 pub mod __bench_match
 
-## trait impls (11 types)
+## trait impls (8 types)
 
 ChecksumPolicy: TrivialClone
 CompressError: TrivialClone
 DecompressError: TrivialClone
 DecompressOutcome: TrivialClone
 encoding::CompressionLevel: TrivialClone
-encoding::compress_params::CompressionParams: TrivialClone
-encoding::compress_params::Strategy: TrivialClone
-encoding::zstd_match::SequenceOut: TrivialClone
 fse::Entry: TrivialClone
 fse::SeqEntry: TrivialClone
 huff0::Entry: TrivialClone

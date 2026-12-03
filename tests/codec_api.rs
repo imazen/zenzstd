@@ -259,6 +259,35 @@ fn compressor_and_decompressor_with_trained_dictionary() {
         let frame = comp.compress_to_vec(sample, Unstoppable).unwrap();
         assert_eq!(dec.decompress_to_vec(&frame, Unstoppable).unwrap(), *sample);
     }
+
+    // Exercise builder/setter dictionary symmetry, Clone on Dictionary, Debug impls,
+    // and const helpers.
+    let parsed_dec = zenzstd::decoding::Dictionary::decode_dict(&dict_bytes).unwrap();
+    let cloned_dec = parsed_dec.clone();
+    assert_eq!(parsed_dec.id(), cloned_dec.id());
+    assert_eq!(parsed_dec.content(), cloned_dec.content());
+    let mut dec_builder = Decompressor::new()
+        .with_dictionary(cloned_dec)
+        .with_dictionary_bytes(&dict_bytes)
+        .unwrap();
+    let mut comp_setter = Compressor::new(CompressionLevel::default());
+    comp_setter.set_formatted_dictionary(&dict_bytes).unwrap();
+    const DEFAULT_LVL: i32 = CompressionLevel::Default.to_level();
+    const BOUND_64: usize = Compressor::compress_bound(64);
+    const {
+        assert!(DEFAULT_LVL == 3);
+        assert!(BOUND_64 >= 64);
+    }
+    let frame = comp_setter
+        .compress_to_vec(&samples[1], Unstoppable)
+        .unwrap();
+    assert_eq!(
+        dec_builder.decompress_to_vec(&frame, Unstoppable).unwrap(),
+        samples[1]
+    );
+    assert!(format!("{comp_setter:?}").contains("Compressor"));
+    assert!(format!("{dec_builder:?}").contains("Decompressor"));
+    assert!(format!("{parsed_dec:?}").contains("Dictionary"));
 }
 
 #[test]

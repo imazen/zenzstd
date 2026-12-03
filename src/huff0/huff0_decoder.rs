@@ -98,6 +98,7 @@ impl<'t> HuffmanDecoder<'t> {
 }
 
 /// A Huffman decoding table contains a list of Huffman prefix codes and their associated values
+#[derive(Clone)]
 pub struct HuffmanTable {
     /// 2048-entry table scaled to full 11-bit width (`MAX_MAX_NUM_BITS`).
     /// Each packed `u16` stores `num_bits` in bits 0..8 and `symbol` in bits 8..16,

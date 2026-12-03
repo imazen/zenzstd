@@ -3,7 +3,7 @@
 pub(crate) mod block_header;
 pub(crate) mod block_splitter;
 pub(crate) mod blocks;
-pub mod compress_params;
+pub(crate) mod compress_params;
 pub(crate) mod frame_header;
 pub(crate) mod hash;
 pub(crate) mod ldm;
@@ -13,7 +13,7 @@ pub(crate) mod simd;
 pub(crate) mod util;
 pub(crate) mod zstd_fast;
 pub(crate) mod zstd_lazy;
-pub mod zstd_match;
+pub(crate) mod zstd_match;
 pub(crate) mod zstd_opt;
 
 pub(crate) mod frame_compressor;
@@ -75,7 +75,40 @@ pub struct EncoderDictionary {
     pub(crate) fse_of: Option<crate::fse::fse_encoder::FSETable>,
 }
 
+impl core::fmt::Debug for EncoderDictionary {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EncoderDictionary")
+            .field("id", &self.id)
+            .field("content_len", &self.content.len())
+            .field("offset_hist", &self.offset_hist)
+            .field("has_huff_table", &self.huff_table.is_some())
+            .field(
+                "has_fse_tables",
+                &(self.fse_ll.is_some() && self.fse_ml.is_some() && self.fse_of.is_some()),
+            )
+            .finish()
+    }
+}
+
 impl EncoderDictionary {
+    /// Return the dictionary ID.
+    #[inline]
+    pub const fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Return the dictionary content bytes used as initial match history.
+    #[inline]
+    pub fn content(&self) -> &[u8] {
+        &self.content
+    }
+
+    /// Return the initial repeat offset history `[offset1, offset2, offset3]`.
+    #[inline]
+    pub const fn offset_history(&self) -> [u32; 3] {
+        self.offset_hist
+    }
+
     /// Create a raw content dictionary with the given ID and content bytes.
     ///
     /// The ID must be non-zero. The default repeat offsets `[1, 4, 8]` are used.
@@ -224,7 +257,7 @@ pub fn compress_to_vec_with_dict<R: Read>(
 /// The compression mode used impacts the speed of compression,
 /// and resulting compression ratios. Faster compression will result
 /// in worse compression ratios, and vice versa.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum CompressionLevel {
     /// This level does not compress the data at all, and simply wraps
     /// it in a Zstandard frame.
@@ -233,6 +266,7 @@ pub enum CompressionLevel {
     /// Uses the legacy ruzstd matcher.
     Fastest,
     /// Zstd compression level 3 (the default when no level is specified).
+    #[default]
     Default,
     /// Zstd compression level 7.
     Better,
@@ -273,7 +307,8 @@ impl CompressionLevel {
     }
 
     /// Convert to a numeric zstd level (`-131_072..=22`; `0` for `Uncompressed`).
-    pub fn to_level(self) -> i32 {
+    #[inline]
+    pub const fn to_level(self) -> i32 {
         match self {
             CompressionLevel::Uncompressed => 0,
             CompressionLevel::Fastest => 1,
@@ -281,10 +316,16 @@ impl CompressionLevel {
             CompressionLevel::Better => 7,
             CompressionLevel::Best => 11,
             CompressionLevel::Level(n) => {
-                if n < 0 {
-                    n.max(-131_072)
+                if n < -131_072 {
+                    -131_072
+                } else if n < 0 {
+                    n
+                } else if n < 1 {
+                    1
+                } else if n > 22 {
+                    22
                 } else {
-                    n.clamp(1, 22)
+                    n
                 }
             }
         }
