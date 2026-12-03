@@ -731,20 +731,6 @@ impl FrameDecoder {
         single_frame: bool,
         compute_checksum: bool,
     ) -> Result<DirectFramesResult<'a>, FrameDecoderError> {
-        use crate::blocks::block::BlockType;
-        use crate::blocks::literals_section::{LiteralsSection, LiteralsSectionType};
-        use crate::blocks::sequence_section::SequencesHeader;
-        use crate::common::MAX_BLOCK_SIZE;
-        use crate::decoding::errors::{
-            BlockHeaderReadError, BlockSizeError, DecodeBlockContentError, DecodeSequenceError,
-            DecompressBlockError, ExecuteSequencesError,
-        };
-        use crate::decoding::literals_section_decoder::decode_literals_into_scratch;
-        use crate::decoding::sequence_section_decoder::{
-            DirectSeqError, decode_and_execute_sequences_to_slice,
-        };
-        use FrameDecoderError as err;
-
         let mut total_bytes_written = 0usize;
         let mut last_checksum = None;
         while !input.is_empty() {
@@ -763,157 +749,234 @@ impl FrameDecoder {
                     Err(e) => return Err(e),
                 };
 
-            let window_size_usize = window_size as usize;
-            let state = match state_slot {
-                Some(s) => {
-                    s.reset_for_direct(frame_header, header_size, window_size_usize);
-                    s
-                }
-                None => {
-                    *state_slot = Some(FrameDecoderState::new_for_direct(
-                        frame_header,
-                        header_size,
-                        window_size_usize,
-                    ));
-                    state_slot.as_mut().unwrap()
-                }
-            };
+            let res = Self::decode_parsed_frame_direct(
+                state_slot,
+                dicts,
+                frame_header,
+                header_size,
+                window_size,
+                input,
+                output,
+                stop,
+                compute_checksum,
+            )?;
+            input = res.rest;
+            last_checksum = res.last_checksum;
+            output = &mut output[res.bytes_written..];
+            total_bytes_written += res.bytes_written;
+            if single_frame {
+                break;
+            }
+        }
 
-            let dict_content: &[u8] = if let Some(dict_id) = state.frame_header.dictionary_id() {
-                let dict = find_dict(dicts, dict_id).ok_or(err::DictNotProvided { dict_id })?;
-                state.decoder_scratch.init_from_dict_for_direct(dict);
-                state.using_dict = Some(dict_id);
-                &dict.dict_content
-            } else {
-                &[]
-            };
+        Ok(DirectFramesResult {
+            bytes_written: total_bytes_written,
+            rest: input,
+            last_checksum,
+        })
+    }
 
-            let mut frame_pos = 0usize;
-            let mut frame_total_out = 0u64;
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn decode_parsed_frame_direct<'a>(
+        state_slot: &mut Option<FrameDecoderState>,
+        dicts: &[(u32, Dictionary)],
+        frame_header: frame::FrameHeader,
+        header_size: u8,
+        window_size: u64,
+        mut input: &'a [u8],
+        output: &mut [u8],
+        stop: Option<&dyn enough::Stop>,
+        compute_checksum: bool,
+    ) -> Result<DirectFramesResult<'a>, FrameDecoderError> {
+        use crate::blocks::block::BlockType;
+        use crate::blocks::literals_section::{LiteralsSection, LiteralsSectionType};
+        use crate::blocks::sequence_section::SequencesHeader;
+        use crate::common::MAX_BLOCK_SIZE;
+        use crate::decoding::errors::{
+            BlockHeaderReadError, BlockSizeError, DecodeBlockContentError, DecodeSequenceError,
+            DecompressBlockError, ExecuteSequencesError,
+        };
+        use crate::decoding::literals_section_decoder::{
+            decode_literals_into_scratch, decode_non_raw_literals_into_slice,
+        };
+        use crate::decoding::sequence_section_decoder::{
+            DirectSeqError, decode_and_execute_sequences_to_slice,
+        };
+        use FrameDecoderError as err;
 
-            loop {
-                check_stop(stop)?;
-                if input.len() < 3 {
+        let last_checksum;
+        let window_size_usize = window_size as usize;
+        let state = match state_slot {
+            Some(s) => {
+                s.reset_for_direct(frame_header, header_size, window_size_usize);
+                s
+            }
+            None => {
+                *state_slot = Some(FrameDecoderState::new_for_direct(
+                    frame_header,
+                    header_size,
+                    window_size_usize,
+                ));
+                state_slot.as_mut().unwrap()
+            }
+        };
+
+        let dict_content: &[u8] = if let Some(dict_id) = state.frame_header.dictionary_id() {
+            let dict = find_dict(dicts, dict_id).ok_or(err::DictNotProvided { dict_id })?;
+            state.decoder_scratch.init_from_dict_for_direct(dict);
+            state.using_dict = Some(dict_id);
+            &dict.dict_content
+        } else {
+            &[]
+        };
+
+        let frame_content_size = state.frame_header.declared_content_size();
+        let mut frame_pos = 0usize;
+        let mut frame_total_out = 0u64;
+
+        loop {
+            check_stop(stop)?;
+            if input.len() < 3 {
+                return Err(err::FailedToReadBlockHeader(
+                    BlockHeaderReadError::ReadError(crate::io::Error::from(
+                        crate::io::ErrorKind::UnexpectedEof,
+                    )),
+                ));
+            }
+            let h0 = input[0];
+            let h1 = input[1];
+            let h2 = input[2];
+            input = &input[3..];
+            state.bytes_read_counter += 3;
+
+            let last_block = (h0 & 1) == 1;
+            let block_type = match (h0 >> 1) & 3 {
+                0 => BlockType::Raw,
+                1 => BlockType::RLE,
+                2 => BlockType::Compressed,
+                _ => {
                     return Err(err::FailedToReadBlockHeader(
-                        BlockHeaderReadError::ReadError(crate::io::Error::from(
-                            crate::io::ErrorKind::UnexpectedEof,
-                        )),
+                        BlockHeaderReadError::FoundReservedBlock,
                     ));
                 }
-                let h0 = input[0];
-                let h1 = input[1];
-                let h2 = input[2];
-                input = &input[3..];
-                state.bytes_read_counter += 3;
+            };
+            let block_size = u32::from(h0 >> 3) | (u32::from(h1) << 5) | (u32::from(h2) << 13);
+            if block_size > MAX_BLOCK_SIZE {
+                return Err(err::FailedToReadBlockHeader(
+                    BlockHeaderReadError::BlockSizeError(BlockSizeError::BlockSizeTooLarge {
+                        size: block_size,
+                    }),
+                ));
+            }
 
-                let last_block = (h0 & 1) == 1;
-                let block_type = match (h0 >> 1) & 3 {
-                    0 => BlockType::Raw,
-                    1 => BlockType::RLE,
-                    2 => BlockType::Compressed,
-                    _ => {
-                        return Err(err::FailedToReadBlockHeader(
-                            BlockHeaderReadError::FoundReservedBlock,
+            match block_type {
+                BlockType::Raw => {
+                    let len = block_size as usize;
+                    if input.len() < len {
+                        return Err(err::FailedToReadBlockBody(
+                            DecodeBlockContentError::ReadError {
+                                step: BlockType::Raw,
+                                source: crate::io::Error::from(crate::io::ErrorKind::UnexpectedEof),
+                            },
                         ));
                     }
-                };
-                let block_size = u32::from(h0 >> 3) | (u32::from(h1) << 5) | (u32::from(h2) << 13);
-                if block_size > MAX_BLOCK_SIZE {
-                    return Err(err::FailedToReadBlockHeader(
-                        BlockHeaderReadError::BlockSizeError(BlockSizeError::BlockSizeTooLarge {
-                            size: block_size,
-                        }),
-                    ));
+                    if frame_pos + len > output.len() {
+                        return Err(err::TargetTooSmall);
+                    }
+                    output[frame_pos..frame_pos + len].copy_from_slice(&input[..len]);
+                    input = &input[len..];
+                    frame_pos += len;
+                    frame_total_out += len as u64;
+                    state.bytes_read_counter += len as u64;
                 }
-
-                match block_type {
-                    BlockType::Raw => {
-                        let len = block_size as usize;
-                        if input.len() < len {
-                            return Err(err::FailedToReadBlockBody(
-                                DecodeBlockContentError::ReadError {
-                                    step: BlockType::Raw,
-                                    source: crate::io::Error::from(
-                                        crate::io::ErrorKind::UnexpectedEof,
-                                    ),
-                                },
-                            ));
-                        }
-                        if frame_pos + len > output.len() {
-                            return Err(err::TargetTooSmall);
-                        }
-                        output[frame_pos..frame_pos + len].copy_from_slice(&input[..len]);
-                        input = &input[len..];
-                        frame_pos += len;
-                        frame_total_out += len as u64;
-                        state.bytes_read_counter += len as u64;
-                    }
-                    BlockType::RLE => {
-                        if input.is_empty() {
-                            return Err(err::FailedToReadBlockBody(
-                                DecodeBlockContentError::ReadError {
-                                    step: BlockType::RLE,
-                                    source: crate::io::Error::from(
-                                        crate::io::ErrorKind::UnexpectedEof,
-                                    ),
-                                },
-                            ));
-                        }
-                        let byte = input[0];
-                        input = &input[1..];
-                        let len = block_size as usize;
-                        if frame_pos + len > output.len() {
-                            return Err(err::TargetTooSmall);
-                        }
-                        output[frame_pos..frame_pos + len].fill(byte);
-                        frame_pos += len;
-                        frame_total_out += len as u64;
-                        state.bytes_read_counter += 1;
-                    }
-                    BlockType::Reserved => unreachable!(),
-                    BlockType::Compressed => {
-                        let content_size = block_size as usize;
-                        if input.len() < content_size {
-                            return Err(err::FailedToReadBlockBody(
-                                DecompressBlockError::BlockContentReadError(
-                                    crate::io::Error::from(crate::io::ErrorKind::UnexpectedEof),
-                                )
-                                .into(),
-                            ));
-                        }
-                        let block_src = &input[..content_size];
-                        input = &input[content_size..];
-                        state.bytes_read_counter += content_size as u64;
-
-                        let mut section = LiteralsSection::new();
-                        let bytes_in_lit_header =
-                            section.parse_from_header(block_src).map_err(|e| {
-                                err::FailedToReadBlockBody(DecompressBlockError::from(e).into())
-                            })?;
-                        let mut cursor = bytes_in_lit_header as usize;
-
-                        let upper_limit_for_literals = match section.compressed_size {
-                            Some(x) => x as usize,
-                            None => match section.ls_type {
-                                LiteralsSectionType::RLE => 1,
-                                LiteralsSectionType::Raw => section.regenerated_size as usize,
-                                _ => unreachable!(),
+                BlockType::RLE => {
+                    if input.is_empty() {
+                        return Err(err::FailedToReadBlockBody(
+                            DecodeBlockContentError::ReadError {
+                                step: BlockType::RLE,
+                                source: crate::io::Error::from(crate::io::ErrorKind::UnexpectedEof),
                             },
-                        };
+                        ));
+                    }
+                    let byte = input[0];
+                    input = &input[1..];
+                    let len = block_size as usize;
+                    if frame_pos + len > output.len() {
+                        return Err(err::TargetTooSmall);
+                    }
+                    output[frame_pos..frame_pos + len].fill(byte);
+                    frame_pos += len;
+                    frame_total_out += len as u64;
+                    state.bytes_read_counter += 1;
+                }
+                BlockType::Reserved => unreachable!(),
+                BlockType::Compressed => {
+                    let content_size = block_size as usize;
+                    if input.len() < content_size {
+                        return Err(err::FailedToReadBlockBody(
+                            DecompressBlockError::BlockContentReadError(crate::io::Error::from(
+                                crate::io::ErrorKind::UnexpectedEof,
+                            ))
+                            .into(),
+                        ));
+                    }
+                    let block_src = &input[..content_size];
+                    input = &input[content_size..];
+                    state.bytes_read_counter += content_size as u64;
 
-                        let remaining_after_lit_header = content_size - cursor;
-                        if remaining_after_lit_header < upper_limit_for_literals {
-                            return Err(err::FailedToReadBlockBody(
-                                DecompressBlockError::MalformedSectionHeader {
-                                    expected_len: upper_limit_for_literals,
-                                    remaining_bytes: remaining_after_lit_header,
-                                }
-                                .into(),
-                            ));
-                        }
+                    let mut section = LiteralsSection::new();
+                    let bytes_in_lit_header =
+                        section.parse_from_header(block_src).map_err(|e| {
+                            err::FailedToReadBlockBody(DecompressBlockError::from(e).into())
+                        })?;
+                    let mut cursor = bytes_in_lit_header as usize;
 
-                        let lit_start = cursor;
-                        let lit_src = &block_src[lit_start..lit_start + upper_limit_for_literals];
+                    let upper_limit_for_literals = match section.compressed_size {
+                        Some(x) => x as usize,
+                        None => match section.ls_type {
+                            LiteralsSectionType::RLE => 1,
+                            LiteralsSectionType::Raw => section.regenerated_size as usize,
+                            _ => unreachable!(),
+                        },
+                    };
+
+                    let remaining_after_lit_header = content_size - cursor;
+                    if remaining_after_lit_header < upper_limit_for_literals {
+                        return Err(err::FailedToReadBlockBody(
+                            DecompressBlockError::MalformedSectionHeader {
+                                expected_len: upper_limit_for_literals,
+                                remaining_bytes: remaining_after_lit_header,
+                            }
+                            .into(),
+                        ));
+                    }
+
+                    let lit_start = cursor;
+                    let lit_src = &block_src[lit_start..lit_start + upper_limit_for_literals];
+                    let regen_size = section.regenerated_size as usize;
+                    let split_at = frame_pos + MAX_BLOCK_SIZE as usize + 32;
+                    let can_split_lits = !matches!(section.ls_type, LiteralsSectionType::Raw)
+                        && frame_content_size
+                            .is_some_and(|fcs| (split_at + regen_size + 32) as u64 <= fcs)
+                        && split_at + regen_size + 32 <= output.len();
+
+                    cursor += upper_limit_for_literals;
+
+                    let (out_slice, literals_buf): (&mut [u8], &[u8]) = if can_split_lits {
+                        let (out_part, lit_part) = output.split_at_mut(split_at);
+                        let bytes_used_lit = decode_non_raw_literals_into_slice(
+                            &section,
+                            &mut state.decoder_scratch.huf,
+                            lit_src,
+                            &mut lit_part[..regen_size],
+                        )
+                        .map_err(|e| {
+                            err::FailedToReadBlockBody(DecompressBlockError::from(e).into())
+                        })?;
+                        debug_assert_eq!(bytes_used_lit as usize, upper_limit_for_literals);
+                        (out_part, &lit_part[..regen_size + 32])
+                    } else {
                         let (used_scratch, bytes_used_lit) = decode_literals_into_scratch(
                             &section,
                             &mut state.decoder_scratch.huf,
@@ -924,118 +987,107 @@ impl FrameDecoder {
                             err::FailedToReadBlockBody(DecompressBlockError::from(e).into())
                         })?;
                         debug_assert_eq!(bytes_used_lit as usize, upper_limit_for_literals);
-                        cursor += upper_limit_for_literals;
-
-                        let regen_size = section.regenerated_size as usize;
-
-                        let mut seq_section = SequencesHeader::new();
-                        let bytes_in_seq_header = seq_section
-                            .parse_from_header(&block_src[cursor..])
-                            .map_err(|e| {
-                                err::FailedToReadBlockBody(DecompressBlockError::from(e).into())
-                            })?;
-                        cursor += bytes_in_seq_header as usize;
-
-                        let seq_src = &block_src[cursor..];
-                        let literals_buf: &[u8] = if used_scratch {
-                            &state.decoder_scratch.literals_buffer[..regen_size + 16]
+                        let lits: &[u8] = if used_scratch {
+                            &state.decoder_scratch.literals_buffer[..regen_size + 32]
                         } else {
                             &block_src[lit_start..]
                         };
+                        (&mut output[..], lits)
+                    };
 
-                        if seq_section.num_sequences != 0 {
-                            let block_limit = frame_pos + MAX_BLOCK_SIZE as usize;
-                            decode_and_execute_sequences_to_slice(
-                                &seq_section,
-                                seq_src,
-                                &mut state.decoder_scratch.fse,
-                                &mut state.decoder_scratch.offset_hist,
-                                literals_buf,
-                                regen_size,
-                                output,
-                                &mut frame_pos,
-                                &mut frame_total_out,
-                                0,
-                                window_size_usize,
-                                dict_content,
-                                block_limit,
-                                true,
-                            )
-                            .map_err(|e| match e {
-                                DirectSeqError::TargetTooSmall => err::TargetTooSmall,
-                                DirectSeqError::Block(be) => err::FailedToReadBlockBody(be.into()),
-                            })?;
-                        } else {
-                            if !seq_src.is_empty() {
-                                return Err(err::FailedToReadBlockBody(
-                                    DecompressBlockError::DecodeSequenceError(
-                                        DecodeSequenceError::ExtraBits {
-                                            bits_remaining: seq_src.len() as isize * 8,
-                                        },
-                                    )
-                                    .into(),
-                                ));
-                            }
-                            if regen_size > MAX_BLOCK_SIZE as usize {
-                                return Err(err::FailedToReadBlockBody(
-                                    DecompressBlockError::ExecuteSequencesError(
-                                        ExecuteSequencesError::BlockContentTooLarge,
-                                    )
-                                    .into(),
-                                ));
-                            }
-                            if frame_pos + regen_size > output.len() {
-                                return Err(err::TargetTooSmall);
-                            }
-                            output[frame_pos..frame_pos + regen_size]
-                                .copy_from_slice(&literals_buf[..regen_size]);
-                            frame_pos += regen_size;
-                            frame_total_out += regen_size as u64;
-                        }
-                    }
-                }
+                    let mut seq_section = SequencesHeader::new();
+                    let bytes_in_seq_header = seq_section
+                        .parse_from_header(&block_src[cursor..])
+                        .map_err(|e| {
+                        err::FailedToReadBlockBody(DecompressBlockError::from(e).into())
+                    })?;
+                    cursor += bytes_in_seq_header as usize;
+                    let seq_src = &block_src[cursor..];
 
-                state.block_counter += 1;
-
-                if last_block {
-                    state.frame_finished = true;
-                    if state.frame_header.descriptor.content_checksum_flag() {
-                        if input.len() < 4 {
-                            return Err(err::FailedToReadChecksum(crate::io::Error::from(
-                                crate::io::ErrorKind::UnexpectedEof,
-                            )));
-                        }
-                        let chksum = u32::from_le_bytes(input[..4].try_into().unwrap());
-                        input = &input[4..];
-                        state.bytes_read_counter += 4;
-                        state.check_sum = Some(chksum);
-                        if compute_checksum {
-                            state
-                                .decoder_scratch
-                                .buffer
-                                .hash
-                                .write(&output[..frame_pos]);
-                            let got = state.decoder_scratch.buffer.hash.finish() as u32;
-                            last_checksum = Some((chksum, got));
-                        } else {
-                            last_checksum = None;
-                        }
+                    if seq_section.num_sequences != 0 {
+                        let block_limit = frame_pos + MAX_BLOCK_SIZE as usize;
+                        decode_and_execute_sequences_to_slice(
+                            &seq_section,
+                            seq_src,
+                            &mut state.decoder_scratch.fse,
+                            &mut state.decoder_scratch.offset_hist,
+                            literals_buf,
+                            regen_size,
+                            out_slice,
+                            &mut frame_pos,
+                            &mut frame_total_out,
+                            0,
+                            window_size_usize,
+                            dict_content,
+                            block_limit,
+                            true,
+                        )
+                        .map_err(|e| match e {
+                            DirectSeqError::TargetTooSmall => err::TargetTooSmall,
+                            DirectSeqError::Block(be) => err::FailedToReadBlockBody(be.into()),
+                        })?;
                     } else {
-                        last_checksum = None;
+                        if !seq_src.is_empty() {
+                            return Err(err::FailedToReadBlockBody(
+                                DecompressBlockError::DecodeSequenceError(
+                                    DecodeSequenceError::ExtraBits {
+                                        bits_remaining: seq_src.len() as isize * 8,
+                                    },
+                                )
+                                .into(),
+                            ));
+                        }
+                        if regen_size > MAX_BLOCK_SIZE as usize {
+                            return Err(err::FailedToReadBlockBody(
+                                DecompressBlockError::ExecuteSequencesError(
+                                    ExecuteSequencesError::BlockContentTooLarge,
+                                )
+                                .into(),
+                            ));
+                        }
+                        if frame_pos + regen_size > out_slice.len() {
+                            return Err(err::TargetTooSmall);
+                        }
+                        out_slice[frame_pos..frame_pos + regen_size]
+                            .copy_from_slice(&literals_buf[..regen_size]);
+                        frame_pos += regen_size;
+                        frame_total_out += regen_size as u64;
                     }
-                    break;
                 }
             }
 
-            output = &mut output[frame_pos..];
-            total_bytes_written += frame_pos;
-            if single_frame {
+            state.block_counter += 1;
+
+            if last_block {
+                state.frame_finished = true;
+                if state.frame_header.descriptor.content_checksum_flag() {
+                    if input.len() < 4 {
+                        return Err(err::FailedToReadChecksum(crate::io::Error::from(
+                            crate::io::ErrorKind::UnexpectedEof,
+                        )));
+                    }
+                    let chksum = u32::from_le_bytes(input[..4].try_into().unwrap());
+                    input = &input[4..];
+                    state.bytes_read_counter += 4;
+                    state.check_sum = Some(chksum);
+                    if compute_checksum {
+                        let mut hasher = crate::xxhash64::XxHash64::with_seed(0);
+                        hasher.write(&output[..frame_pos]);
+                        let got = hasher.finish() as u32;
+                        state.decoder_scratch.buffer.hash = hasher;
+                        last_checksum = Some((chksum, got));
+                    } else {
+                        last_checksum = None;
+                    }
+                } else {
+                    last_checksum = None;
+                }
                 break;
             }
         }
 
         Ok(DirectFramesResult {
-            bytes_written: total_bytes_written,
+            bytes_written: frame_pos,
             rest: input,
             last_checksum,
         })
@@ -1129,8 +1181,7 @@ impl FrameDecoder {
                 s.check()?;
             }
 
-            let frame_start = input;
-            let (frame_header, _header_size, _window_size) =
+            let (frame_header, header_size, window_size) =
                 match read_header_within_window_limit(&mut input) {
                     Ok(v) => v,
                     Err(FrameDecoderError::ReadFrameHeaderError(
@@ -1176,13 +1227,15 @@ impl FrameDecoder {
                 None => allowed,
             };
 
-            let res = match Self::decode_frames_direct(
+            let res = match Self::decode_parsed_frame_direct(
                 &mut self.state,
                 &self.dicts,
-                frame_start,
+                frame_header,
+                header_size,
+                window_size,
+                input,
                 &mut output[total_written..total_written + frame_target_len],
                 live_stop,
-                true,
                 verify_checksum,
             ) {
                 Ok(res) => res,

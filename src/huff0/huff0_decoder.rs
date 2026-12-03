@@ -2,7 +2,6 @@
 
 use crate::bit_io::BitReaderReversed;
 use crate::decoding::errors::HuffmanTableError;
-use crate::fse::FSETable;
 use alloc::vec::Vec;
 
 /// The Zstandard specification limits the maximum length of a code to 11 bits.
@@ -14,10 +13,10 @@ pub(crate) const MAX_MAX_NUM_BITS: u8 = 11;
 const TABLE_SIZE: usize = 1 << MAX_MAX_NUM_BITS;
 #[allow(dead_code)]
 const TABLE_MASK: usize = TABLE_SIZE - 1;
-/// 12-bit double-symbol (X2) table size (`4096` entries = 16 KiB): captures
-/// `6 + 6 = 12`, `5 + 7 = 12`, and `4 + 8 = 12` symbol pairs that an 11-bit X2
-/// table misses.
-pub(crate) const X2_TABLE_BITS: u8 = 12;
+/// 11-bit double-symbol (X2) table size (`2048` entries = 8 KiB): fits cleanly in L1d,
+/// builds 2× faster than 12-bit, and allows 5 X2 lookups per 64-bit sentinel-bit refill
+/// (`5 * 11 = 55 <= 56` bits, decoding up to 10 symbols per refill).
+pub(crate) const X2_TABLE_BITS: u8 = 11;
 pub(crate) const X2_TABLE_SIZE: usize = 1 << X2_TABLE_BITS;
 const X2_TABLE_MASK: usize = X2_TABLE_SIZE - 1;
 
@@ -119,22 +118,18 @@ pub struct HuffmanTable {
     min_num_bits: u8,
     /// Starting 11-bit `decode` table index for each code length `b` (`rank_start_x1[b]`
     /// is the exact boundary where codes of length `> b` end and codes `<= b` begin).
-    rank_start_x1: [usize; 12],
+    rank_start_x1: [u16; 12],
     /// The weight of a symbol is the number of occurences in a table.
-    /// This value is used in constructing a binary tree referred to as
-    /// a Huffman tree. Once this tree is constructed, it can be used to build the
-    /// lookup table
-    weights: Vec<u8>,
+    /// Stored inline (256 bytes) to eliminate heap allocation and per-block
+    /// stack-to-Vec copies; `weights[..num_weights + 1]` includes the inferred
+    /// final symbol's weight after `build_decoder`.
+    weights: [u8; 256],
+    num_weights: u16,
     /// The maximum size in bits a prefix code in the encoded data can be.
     /// This value is used so that the decoder knows how many bits
     /// to read from the bitstream before checking the table. This
     /// value must be 11 or lower.
     pub max_num_bits: u8,
-    bits: Vec<u8>,
-    bit_ranks: Vec<u32>,
-    rank_indexes: Vec<usize>,
-    /// In some cases, the list of weights is compressed using FSE compression.
-    fse_table: FSETable,
 }
 
 impl HuffmanTable {
@@ -147,13 +142,9 @@ impl HuffmanTable {
             x2_profitable: false,
             min_num_bits: 0,
             rank_start_x1: [0; 12],
-
-            weights: Vec::with_capacity(256),
+            weights: [0; 256],
+            num_weights: 0,
             max_num_bits: 0,
-            bits: Vec::with_capacity(256),
-            bit_ranks: Vec::with_capacity(11),
-            rank_indexes: Vec::with_capacity(11),
-            fse_table: FSETable::new(255),
         }
     }
 
@@ -225,39 +216,21 @@ impl HuffmanTable {
         self.x2_profitable = other.x2_profitable;
         self.min_num_bits = other.min_num_bits;
         self.rank_start_x1 = other.rank_start_x1;
-        self.weights.extend_from_slice(&other.weights);
+        self.weights = other.weights;
+        self.num_weights = other.num_weights;
         self.max_num_bits = other.max_num_bits;
-        self.bits.extend_from_slice(&other.bits);
-        self.rank_indexes.extend_from_slice(&other.rank_indexes);
-        self.fse_table.reinit_from(&other.fse_table);
     }
 
     /// Return the full symbol weight table (including the inferred final symbol's
     /// weight), its active symbol count (`max_symbol + 1`), and `max_num_bits`.
     /// Returns `None` if the table has not been initialized.
     pub(crate) fn full_weights(&self) -> Option<([u8; 256], usize, u8)> {
-        if self.max_num_bits == 0 || self.weights.is_empty() || self.weights.len() >= 256 {
+        let len = self.num_weights as usize;
+        if self.max_num_bits == 0 || len == 0 || len >= 256 {
             return None;
         }
-        let mut weight_sum: u32 = 0;
         let mut out = [0u8; 256];
-        for (i, &w) in self.weights.iter().enumerate() {
-            out[i] = w;
-            if w > 0 {
-                weight_sum += 1u32 << (w - 1);
-            }
-        }
-        let target = 1u32 << self.max_num_bits;
-        if weight_sum >= target {
-            return None;
-        }
-        let left_over = target - weight_sum;
-        if !left_over.is_power_of_two() {
-            return None;
-        }
-        let last_weight = highest_bit_set(left_over) as u8;
-        let len = self.weights.len();
-        out[len] = last_weight;
+        out[..=len].copy_from_slice(&self.weights[..=len]);
         Some((out, len + 1, self.max_num_bits))
     }
 
@@ -266,13 +239,8 @@ impl HuffmanTable {
         self.x2_ready = false;
         self.x2_profitable = false;
         self.min_num_bits = 0;
-        self.weights.clear();
+        self.num_weights = 0;
         self.max_num_bits = 0;
-        self.bits.clear();
-        self.bit_ranks.clear();
-        self.rank_indexes.clear();
-        // Keep `fse_table.decode` backing vec warm (clearing accuracy_log suffices).
-        self.fse_table.accuracy_log = 0;
     }
 
     /// Read from `source` and decode the input, populating the huffman decoding table.
@@ -280,318 +248,511 @@ impl HuffmanTable {
     /// Returns the number of bytes read.
     #[inline(never)]
     pub fn build_decoder(&mut self, source: &[u8]) -> Result<u32, HuffmanTableError> {
+        let mut weight_fse = [0u32; 64];
+        let mut sorted_syms = [0u8; 256];
+        self.build_decoder_with_scratch(source, &mut weight_fse, &mut sorted_syms)
+    }
+
+    /// Single-dispatch `build_decoder` reusing caller-owned `weight_fse` and
+    /// `sorted_syms` scratch buffers so hot Huffman block decodes avoid 512 bytes
+    /// of stack zeroing and redundant CPUID dispatches.
+    #[inline(always)]
+    pub(crate) fn build_decoder_with_scratch(
+        &mut self,
+        source: &[u8],
+        weight_fse: &mut [u32; 64],
+        sorted_syms: &mut [u8; 256],
+    ) -> Result<u32, HuffmanTableError> {
         self.x2_ready = false;
-        let bytes_used = self.read_weights(source)?;
-        self.build_table_from_weights()?;
-        Ok(bytes_used)
-    }
-
-    /// Read weights from the provided source.
-    ///
-    /// The huffman table is represented in the input data as a list of weights.
-    /// After the header, weights are read, then a Huffman decoding table
-    /// can be constructed using that list of weights.
-    ///
-    /// Returns the number of bytes read.
-    fn read_weights(&mut self, source: &[u8]) -> Result<u32, HuffmanTableError> {
-        use HuffmanTableError as err;
-
-        if source.is_empty() {
-            return Err(err::SourceIsEmpty);
-        }
-        let header = source[0];
-        let mut bits_read = 8;
-
-        match header {
-            // If the header byte is less than 128, the series of weights
-            // is compressed using two interleaved FSE streams that share
-            // a distribution table.
-            0..=127 => {
-                let fse_stream = &source[1..];
-                if header as usize > fse_stream.len() {
-                    return Err(err::NotEnoughBytesForWeights {
-                        got_bytes: fse_stream.len(),
-                        expected_bytes: header,
-                    });
-                }
-                //fse decompress weights
-                let bytes_used_by_fse_header = self.fse_table.build_decoder(fse_stream, 6)?;
-
-                if bytes_used_by_fse_header > header as usize {
-                    return Err(err::FSETableUsedTooManyBytes {
-                        used: bytes_used_by_fse_header,
-                        available_bytes: header,
-                    });
-                }
-
-                vprintln!(
-                    "Building fse table for huffman weights used: {}",
-                    bytes_used_by_fse_header
-                );
-                // Huffman headers are compressed using two interleaved
-                // FSE bitstreams, where the first state (decoder) handles
-                // even symbols, and the second handles odd symbols.
-                let compressed_start = bytes_used_by_fse_header;
-                let compressed_length = header as usize - bytes_used_by_fse_header;
-
-                let compressed_weights = &fse_stream[compressed_start..];
-                if compressed_weights.len() < compressed_length {
-                    return Err(err::NotEnoughBytesToDecompressWeights {
-                        have: compressed_weights.len(),
-                        need: compressed_length,
-                    });
-                }
-                let compressed_weights = &compressed_weights[..compressed_length];
-                let mut br = BitReaderReversed::new(compressed_weights);
-
-                bits_read += (bytes_used_by_fse_header + compressed_length) * 8;
-
-                //skip the 0 padding at the end of the last byte of the bit stream and throw away the first 1 found
-                let mut skipped_bits = 0;
-                loop {
-                    let val = br.get_bits(1);
-                    skipped_bits += 1;
-                    if val == 1 || skipped_bits > 8 {
-                        break;
-                    }
-                }
-                if skipped_bits > 8 {
-                    //if more than 7 bits are 0, this is not the correct end of the bitstream. Either a bug or corrupted data
-                    return Err(err::ExtraPadding { skipped_bits });
-                }
-
-                // Fast interleaved FSE weight decompression using table slice directly
-                // and a stack buffer (eliminates per-symbol Vec::push + BitReader overhead).
-                let fse_decode = &self.fse_table.decode;
-                let fse_mask = fse_decode.len() - 1;
-                let acc_log = self.fse_table.accuracy_log;
-                if acc_log == 0 {
-                    return Err(
-                        crate::decoding::errors::FSEDecoderError::TableIsUninitialized.into(),
-                    );
-                }
-                let mut st1 = fse_decode[(br.get_bits(acc_log) as usize) & fse_mask];
-                let mut st2 = fse_decode[(br.get_bits(acc_log) as usize) & fse_mask];
-
-                let mut wbuf = [0u8; 256];
-                let mut wlen = 0usize;
-
-                // Fast loop while plenty of bits remain (acc_log <= 6 => 2 updates <= 12 bits).
-                while br.bits_remaining() >= 64 && wlen + 2 <= 255 {
-                    if br.bits_consumed() > 48 {
-                        br.refill_unconditional();
-                    }
-                    wbuf[wlen] = st1.symbol;
-                    wbuf[wlen + 1] = st2.symbol;
-                    wlen += 2;
-                    let add1 = br.peek_and_advance(st1.num_bits) as usize;
-                    let add2 = br.peek_and_advance(st2.num_bits) as usize;
-                    st1 = fse_decode[(st1.base_line as usize + add1) & fse_mask];
-                    st2 = fse_decode[(st2.base_line as usize + add2) & fse_mask];
-                }
-
-                // Exact tail loop matching the zstd end-of-stream check.
-                loop {
-                    wbuf[wlen] = st1.symbol;
-                    wlen += 1;
-                    let add1 = br.get_bits(st1.num_bits) as usize;
-                    st1 = fse_decode[(st1.base_line as usize + add1) & fse_mask];
-
-                    if br.bits_remaining() <= -1 {
-                        if wlen > 255 {
-                            return Err(err::TooManyWeights { got: wlen });
-                        }
-                        wbuf[wlen] = st2.symbol;
-                        wlen += 1;
-                        break;
-                    }
-
-                    if wlen >= 256 {
-                        return Err(err::TooManyWeights { got: wlen });
-                    }
-                    wbuf[wlen] = st2.symbol;
-                    wlen += 1;
-                    let add2 = br.get_bits(st2.num_bits) as usize;
-                    st2 = fse_decode[(st2.base_line as usize + add2) & fse_mask];
-
-                    if br.bits_remaining() <= -1 {
-                        if wlen > 255 {
-                            return Err(err::TooManyWeights { got: wlen });
-                        }
-                        wbuf[wlen] = st1.symbol;
-                        wlen += 1;
-                        break;
-                    }
-                    if wlen > 255 {
-                        return Err(err::TooManyWeights { got: wlen });
-                    }
-                }
-                self.weights.clear();
-                self.weights.extend_from_slice(&wbuf[..wlen]);
-            }
-            // If the header byte is greater than or equal to 128,
-            // weights are directly represented, where each weight is
-            // encoded directly as a 4 bit field. The weights will
-            // always be encoded with full bytes, meaning if there's
-            // an odd number of weights, the last weight will still
-            // occupy a full byte.
-            _ => {
-                // weights are directly encoded
-                let weights_raw = &source[1..];
-                let num_weights = header - 127;
-                self.weights.resize(num_weights as usize, 0);
-
-                let bytes_needed = if num_weights.is_multiple_of(2) {
-                    num_weights as usize / 2
-                } else {
-                    (num_weights as usize / 2) + 1
-                };
-
-                if weights_raw.len() < bytes_needed {
-                    return Err(err::NotEnoughBytesInSource {
-                        got: weights_raw.len(),
-                        need: bytes_needed,
-                    });
-                }
-
-                for idx in 0..num_weights {
-                    if idx % 2 == 0 {
-                        self.weights[idx as usize] = weights_raw[idx as usize / 2] >> 4;
-                    } else {
-                        self.weights[idx as usize] = weights_raw[idx as usize / 2] & 0xF;
-                    }
-                    bits_read += 4;
-                }
-            }
-        }
-
-        let bytes_read = if bits_read % 8 == 0 {
-            bits_read / 8
-        } else {
-            (bits_read / 8) + 1
-        };
-        Ok(bytes_read as u32)
-    }
-
-    /// Once the weights have been read from the data, you can decode the weights
-    /// into a table, and use that table to decode the actual compressed data.
-    ///
-    /// This function populates the rest of the table from the series of weights.
-    ///
-    /// The table is always padded to `TABLE_SIZE` (2048) entries regardless of
-    /// the actual maximum code length. This means:
-    /// - The table size is constant (2048 * 2 = 4KB), fits in L1 cache
-    /// - The decode loop's table mask is a compile-time constant (`TABLE_MASK`)
-    /// - LLVM can fold the `& TABLE_MASK` into addressing, eliding bounds checks
-    ///
-    /// `max_num_bits` retains the actual max code length (for `init_state` and
-    /// end-of-stream detection). The state width matches `max_num_bits` as before;
-    /// since `max_num_bits <= 11`, the state always indexes within the 2048-entry
-    /// table, and the extra entries beyond `1 << max_num_bits` are never accessed.
-    fn build_table_from_weights(&mut self) -> Result<(), HuffmanTableError> {
-        use HuffmanTableError as err;
-
-        let num_weights = self.weights.len();
-        if num_weights >= 256 {
-            return Err(err::TooManyWeights { got: num_weights });
-        }
-
-        let mut weight_sum: u32 = 0;
-        for &w in &self.weights {
-            if w > MAX_MAX_NUM_BITS {
-                return Err(err::WeightBiggerThanMaxNumBits { got: w });
-            }
-            weight_sum += if w > 0 { 1_u32 << (w - 1) } else { 0 };
-        }
-
-        if weight_sum == 0 {
-            return Err(err::MissingWeights);
-        }
-
-        let max_bits = highest_bit_set(weight_sum) as u8;
-        let left_over = (1u32 << max_bits) - weight_sum;
-
-        // left_over must be power of two
-        if !left_over.is_power_of_two() {
-            return Err(err::LeftoverIsNotAPowerOf2 { got: left_over });
-        }
-
-        let last_weight = highest_bit_set(left_over) as u8;
-        if max_bits > MAX_MAX_NUM_BITS {
-            return Err(err::MaxBitsTooHigh { got: max_bits });
-        }
-
-        self.max_num_bits = max_bits;
-
-        let num_symbols = num_weights + 1;
-        let mut bits = [0u8; 256];
-        let mut bit_ranks = [0u32; 12];
-        let max_bits_plus_1 = max_bits + 1;
-
-        for (symbol, &w) in self.weights.iter().enumerate() {
-            let b = if w > 0 { max_bits_plus_1 - w } else { 0 };
-            bits[symbol] = b;
-            bit_ranks[b as usize] += 1;
-        }
-        let last_bits = max_bits_plus_1 - last_weight;
-        bits[num_weights] = last_bits;
-        bit_ranks[last_bits as usize] += 1;
-
-        // Compute `min_num_bits` and whether >= 25% of 12-bit table slots can hold
-        // a 2-symbol pair (so lazy X2 table build pays off).
-        let mut min_b = max_bits;
-        for b in 1..=max_bits {
-            if bit_ranks[b as usize] > 0 {
-                min_b = b;
-                break;
-            }
-        }
-        self.min_num_bits = min_b;
-        // X2 only pays off when a large share of the probability mass has short
-        // codes (<= 6 bits) so consecutive pairs frequently fit within 12 bits.
-        let mut short_mass = 0u32;
-        let cap = 6u8.min(max_bits);
-        for b in 1..=cap {
-            short_mass += bit_ranks[b as usize] << (X2_TABLE_BITS - b);
-        }
-        self.x2_profitable = short_mass >= (X2_TABLE_SIZE as u32 / 2);
-
-        // Ensure TABLE_SIZE (2048) backing entries exist once. Fill the full 11-bit
-        // table (2048 entries) regardless of `max_bits` so the decoder can always
-        // index with compile-time constant `bits >> 53` (zero shift register, zero mask).
         if self.decode.len() < TABLE_SIZE {
             self.decode.resize(TABLE_SIZE, 0);
         }
+        let decode: &mut [u16; TABLE_SIZE] = (&mut self.decode[..TABLE_SIZE])
+            .try_into()
+            .expect("decode table must be TABLE_SIZE entries");
 
-        // Starting codes for each rank, scaled directly to 11-bit table positions.
-        let mut rank_indexes = [0usize; 12];
-        rank_indexes[max_bits as usize] = 0;
-        for b in (1..=max_bits).rev() {
-            rank_indexes[b as usize - 1] = rank_indexes[b as usize]
-                + (bit_ranks[b as usize] as usize) * (1usize << (MAX_MAX_NUM_BITS - b));
+        let (bytes_used, num_weights, max_bits, min_b, x2_prof) = build_huffman_decoder_fused(
+            source,
+            &mut self.weights,
+            decode,
+            &mut self.rank_start_x1,
+            weight_fse,
+            sorted_syms,
+        )?;
+        self.num_weights = num_weights;
+        self.max_num_bits = max_bits;
+        self.min_num_bits = min_b;
+        self.x2_profitable = x2_prof;
+        Ok(bytes_used)
+    }
+}
+
+/// Fused single-CPUID-dispatch Huffman table builder: parses FSE/raw weights,
+/// decodes the 2-stream weight FSE, counting-sorts symbols, and populates the
+/// 2048-entry 11-bit X1 decode table in one `#[autoversion(v3)]` function.
+#[cfg_attr(
+    all(feature = "simd", target_arch = "x86_64"),
+    archmage::autoversion(v3)
+)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
+fn build_huffman_decoder_fused(
+    source: &[u8],
+    weights: &mut [u8; 256],
+    decode: &mut [u16; TABLE_SIZE],
+    rank_start_x1: &mut [u16; 12],
+    weight_fse: &mut [u32; 64],
+    sorted_syms: &mut [u8; 256],
+) -> Result<(u32, u16, u8, u8, bool), HuffmanTableError> {
+    use HuffmanTableError as err;
+
+    if source.is_empty() {
+        return Err(err::SourceIsEmpty);
+    }
+    let header = source[0];
+    let mut bits_read = 8usize;
+    let num_weights: usize;
+
+    match header {
+        0..=127 => {
+            let fse_stream = &source[1..];
+            if header as usize > fse_stream.len() {
+                return Err(err::NotEnoughBytesForWeights {
+                    got_bytes: fse_stream.len(),
+                    expected_bytes: header,
+                });
+            }
+            let (bytes_used_by_fse_header, acc_log) =
+                crate::fse::build_weight_fse_u32_inline(fse_stream, weight_fse)?;
+
+            if bytes_used_by_fse_header > header as usize {
+                return Err(err::FSETableUsedTooManyBytes {
+                    used: bytes_used_by_fse_header,
+                    available_bytes: header,
+                });
+            }
+
+            vprintln!(
+                "Building fse table for huffman weights used: {}",
+                bytes_used_by_fse_header
+            );
+            let compressed_start = bytes_used_by_fse_header;
+            let compressed_length = header as usize - bytes_used_by_fse_header;
+
+            let compressed_weights = &fse_stream[compressed_start..];
+            if compressed_weights.len() < compressed_length {
+                return Err(err::NotEnoughBytesToDecompressWeights {
+                    have: compressed_weights.len(),
+                    need: compressed_length,
+                });
+            }
+            let compressed_weights = &compressed_weights[..compressed_length];
+            bits_read += (bytes_used_by_fse_header + compressed_length) * 8;
+
+            num_weights =
+                decode_fse_weights_stack(compressed_weights, weight_fse, acc_log, weights)?;
         }
+        _ => {
+            let weights_raw = &source[1..];
+            num_weights = (header - 127) as usize;
+            let bytes_needed = num_weights.div_ceil(2);
 
-        assert!(
-            rank_indexes[0] == TABLE_SIZE,
-            "rank_idx[0]: {} should be: {}",
-            rank_indexes[0],
-            TABLE_SIZE
-        );
-        self.rank_start_x1 = rank_indexes;
+            if weights_raw.len() < bytes_needed {
+                return Err(err::NotEnoughBytesInSource {
+                    got: weights_raw.len(),
+                    need: bytes_needed,
+                });
+            }
 
-        let decode = &mut self.decode[..TABLE_SIZE];
-        for (symbol, &bits_for_symbol) in bits[..num_symbols].iter().enumerate() {
-            if bits_for_symbol != 0 {
-                let base_idx = rank_indexes[bits_for_symbol as usize];
-                let len = 1usize << (MAX_MAX_NUM_BITS - bits_for_symbol);
-                rank_indexes[bits_for_symbol as usize] = base_idx + len;
-                let packed = (bits_for_symbol as u16) | ((symbol as u16) << 8);
-                decode[base_idx..base_idx + len].fill(packed);
+            let pairs = num_weights / 2;
+            for i in 0..pairs {
+                let b = weights_raw[i];
+                weights[i * 2] = b >> 4;
+                weights[i * 2 + 1] = b & 0xF;
+            }
+            if num_weights & 1 != 0 {
+                weights[num_weights - 1] = weights_raw[pairs] >> 4;
+            }
+            bits_read += num_weights * 4;
+        }
+    }
+
+    let (max_bits, min_b, x2_prof) =
+        build_x1_from_weights(weights, num_weights, decode, rank_start_x1, sorted_syms)?;
+    Ok((
+        bits_read.div_ceil(8) as u32,
+        num_weights as u16,
+        max_bits,
+        min_b,
+        x2_prof,
+    ))
+}
+
+/// Read `n` bits (`0..=6`) from MSB of left-aligned `u64` (branchless).
+#[inline(always)]
+fn take_top_weight_bits(b: &mut u64, n: u32) -> usize {
+    let v = ((*b >> 1) >> (63 - n)) as usize;
+    *b <<= n;
+    v
+}
+
+/// Decode two interleaved FSE weight streams directly from a `[u32; 64]`
+/// table without `BitReaderReversed` or heap allocations.
+#[inline(always)]
+fn decode_fse_weights_stack(
+    src: &[u8],
+    fse: &[u32; 64],
+    acc_log: u8,
+    wbuf: &mut [u8; 256],
+) -> Result<usize, HuffmanTableError> {
+    use HuffmanTableError as err;
+
+    if acc_log == 0 {
+        return Err(crate::decoding::errors::FSEDecoderError::TableIsUninitialized.into());
+    }
+    let Some(&last) = src.last() else {
+        return Err(err::ExtraPadding { skipped_bits: 9 });
+    };
+    if last == 0 {
+        return Err(err::ExtraPadding { skipped_bits: 9 });
+    }
+    let pad = last.leading_zeros() as isize + 1;
+    let mut bits_rem = (src.len() as isize) * 8 - pad;
+    let fse_mask = (1usize << acc_log) - 1;
+
+    // Load initial `u64` window to read both initial states (`2 * acc_log <= 12` bits).
+    let (mut st1, mut st2);
+    if bits_rem >= 64 {
+        let total_bytes = (bits_rem as usize).div_ceil(8);
+        let idx = total_bytes - 8;
+        let bit_off = (total_bytes * 8 - bits_rem as usize) as u32;
+        let mut b = u64::from_le_bytes(src[idx..idx + 8].try_into().unwrap()) << bit_off;
+        st1 = fse[take_top_weight_bits(&mut b, acc_log as u32) & fse_mask];
+        st2 = fse[take_top_weight_bits(&mut b, acc_log as u32) & fse_mask];
+        bits_rem -= (acc_log as isize) * 2;
+    } else {
+        let mut b = if bits_rem > 0 {
+            let shift = 64 - bits_rem as usize;
+            if src.len() >= 8 {
+                u64::from_le_bytes(src[..8].try_into().unwrap()) << shift
+            } else {
+                let nbytes = (bits_rem as usize).div_ceil(8);
+                let mut raw = 0u64;
+                for (i, &byte) in src[..nbytes].iter().enumerate() {
+                    raw |= (byte as u64) << (i * 8);
+                }
+                raw << shift
+            }
+        } else {
+            0
+        };
+        st1 = fse[take_top_weight_bits(&mut b, acc_log as u32) & fse_mask];
+        st2 = fse[take_top_weight_bits(&mut b, acc_log as u32) & fse_mask];
+        bits_rem -= (acc_log as isize) * 2;
+    }
+
+    let mut wlen = 0usize;
+
+    // Fast loop: reload once per 4+ weight pairs while `bits_rem >= 64`.
+    while bits_rem >= 64 + 12 && wlen + 2 <= 255 {
+        let total_bytes = (bits_rem as usize).div_ceil(8);
+        let idx = total_bytes - 8;
+        let bit_off = (total_bytes * 8 - bits_rem as usize) as u32;
+        let mut b = u64::from_le_bytes(src[idx..idx + 8].try_into().unwrap()) << bit_off;
+        let mut avail = 64 - bit_off as isize;
+        while avail >= 12 && bits_rem >= 64 + 12 && wlen + 2 <= 255 {
+            wbuf[wlen] = (st1 >> 16) as u8;
+            wbuf[wlen + 1] = (st2 >> 16) as u8;
+            wlen += 2;
+            let n1 = st1 & 0xFF;
+            let add1 = take_top_weight_bits(&mut b, n1);
+            st1 = fse[(((st1 >> 8) & 0xFF) as usize + add1) & fse_mask];
+            let n2 = st2 & 0xFF;
+            let add2 = take_top_weight_bits(&mut b, n2);
+            st2 = fse[(((st2 >> 8) & 0xFF) as usize + add2) & fse_mask];
+            let tot = (n1 + n2) as isize;
+            avail -= tot;
+            bits_rem -= tot;
+        }
+    }
+
+    // Drain 64..75 remaining bits (single 8-byte load).
+    if bits_rem >= 64 {
+        let total_bytes = (bits_rem as usize).div_ceil(8);
+        let idx = total_bytes - 8;
+        let bit_off = (total_bytes * 8 - bits_rem as usize) as u32;
+        let mut b = u64::from_le_bytes(src[idx..idx + 8].try_into().unwrap()) << bit_off;
+        while bits_rem >= 64 {
+            if wlen > 255 {
+                return Err(err::TooManyWeights { got: wlen });
+            }
+            wbuf[wlen] = (st1 >> 16) as u8;
+            wlen += 1;
+            let n1 = st1 & 0xFF;
+            let add1 = take_top_weight_bits(&mut b, n1);
+            bits_rem -= n1 as isize;
+            st1 = fse[(((st1 >> 8) & 0xFF) as usize + add1) & fse_mask];
+            if bits_rem < 0 {
+                if wlen > 255 {
+                    return Err(err::TooManyWeights { got: wlen });
+                }
+                wbuf[wlen] = (st2 >> 16) as u8;
+                wlen += 1;
+                return Ok(wlen);
+            }
+            if wlen >= 256 {
+                return Err(err::TooManyWeights { got: wlen });
+            }
+            wbuf[wlen] = (st2 >> 16) as u8;
+            wlen += 1;
+            let n2 = st2 & 0xFF;
+            let add2 = take_top_weight_bits(&mut b, n2);
+            bits_rem -= n2 as isize;
+            st2 = fse[(((st2 >> 8) & 0xFF) as usize + add2) & fse_mask];
+            if bits_rem < 0 {
+                if wlen > 255 {
+                    return Err(err::TooManyWeights { got: wlen });
+                }
+                wbuf[wlen] = (st1 >> 16) as u8;
+                wlen += 1;
+                return Ok(wlen);
+            }
+            if wlen > 255 {
+                return Err(err::TooManyWeights { got: wlen });
             }
         }
-
-        Ok(())
     }
+
+    // Final <= 63 bits: load remaining prefix bytes left-aligned with zero pad
+    // (single u64 load when `src.len() >= 8`, avoiding libc `memcpy` PLT calls).
+    let mut b = if bits_rem > 0 {
+        let shift = 64 - bits_rem as usize;
+        if src.len() >= 8 {
+            u64::from_le_bytes(src[..8].try_into().unwrap()) << shift
+        } else {
+            let nbytes = (bits_rem as usize).div_ceil(8);
+            let mut raw = 0u64;
+            for (i, &byte) in src[..nbytes].iter().enumerate() {
+                raw |= (byte as u64) << (i * 8);
+            }
+            raw << shift
+        }
+    } else {
+        0
+    };
+
+    loop {
+        if wlen > 255 {
+            return Err(err::TooManyWeights { got: wlen });
+        }
+        wbuf[wlen] = (st1 >> 16) as u8;
+        wlen += 1;
+        let n1 = st1 & 0xFF;
+        let add1 = take_top_weight_bits(&mut b, n1);
+        bits_rem -= n1 as isize;
+        st1 = fse[(((st1 >> 8) & 0xFF) as usize + add1) & fse_mask];
+
+        if bits_rem < 0 {
+            if wlen > 255 {
+                return Err(err::TooManyWeights { got: wlen });
+            }
+            wbuf[wlen] = (st2 >> 16) as u8;
+            wlen += 1;
+            break;
+        }
+
+        if wlen >= 256 {
+            return Err(err::TooManyWeights { got: wlen });
+        }
+        wbuf[wlen] = (st2 >> 16) as u8;
+        wlen += 1;
+        let n2 = st2 & 0xFF;
+        let add2 = take_top_weight_bits(&mut b, n2);
+        bits_rem -= n2 as isize;
+        st2 = fse[(((st2 >> 8) & 0xFF) as usize + add2) & fse_mask];
+
+        if bits_rem < 0 {
+            if wlen > 255 {
+                return Err(err::TooManyWeights { got: wlen });
+            }
+            wbuf[wlen] = (st1 >> 16) as u8;
+            wlen += 1;
+            break;
+        }
+        if wlen > 255 {
+            return Err(err::TooManyWeights { got: wlen });
+        }
+    }
+
+    Ok(wlen)
+}
+
+/// Single fused pass: validate weights, count weight ranks, infer final weight,
+/// counting-sort symbols directly by weight, and sequentially fill the 2048-entry
+/// 11-bit X1 decode table using power-of-2 constant-width / AVX2 chunk stores.
+#[inline(always)]
+fn build_x1_from_weights(
+    weights: &mut [u8; 256],
+    num_weights: usize,
+    decode: &mut [u16; TABLE_SIZE],
+    rank_start_x1: &mut [u16; 12],
+    sorted_syms: &mut [u8; 256],
+) -> Result<(u8, u8, bool), HuffmanTableError> {
+    use HuffmanTableError as err;
+
+    if num_weights >= 256 {
+        return Err(err::TooManyWeights { got: num_weights });
+    }
+
+    // 1. 4-lane branchless weight-rank histogram (`4 × [u16; 16]`) to avoid
+    //    store-to-load forwarding stalls on consecutive zero weights (common in
+    //    ASCII/text Huffman trees) and sum all 4 lanes with 3 `vpaddw` ops.
+    let mut r0 = [0u16; 16];
+    let mut r1 = [0u16; 16];
+    let mut r2 = [0u16; 16];
+    let mut r3 = [0u16; 16];
+    let mut high_bits = 0u8;
+    let (w_quads, w_rem) = weights[..num_weights].as_chunks::<4>();
+    for &[a, b, c, d] in w_quads {
+        high_bits |= (a | b | c | d) & 0xF0;
+        r0[(a & 15) as usize] += 1;
+        r1[(b & 15) as usize] += 1;
+        r2[(c & 15) as usize] += 1;
+        r3[(d & 15) as usize] += 1;
+    }
+    for &w in w_rem {
+        high_bits |= w & 0xF0;
+        r0[(w & 15) as usize] += 1;
+    }
+    let mut weight_ranks = [0u32; 16];
+    for i in 0..16 {
+        weight_ranks[i] = (r0[i] + r1[i] + r2[i] + r3[i]) as u32;
+    }
+    if high_bits != 0
+        || (weight_ranks[12] | weight_ranks[13] | weight_ranks[14] | weight_ranks[15]) != 0
+    {
+        for &w in &weights[..num_weights] {
+            if w > MAX_MAX_NUM_BITS {
+                return Err(err::WeightBiggerThanMaxNumBits { got: w });
+            }
+        }
+    }
+
+    let mut weight_sum = 0u32;
+    for (i, &cnt) in weight_ranks[1..=MAX_MAX_NUM_BITS as usize]
+        .iter()
+        .enumerate()
+    {
+        weight_sum += cnt << i;
+    }
+    if weight_sum == 0 {
+        return Err(err::MissingWeights);
+    }
+
+    let max_bits = highest_bit_set(weight_sum) as u8;
+    let left_over = (1u32 << max_bits) - weight_sum;
+    if !left_over.is_power_of_two() {
+        return Err(err::LeftoverIsNotAPowerOf2 { got: left_over });
+    }
+
+    let last_weight = highest_bit_set(left_over) as u8;
+    if max_bits > MAX_MAX_NUM_BITS {
+        return Err(err::MaxBitsTooHigh { got: max_bits });
+    }
+
+    weights[num_weights] = last_weight;
+    weight_ranks[last_weight as usize] += 1;
+
+    // 2. Compute rank offsets, canonical table starts, min_num_bits, and X2 heuristic
+    //    in one tiny 1..=max_bits loop (`b = max_bits + 1 - w`).
+    let mut rank_off = [0usize; 12];
+    let mut acc = 0usize;
+    rank_start_x1[max_bits as usize] = 0;
+    let mut min_b = max_bits;
+    let mut short_mass = 0u32;
+    let cap = 5u8.min(max_bits);
+
+    for w in 1..=max_bits as usize {
+        let cnt = weight_ranks[w];
+        rank_off[w] = acc;
+        acc += cnt as usize;
+        let b = (max_bits as usize) + 1 - w;
+        rank_start_x1[b - 1] = rank_start_x1[b] + ((cnt as u16) << (MAX_MAX_NUM_BITS as usize - b));
+        if cnt > 0 {
+            min_b = b as u8;
+            if (b as u8) <= cap {
+                short_mass += cnt << (X2_TABLE_BITS - b as u8);
+            }
+        }
+    }
+    debug_assert_eq!(rank_start_x1[0] as usize, TABLE_SIZE);
+
+    // 3. Counting-sort active symbols directly by weight into caller-provided scratch.
+    let mut cursor = rank_off;
+    for (sym, &w) in weights[..=num_weights].iter().enumerate() {
+        if w != 0 {
+            let wi = (w as usize) & 15;
+            let idx = cursor[wi];
+            cursor[wi] = idx + 1;
+            sorted_syms[idx] = sym as u8;
+        }
+    }
+
+    // 4. Fill `decode[0..2048]` strictly sequentially with power-of-2 specialized stores.
+    let mut pos = 0usize;
+    for w in 1..=max_bits as usize {
+        let count = weight_ranks[w] as usize;
+        if count == 0 {
+            continue;
+        }
+        let b = (max_bits as usize) + 1 - w;
+        let start = rank_off[w];
+        let syms = &sorted_syms[start..start + count];
+        let b_u16 = b as u16;
+        match b {
+            11 => {
+                for &sym in syms {
+                    decode[pos & TABLE_MASK] = b_u16 | ((sym as u16) << 8);
+                    pos += 1;
+                }
+            }
+            10 => {
+                for &sym in syms {
+                    let packed = b_u16 | ((sym as u16) << 8);
+                    let at = pos & (TABLE_SIZE - 2);
+                    decode[at..at + 2].copy_from_slice(&[packed; 2]);
+                    pos += 2;
+                }
+            }
+            9 => {
+                for &sym in syms {
+                    let packed = b_u16 | ((sym as u16) << 8);
+                    let at = pos & (TABLE_SIZE - 4);
+                    decode[at..at + 4].copy_from_slice(&[packed; 4]);
+                    pos += 4;
+                }
+            }
+            8 => {
+                for &sym in syms {
+                    let packed = b_u16 | ((sym as u16) << 8);
+                    let at = pos & (TABLE_SIZE - 8);
+                    decode[at..at + 8].copy_from_slice(&[packed; 8]);
+                    pos += 8;
+                }
+            }
+            _ => {
+                let len = 1usize << (MAX_MAX_NUM_BITS as usize - b);
+                for &sym in syms {
+                    let packed = b_u16 | ((sym as u16) << 8);
+                    if let Some(run) = decode.get_mut(pos..pos + len) {
+                        run.as_chunks_mut::<16>().0.fill([packed; 16]);
+                    }
+                    pos += len;
+                }
+            }
+        }
+    }
+
+    Ok((max_bits, min_b, short_mass >= (X2_TABLE_SIZE as u32 / 2)))
 }
 
 impl Default for HuffmanTable {
@@ -612,8 +773,14 @@ pub struct Entry {
     pub(crate) num_bits: u8,
 }
 
-/// Populate the 4096-entry 12-bit X2 table from the 2048-entry 11-bit X1 table
+/// Populate the 2048-entry 11-bit X2 table from the 2048-entry 11-bit X1 table
 /// using canonical-rank spans so single-symbol ranges compile to wide SIMD fills.
+///
+/// Packed `u32` entry layout:
+/// - bits  0..8 : `total_bits` (1..=11)
+/// - bits  8..16: `sym0`
+/// - bits 16..24: `sym1` (0 when single-symbol)
+/// - bits 24..32: symbol count (`1` or `2`)
 #[cfg_attr(
     all(feature = "simd", target_arch = "x86_64"),
     archmage::autoversion(v3)
@@ -622,7 +789,7 @@ pub struct Entry {
 fn fill_x2_table_inner(
     x1: &[u16; TABLE_SIZE],
     x2: &mut [u32; X2_TABLE_SIZE],
-    rank_start_x1: &[usize; 12],
+    rank_start_x1: &[u16; 12],
     max_bits: u8,
     max_first_for_pair: u8,
 ) {
@@ -630,33 +797,31 @@ fn fill_x2_table_inner(
     while i1 < TABLE_SIZE {
         let e0 = x1[i1];
         let b0 = e0 as u8;
-        let span1 = 1usize << (MAX_MAX_NUM_BITS - b0);
-        let start2 = i1 << 1;
-        let span2 = span1 << 1;
-        let one = (e0 as u32) | (8u32 << 24);
+        let span = 1usize << (MAX_MAX_NUM_BITS - b0);
+        let one = (e0 as u32) | (1u32 << 24);
         if b0 > max_first_for_pair {
-            x2[start2..start2 + span2].fill(one);
+            x2[i1..i1 + span].fill(one);
         } else {
             let max_b1 = X2_TABLE_BITS - b0;
             let cutoff = if max_b1 >= max_bits {
                 0
             } else {
-                rank_start_x1[max_b1 as usize]
+                rank_start_x1[max_b1 as usize] as usize
             };
-            let step = 1usize << (b0 - 1);
-            let first_pair = cutoff.div_ceil(step).min(span2);
+            let step = 1usize << b0;
+            let first_pair = cutoff.div_ceil(step).min(span);
             if first_pair > 0 {
-                x2[start2..start2 + first_pair].fill(one);
+                x2[i1..i1 + first_pair].fill(one);
             }
-            let base_two = (b0 as u32) | ((e0 as u32) & 0xFF00) | (16u32 << 24);
+            let base_two = (b0 as u32) | ((e0 as u32) & 0xFF00) | (2u32 << 24);
             let mut rem = first_pair * step;
-            for dst in &mut x2[start2 + first_pair..start2 + span2] {
+            for dst in &mut x2[i1 + first_pair..i1 + span] {
                 let e1 = x1[rem & TABLE_MASK];
                 *dst = (base_two + (e1 as u8 as u32)) | (((e1 >> 8) as u32) << 16);
                 rem += step;
             }
         }
-        i1 += span1;
+        i1 += span;
     }
 }
 

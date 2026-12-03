@@ -41,12 +41,16 @@ pub(crate) const SEQ_BATCH_SIZE: usize = 128;
 /// Contiguous storage for all three pre-resolved sequence FSE tables so the
 /// hot sequence decoder uses a single base pointer register (`+0`, `+4096`, `+8192`)
 /// and loads each entry as a single `u64` instead of four narrow fields.
+/// Also holds reusable scratch arrays for `build_packed_table_inner` so building
+/// sequence FSE tables never zeroes 1.1 KiB on the stack per table.
 #[repr(C)]
 #[derive(Clone)]
 pub(crate) struct PackedSeqTables {
     pub ll: [u64; 512],
     pub ml: [u64; 512],
     pub of: [u64; 256],
+    pub tmp_sym_buf: [u8; 512],
+    pub tmp_sym_next: [u16; 64],
 }
 
 impl PackedSeqTables {
@@ -59,6 +63,8 @@ impl PackedSeqTables {
             ll: [zero; 512],
             ml: [zero; 512],
             of: [zero_of; 256],
+            tmp_sym_buf: [0; 512],
+            tmp_sym_next: [0; 64],
         })
     }
 }
@@ -85,9 +91,7 @@ pub struct DecoderScratch {
 impl DecoderScratch {
     pub fn new(window_size: usize) -> DecoderScratch {
         DecoderScratch {
-            huf: HuffmanScratch {
-                table: HuffmanTable::new(),
-            },
+            huf: HuffmanScratch::new(),
             fse: FSEScratch::new(),
             buffer: DecodeBuffer::new(window_size),
             offset_hist: [1, 4, 8],
@@ -129,6 +133,7 @@ impl DecoderScratch {
         self.literals_buffer.clear();
         self.sequences.clear();
         self.buffer.reset_without_reserve(window_size);
+        self.buffer.hash = crate::xxhash64::XxHash64::with_seed(0);
 
         self.fse.literal_lengths.reset();
         self.fse.match_lengths.reset();
@@ -185,12 +190,16 @@ impl DecoderScratch {
 
 pub struct HuffmanScratch {
     pub table: HuffmanTable,
+    pub(crate) weight_fse: [u32; 64],
+    pub(crate) sorted_syms: [u8; 256],
 }
 
 impl HuffmanScratch {
     pub fn new() -> HuffmanScratch {
         HuffmanScratch {
             table: HuffmanTable::new(),
+            weight_fse: [0; 64],
+            sorted_syms: [0; 256],
         }
     }
 }
@@ -292,18 +301,47 @@ impl FSEScratch {
     }
 
     /// Single-pass FSECompressed table decode directly into `packed.ll`.
+    #[inline(always)]
     pub(crate) fn build_fse_packed_ll(
         &mut self,
         source: &[u8],
         max_log: u8,
-        code_table: &[(u32, u8)],
+        sym_base: &[u64; 64],
+        #[cfg_attr(not(feature = "fuzz_exports"), allow(unused_variables))] code_table: &[(
+            u32,
+            u8,
+        )],
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))] tok: Option<archmage::X64V3Token>,
     ) -> Result<usize, crate::decoding::errors::FSETableError> {
         let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let bytes = match tok {
+            Some(t) => self.literal_lengths.build_packed_decoder_v3(
+                t,
+                source,
+                max_log,
+                &mut dst.ll,
+                sym_base,
+                &mut dst.tmp_sym_buf,
+                &mut dst.tmp_sym_next,
+            )?,
+            None => self.literal_lengths.build_packed_decoder_scalar(
+                source,
+                max_log,
+                &mut dst.ll,
+                sym_base,
+                &mut dst.tmp_sym_buf,
+                &mut dst.tmp_sym_next,
+            )?,
+        };
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
         let bytes = self.literal_lengths.build_packed_decoder(
             source,
             max_log,
             &mut dst.ll,
-            Some(code_table),
+            sym_base,
+            &mut dst.tmp_sym_buf,
+            &mut dst.tmp_sym_next,
         )?;
         #[cfg(feature = "fuzz_exports")]
         {
@@ -315,21 +353,47 @@ impl FSEScratch {
     }
 
     /// Single-pass FSECompressed table decode directly into `packed.ml`.
+    #[inline(always)]
     pub(crate) fn build_fse_packed_ml(
         &mut self,
         source: &[u8],
         max_log: u8,
+        sym_base: &[u64; 64],
         code_table: &[(u32, u8)],
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))] tok: Option<archmage::X64V3Token>,
     ) -> Result<usize, crate::decoding::errors::FSETableError> {
         let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let bytes = match tok {
+            Some(t) => self.match_lengths.build_packed_decoder_v3(
+                t,
+                source,
+                max_log,
+                &mut dst.ml,
+                sym_base,
+                &mut dst.tmp_sym_buf,
+                &mut dst.tmp_sym_next,
+            )?,
+            None => self.match_lengths.build_packed_decoder_scalar(
+                source,
+                max_log,
+                &mut dst.ml,
+                sym_base,
+                &mut dst.tmp_sym_buf,
+                &mut dst.tmp_sym_next,
+            )?,
+        };
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
         let bytes = self.match_lengths.build_packed_decoder(
             source,
             max_log,
             &mut dst.ml,
-            Some(code_table),
+            sym_base,
+            &mut dst.tmp_sym_buf,
+            &mut dst.tmp_sym_next,
         )?;
         // Every symbol in 0..=MAX_MATCH_LENGTH_CODE has base_value >= 3 in ML_CODE_TABLE.
-        self.ml_all_nonzero = self.match_lengths.symbol_probabilities.len() <= code_table.len();
+        self.ml_all_nonzero = (self.match_lengths.packed_num_syms as usize) <= code_table.len();
         #[cfg(feature = "fuzz_exports")]
         {
             self.match_lengths.ensure_decode_built()?;
@@ -340,17 +404,46 @@ impl FSEScratch {
     }
 
     /// Single-pass FSECompressed table decode directly into `packed.of`.
+    #[inline(always)]
     pub(crate) fn build_fse_packed_of(
         &mut self,
         source: &[u8],
         max_log: u8,
+        sym_base: &[u64; 64],
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))] tok: Option<archmage::X64V3Token>,
     ) -> Result<usize, crate::decoding::errors::FSETableError> {
         let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
-        let bytes = self
-            .offsets
-            .build_packed_decoder(source, max_log, &mut dst.of, None)?;
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let bytes = match tok {
+            Some(t) => self.offsets.build_packed_decoder_v3(
+                t,
+                source,
+                max_log,
+                &mut dst.of,
+                sym_base,
+                &mut dst.tmp_sym_buf,
+                &mut dst.tmp_sym_next,
+            )?,
+            None => self.offsets.build_packed_decoder_scalar(
+                source,
+                max_log,
+                &mut dst.of,
+                sym_base,
+                &mut dst.tmp_sym_buf,
+                &mut dst.tmp_sym_next,
+            )?,
+        };
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        let bytes = self.offsets.build_packed_decoder(
+            source,
+            max_log,
+            &mut dst.of,
+            sym_base,
+            &mut dst.tmp_sym_buf,
+            &mut dst.tmp_sym_next,
+        )?;
         // `offsets.max_symbol == MAX_OFFSET_CODE`, validated by `read_probabilities`.
-        self.of_all_valid = self.offsets.symbol_probabilities.len() <= MAX_OFFSET_CODE as usize + 1;
+        self.of_all_valid = (self.offsets.packed_num_syms as usize) <= MAX_OFFSET_CODE as usize + 1;
         #[cfg(feature = "fuzz_exports")]
         {
             self.offsets.ensure_decode_built()?;

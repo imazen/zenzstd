@@ -60,11 +60,14 @@ impl DecodeBuffer {
     /// Lightweight reset for direct-to-slice decode where `FlatBuffer` is not used.
     pub(crate) fn reset_without_reserve(&mut self, window_size: usize) {
         self.window_size = window_size;
-        self.buffer.clear();
+        if self.buffer.len() != 0 {
+            self.buffer.clear();
+        }
         self.buffer.set_window_size(window_size);
-        self.dict_content.clear();
+        if !self.dict_content.is_empty() {
+            self.dict_content.clear();
+        }
         self.total_output_counter = 0;
-        self.hash = crate::xxhash64::XxHash64::with_seed(0);
         self.checksum_enabled = false;
     }
 
