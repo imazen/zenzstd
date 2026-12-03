@@ -229,7 +229,7 @@ mod tests {
         for bits in 1..=32 {
             let h = hash5(&data, bits);
             assert!(
-                h < (1usize << bits),
+                (h as u64) < (1u64 << bits),
                 "hash5 with bits={bits} produced {h}, which doesn't fit"
             );
         }
@@ -241,7 +241,7 @@ mod tests {
         for bits in 1..=32 {
             let h = hash6(&data, bits);
             assert!(
-                h < (1usize << bits),
+                (h as u64) < (1u64 << bits),
                 "hash6 with bits={bits} produced {h}, which doesn't fit"
             );
         }
@@ -253,7 +253,7 @@ mod tests {
         for bits in 1..=32 {
             let h = hash7(&data, bits);
             assert!(
-                h < (1usize << bits),
+                (h as u64) < (1u64 << bits),
                 "hash7 with bits={bits} produced {h}, which doesn't fit"
             );
         }
@@ -265,7 +265,7 @@ mod tests {
         for bits in 1..=32 {
             let h = hash8(&data, bits);
             assert!(
-                h < (1usize << bits),
+                (h as u64) < (1u64 << bits),
                 "hash8 with bits={bits} produced {h}, which doesn't fit"
             );
         }
