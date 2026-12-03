@@ -1248,44 +1248,69 @@ fn decode_seq_batch_fast(
     (count, packed_sums)
 }
 
-/// Out-of-line overlapping match wild-copy for `32 <= actual_off < ((ml + 31) & !31)`.
-/// The first 32 bytes have already been copied by the caller.
-#[cold]
-#[inline(never)]
-fn copy_match_overlap32_wild(
-    out_w: &mut [u8],
-    src_start: usize,
-    dst_start: usize,
-    match_end: usize,
-) {
-    let mut s = src_start + 32;
-    let mut d = dst_start + 32;
-    while d < match_end {
-        let tmp: [u8; 32] = out_w[s..s + 32].try_into().unwrap();
-        out_w[d..d + 32].copy_from_slice(&tmp);
-        s += 32;
-        d += 32;
-    }
+/// Exit reason from `fused_decode_execute_direct_in_window_*`.
+enum FusedExit {
+    Done,
+    Pending(DecodedSeq),
+    /// Literals and offset history for the current sequence are already applied
+    /// (`st.pos == lit_end`, `st.lit_pos == lit_stop`); caller only executes the
+    /// rare overlapping match (`16 <= actual_off < ml`) and re-enters the fused loop.
+    PendingMatch {
+        actual_off: u32,
+        ml: u32,
+    },
+    Over56,
 }
 
-/// Out-of-line overlapping match wild-copy for `16 <= actual_off < 32` with `ml > 16`.
-/// The first 16 bytes have already been copied by the caller.
+/// Out-of-line helper called by `batched_decode_execute_to_slice` when the fused
+/// loop exits on the rare `> 56`-bit sequence so the fused kernel stays a pure
+/// leaf function with zero `call` instructions inside the hot loop.
 #[cold]
 #[inline(never)]
-fn copy_match_overlap16_wild(
-    out_w: &mut [u8],
-    src_start: usize,
-    dst_start: usize,
-    match_end: usize,
-) {
-    let mut s = src_start + 16;
-    let mut d = dst_start + 16;
-    while d < match_end {
-        let tmp: [u8; 16] = out_w[s..s + 16].try_into().unwrap();
-        out_w[d..d + 16].copy_from_slice(&tmp);
-        s += 16;
-        d += 16;
+fn decode_fused_over56(tabs: &PackedSeqTables, fst: &mut FusedExecState<'_>) -> Option<DecodedSeq> {
+    if fst.src_rem.len() < 24 {
+        return None;
     }
+    let container = load_tail_u64(fst.src_rem);
+    let ll_e = tabs.ll[fst.ll_st & 511];
+    let ml_e = tabs.ml[fst.ml_st & 511];
+    let of_e = tabs.of[fst.of_st & 255];
+    let sum_e = ll_e.wrapping_add(ml_e).wrapping_add(of_e);
+    let extra_sum = sum_e as u8;
+    let state_sum = (sum_e >> 8) as u8;
+    let (ll, ml, of, ll_st, ml_st, of_st, new_len, new_bc) = decode_seq_over56(
+        ll_e,
+        ml_e,
+        of_e,
+        extra_sum,
+        state_sum,
+        fst.src_rem,
+        fst.bits_consumed,
+        container,
+    );
+    fst.src_rem = &fst.src_rem[..new_len];
+    fst.bits_consumed = new_bc;
+    fst.ll_st = ll_st;
+    fst.ml_st = ml_st;
+    fst.of_st = of_st;
+    Some(DecodedSeq { ll, ml, of })
+}
+
+/// Out-of-line overlapping match copy (`16 <= actual_off < ml`) executed by the
+/// caller after `FusedExit::PendingMatch` so the fused loop stays a pure leaf function.
+#[cold]
+#[inline(never)]
+fn finish_pending_overlap_match(out: &mut [u8], pos: &mut usize, actual_off: usize, ml: usize) {
+    let p = *pos;
+    let src = p - actual_off;
+    out.copy_within(src..src + actual_off, p);
+    let mut written = actual_off;
+    while written < ml {
+        let step = written.min(ml - written);
+        out.copy_within(p..p + step, p + written);
+        written += step;
+    }
+    *pos = p + ml;
 }
 
 /// Compact mutable state passed to `fused_decode_execute_direct_in_window_*`
@@ -1305,6 +1330,8 @@ struct FusedExecState<'a> {
 }
 
 /// Shared body for single-pass fused sequence decode + wild-copy execution.
+/// Strictly a leaf function (zero `call` instructions inside the hot loop) so
+/// x86-64 avoids spilling caller-saved registers on every sequence.
 macro_rules! fused_direct_in_window_body {
     (
         bzhi: |$w:ident, $n:ident| $bzhi_expr:expr,
@@ -1316,7 +1343,7 @@ macro_rules! fused_direct_in_window_body {
             $literals_buf:ident,
             $literals_len:ident,
             $out:ident,
-            $pending_out:ident
+            $exit_out:ident
         )
     ) => {{
         const IDX_MASK: usize = u32::MAX as usize;
@@ -1360,91 +1387,69 @@ macro_rules! fused_direct_in_window_body {
             let extra_sum = sum_e as u8;
             let state_sum = (sum_e >> 8) as u8;
             let total = (extra_sum + state_sum) as usize;
-
-            let (ll_u32, ml_u32, raw_of);
-            if total <= 56 {
-                let shift = 64usize.wrapping_sub(bits_consumed).wrapping_sub(total) & 63;
-                let mut w_st = container >> shift;
-                let mut w_ex = w_st >> (state_sum as u32);
-
-                let of_sb = (of_e >> 8) as u8;
-                let of_st_add = {
-                    let $w = w_st;
-                    let $n = of_sb;
-                    $bzhi_expr
-                };
-                w_st >>= of_sb as u32;
-
-                let ml_sb = (ml_e >> 8) as u8;
-                let ml_st_add = {
-                    let $w = w_st;
-                    let $n = ml_sb;
-                    $bzhi_expr
-                };
-                w_st >>= ml_sb as u32;
-
-                let ll_sb = (ll_e >> 8) as u8;
-                let ll_st_add = {
-                    let $w = w_st;
-                    let $n = ll_sb;
-                    $bzhi_expr
-                };
-                bits_consumed += total;
-
-                ll_st = ((ll_e >> 16) as u16) as usize + ll_st_add as usize;
-                ml_st = ((ml_e >> 16) as u16) as usize + ml_st_add as usize;
-                of_st = ((of_e >> 16) as u16) as usize + of_st_add as usize;
-
-                let ll_eb = ll_e as u8;
-                let ll_add = {
-                    let $w = w_ex;
-                    let $n = ll_eb;
-                    $bzhi_expr
-                };
-                w_ex >>= ll_eb as u32;
-
-                let ml_eb = ml_e as u8;
-                let ml_add = {
-                    let $w = w_ex;
-                    let $n = ml_eb;
-                    $bzhi_expr
-                };
-                w_ex >>= ml_eb as u32;
-
-                let of_eb = of_e as u8;
-                let obits = {
-                    let $w = w_ex;
-                    let $n = of_eb;
-                    $bzhi_expr
-                };
-
-                ll_u32 = (ll_e >> 32) as u32 + ll_add as u32;
-                ml_u32 = (ml_e >> 32) as u32 + ml_add as u32;
-                raw_of = (of_e >> 32) as u32 + obits as u32;
-            } else {
-                if src_rem.len() < 24 {
-                    break;
-                }
-                let (c_ll, c_ml, c_of, c_ll_st, c_ml_st, c_of_st, new_len, new_bc) =
-                    decode_seq_over56(
-                        ll_e,
-                        ml_e,
-                        of_e,
-                        extra_sum,
-                        state_sum,
-                        src_rem,
-                        bits_consumed as u8,
-                        container,
-                    );
-                src_rem = &src_rem[..new_len];
-                bits_consumed = new_bc as usize;
-                ll_u32 = c_ll;
-                ml_u32 = c_ml;
-                raw_of = c_of;
-                ll_st = c_ll_st;
-                ml_st = c_ml_st;
-                of_st = c_of_st;
+            if total > 56 {
+                *$exit_out = FusedExit::Over56;
+                break;
             }
+
+            let shift = 64usize.wrapping_sub(bits_consumed).wrapping_sub(total) & 63;
+            let mut w_st = container >> shift;
+            let mut w_ex = w_st >> (state_sum as u32);
+
+            let of_sb = (of_e >> 8) as u8;
+            let of_st_add = {
+                let $w = w_st;
+                let $n = of_sb;
+                $bzhi_expr
+            };
+            w_st >>= of_sb as u32;
+
+            let ml_sb = (ml_e >> 8) as u8;
+            let ml_st_add = {
+                let $w = w_st;
+                let $n = ml_sb;
+                $bzhi_expr
+            };
+            w_st >>= ml_sb as u32;
+
+            let ll_sb = (ll_e >> 8) as u8;
+            let ll_st_add = {
+                let $w = w_st;
+                let $n = ll_sb;
+                $bzhi_expr
+            };
+            bits_consumed += total;
+
+            ll_st = ((ll_e >> 16) as u16) as usize + ll_st_add as usize;
+            ml_st = ((ml_e >> 16) as u16) as usize + ml_st_add as usize;
+            of_st = ((of_e >> 16) as u16) as usize + of_st_add as usize;
+
+            let ll_eb = ll_e as u8;
+            let ll_add = {
+                let $w = w_ex;
+                let $n = ll_eb;
+                $bzhi_expr
+            };
+            w_ex >>= ll_eb as u32;
+
+            let ml_eb = ml_e as u8;
+            let ml_add = {
+                let $w = w_ex;
+                let $n = ml_eb;
+                $bzhi_expr
+            };
+            w_ex >>= ml_eb as u32;
+
+            let of_eb = of_e as u8;
+            let obits = {
+                let $w = w_ex;
+                let $n = of_eb;
+                $bzhi_expr
+            };
+
+            let ll_u32 = (ll_e >> 32) as u32 + ll_add as u32;
+            let ml_u32 = (ml_e >> 32) as u32 + ml_add as u32;
+            let raw_of = (of_e >> 32) as u32 + obits as u32;
 
             let ll = ll_u32 as usize;
             let ml = ml_u32 as usize;
@@ -1454,7 +1459,7 @@ macro_rules! fused_direct_in_window_body {
             let lit_end = op + ll;
             let match_end = lit_end + ml;
             if lit_stop + 32 > lits_w.len() || match_end + 32 > out_w.len() {
-                *$pending_out = Some(DecodedSeq {
+                *$exit_out = FusedExit::Pending(DecodedSeq {
                     ll: ll_u32,
                     ml: ml_u32,
                     of: raw_of,
@@ -1467,7 +1472,7 @@ macro_rules! fused_direct_in_window_body {
                 let actual_u32 = raw_of - 3;
                 actual_off = actual_u32 as usize;
                 if actual_off > lit_end {
-                    *$pending_out = Some(DecodedSeq {
+                    *$exit_out = FusedExit::Pending(DecodedSeq {
                         ll: ll_u32,
                         ml: ml_u32,
                         of: raw_of,
@@ -1479,7 +1484,7 @@ macro_rules! fused_direct_in_window_body {
             } else if raw_of == 1 && ll_u32 != 0 {
                 actual_off = o1 as usize;
                 if actual_off > lit_end {
-                    *$pending_out = Some(DecodedSeq {
+                    *$exit_out = FusedExit::Pending(DecodedSeq {
                         ll: ll_u32,
                         ml: ml_u32,
                         of: raw_of,
@@ -1493,7 +1498,7 @@ macro_rules! fused_direct_in_window_body {
                 let actual_u32 = resolve_offset_rep(raw_of, ll_u32, &mut no1, &mut no2, &mut no3);
                 actual_off = actual_u32 as usize;
                 if actual_u32 == 0 || actual_off > lit_end {
-                    *$pending_out = Some(DecodedSeq {
+                    *$exit_out = FusedExit::Pending(DecodedSeq {
                         ll: ll_u32,
                         ml: ml_u32,
                         of: raw_of,
@@ -1521,7 +1526,9 @@ macro_rules! fused_direct_in_window_body {
             }
 
             // 32B ymm match wildcopy for `actual_off >= 32` (zero-bounds-check chunks tail),
-            // 16B xmm for `16..32`, and inline vpshufb for `1..15`.
+            // 16B xmm for `16..32`, and inline vpshufb for `1..15`. Rare overlapping
+            // matches (`16 <= actual_off < ml`) exit cleanly to the caller so this
+            // kernel stays a pure leaf function.
             if actual_off >= 32 {
                 let src_start = lit_end - actual_off;
                 let need_overlap = {
@@ -1551,18 +1558,28 @@ macro_rules! fused_direct_in_window_body {
                     }
                 };
                 if need_overlap {
-                    copy_match_overlap32_wild(out_w, src_start, lit_end, match_end);
+                    lp = lit_stop;
+                    p = lit_end;
+                    *$exit_out = FusedExit::PendingMatch {
+                        actual_off: actual_off as u32,
+                        ml: ml_u32,
+                    };
+                    break;
                 }
             } else if actual_off >= 16 {
-                let src_start = lit_end - actual_off;
-                {
-                    let (hist, cur) = out_w.split_at_mut(lit_end);
-                    if let Some(src_slice) = hist.get(src_start..) {
-                        cur[..16].copy_from_slice(&src_slice[..16]);
-                    }
-                }
                 if ml > 16 {
-                    copy_match_overlap16_wild(out_w, src_start, lit_end, match_end);
+                    lp = lit_stop;
+                    p = lit_end;
+                    *$exit_out = FusedExit::PendingMatch {
+                        actual_off: actual_off as u32,
+                        ml: ml_u32,
+                    };
+                    break;
+                }
+                let src_start = lit_end - actual_off;
+                let (hist, cur) = out_w.split_at_mut(lit_end);
+                if let Some(src_slice) = hist.get(src_start..) {
+                    cur[..16].copy_from_slice(&src_slice[..16]);
                 }
             } else {
                 let $out_s = &mut *out_w;
@@ -1603,7 +1620,7 @@ fn fused_decode_execute_direct_in_window_v3(
     literals_buf: &[u8],
     literals_len: usize,
     out: &mut [u8],
-    pending_out: &mut Option<DecodedSeq>,
+    exit_out: &mut FusedExit,
 ) -> usize {
     use magetypes::simd::generic::u8x16;
     fused_direct_in_window_body!(
@@ -1624,7 +1641,7 @@ fn fused_decode_execute_direct_in_window_v3(
                 }
             }
         },
-        args: (tabs, st, max_seqs, literals_buf, literals_len, out, pending_out)
+        args: (tabs, st, max_seqs, literals_buf, literals_len, out, exit_out)
     )
 }
 
@@ -1636,14 +1653,14 @@ fn fused_decode_execute_direct_in_window_scalar(
     literals_buf: &[u8],
     literals_len: usize,
     out: &mut [u8],
-    pending_out: &mut Option<DecodedSeq>,
+    exit_out: &mut FusedExit,
 ) -> usize {
     fused_direct_in_window_body!(
         bzhi: |w, n| low_bits(w, n),
         small_off: |out_s, src_s, dst_s, off_s, ml_s, _end_s| {
             copy_match_small_offset_wild(out_s, src_s, dst_s, off_s, ml_s);
         },
-        args: (tabs, st, max_seqs, literals_buf, literals_len, out, pending_out)
+        args: (tabs, st, max_seqs, literals_buf, literals_len, out, exit_out)
     )
 }
 
@@ -1657,7 +1674,7 @@ fn fused_decode_execute_direct_in_window(
     literals_buf: &[u8],
     literals_len: usize,
     out: &mut [u8],
-    pending_out: &mut Option<DecodedSeq>,
+    exit_out: &mut FusedExit,
 ) -> usize {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     {
@@ -1671,7 +1688,7 @@ fn fused_decode_execute_direct_in_window(
                 literals_buf,
                 literals_len,
                 out,
-                pending_out,
+                exit_out,
             );
         }
     }
@@ -1682,7 +1699,7 @@ fn fused_decode_execute_direct_in_window(
         literals_buf,
         literals_len,
         out,
-        pending_out,
+        exit_out,
     )
 }
 
@@ -2430,7 +2447,7 @@ fn batched_decode_execute_to_slice(
                 && fst.pos + 32 <= eff_out_limit
                 && fst.lit_pos <= lit_limit
             {
-                let mut cur_pending = None;
+                let mut exit = FusedExit::Done;
                 let done = fused_decode_execute_direct_in_window(
                     tabs,
                     &mut fst,
@@ -2438,34 +2455,50 @@ fn batched_decode_execute_to_slice(
                     literals_buf,
                     literals_len,
                     &mut out[..eff_out_limit],
-                    &mut cur_pending,
+                    &mut exit,
                 );
                 seq_idx += done;
-                if let Some(seq) = cur_pending {
-                    seq_idx += 1;
-                    if let Err(e) = exec_direct_in_window_exact_one(
-                        seq.ll,
-                        seq.ml,
-                        seq.of,
-                        &literals_buf[..literals_len],
-                        &mut fst.lit_pos,
-                        out,
-                        &mut fst.pos,
-                        block_limit,
-                        overflow_is_target_too_small,
-                        &mut fst.off1,
-                        &mut fst.off2,
-                        &mut fst.off3,
-                    ) {
-                        *out_pos = fst.pos;
-                        *total_out = base_total_out + fst.pos as u64;
-                        offset_hist[0] = fst.off1;
-                        offset_hist[1] = fst.off2;
-                        offset_hist[2] = fst.off3;
-                        return Err(e);
+                let seq = match exit {
+                    FusedExit::Pending(seq) => seq,
+                    FusedExit::PendingMatch { actual_off, ml } => {
+                        finish_pending_overlap_match(
+                            &mut out[..eff_out_limit],
+                            &mut fst.pos,
+                            actual_off as usize,
+                            ml as usize,
+                        );
+                        seq_idx += 1;
+                        continue;
                     }
-                } else {
-                    break;
+                    FusedExit::Over56 => {
+                        let Some(seq) = decode_fused_over56(tabs, &mut fst) else {
+                            break;
+                        };
+                        seq
+                    }
+                    FusedExit::Done => break,
+                };
+                seq_idx += 1;
+                if let Err(e) = exec_direct_in_window_exact_one(
+                    seq.ll,
+                    seq.ml,
+                    seq.of,
+                    &literals_buf[..literals_len],
+                    &mut fst.lit_pos,
+                    out,
+                    &mut fst.pos,
+                    block_limit,
+                    overflow_is_target_too_small,
+                    &mut fst.off1,
+                    &mut fst.off2,
+                    &mut fst.off3,
+                ) {
+                    *out_pos = fst.pos;
+                    *total_out = base_total_out + fst.pos as u64;
+                    offset_hist[0] = fst.off1;
+                    offset_hist[1] = fst.off2;
+                    offset_hist[2] = fst.off3;
+                    return Err(e);
                 }
             }
         }
@@ -2535,7 +2568,7 @@ fn batched_decode_execute_to_slice(
                     && fst.pos + 48 <= eff_out_limit
                     && fst.lit_pos <= lit_limit
                 {
-                    let mut pending = None;
+                    let mut exit = FusedExit::Done;
                     let done = fused_decode_execute_direct_in_window(
                         tabs,
                         &mut fst,
@@ -2543,11 +2576,28 @@ fn batched_decode_execute_to_slice(
                         literals_buf,
                         literals_len,
                         &mut out[..eff_out_limit],
-                        &mut pending,
+                        &mut exit,
                     );
                     seq_idx += done;
-                    let Some(seq) = pending else {
-                        break;
+                    let seq = match exit {
+                        FusedExit::Pending(seq) => seq,
+                        FusedExit::PendingMatch { actual_off, ml } => {
+                            finish_pending_overlap_match(
+                                &mut out[..eff_out_limit],
+                                &mut fst.pos,
+                                actual_off as usize,
+                                ml as usize,
+                            );
+                            seq_idx += 1;
+                            continue;
+                        }
+                        FusedExit::Over56 => {
+                            let Some(seq) = decode_fused_over56(tabs, &mut fst) else {
+                                break;
+                            };
+                            seq
+                        }
+                        FusedExit::Done => break,
                     };
                     if let Err(e) = execute_batch_exact(
                         core::slice::from_ref(&seq),

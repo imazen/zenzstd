@@ -153,22 +153,13 @@ fn decompress_literals_into_slice(
             });
         }
 
-        let use_x2 = scratch.table.is_x2_profitable()
-            && (regen_size >= 8_192
-                || (matches!(section.ls_type, LiteralsSectionType::Treeless)
-                    && regen_size >= 2_048));
-        if use_x2 {
-            let (x1, x2) = scratch.table.ensure_tables_x1_x2();
-            decode_huffman_4streams_x2(source, [jump1, jump2, jump3], x1, x2, out_slice, seg)?;
-        } else {
-            decode_huffman_4streams(
-                source,
-                [jump1, jump2, jump3],
-                &scratch.table,
-                out_slice,
-                seg,
-            )?;
-        }
+        decode_huffman_4streams(
+            source,
+            [jump1, jump2, jump3],
+            &scratch.table,
+            out_slice,
+            seg,
+        )?;
 
         bytes_read += source.len() as u32;
     } else {
@@ -229,13 +220,6 @@ fn init_stream_pad(stream: &[u8]) -> Result<u8, DecompressLiteralsError> {
 #[inline(always)]
 fn load_u64_le(stream: &[u8], idx: usize) -> u64 {
     let chunk: &[u8; 8] = stream[idx..idx + 8].try_into().unwrap();
-    u64::from_le_bytes(*chunk)
-}
-
-#[inline(always)]
-fn load_tail_u64_huf(rem: &[u8]) -> u64 {
-    let len = rem.len();
-    let chunk: &[u8; 8] = rem[len - 8..len].try_into().unwrap();
     u64::from_le_bytes(*chunk)
 }
 
@@ -446,7 +430,7 @@ fn drain_4streams_from_regs_scalar(
     drain_4streams_from_regs_body(source, jumps, table, lens, bs, out, seg, pos)
 }
 
-/// Tail decoder for a single Huffman stream (shared by 4-stream X1/X2 and
+/// Tail decoder for a single Huffman stream (shared by 4-stream X1 and
 /// `finish_stream_tail`). Reads final `<= 63` bits via a single `u64` load
 /// when `stream.len() >= 8` (eliminating libc `memcpy` PLT calls!).
 #[inline(always)]
@@ -531,170 +515,12 @@ fn finish_stream_tail(
     drain_stream_tail_inline(stream, table, bits_rem, out, pos)
 }
 
-/// Decode 4 independent Huffman streams in lockstep using the 11-bit double-symbol
-/// (X2) table: sentinel-bit refills (`| 1` + `trailing_zeros`), 5 X2 lookups per
-/// refill (up to 10 symbols/stream/iter), zero bounds checks on all 4 stream
-/// refills, and inline tail drain from already-loaded registers.
-#[cfg_attr(
-    all(feature = "simd", target_arch = "x86_64"),
-    archmage::autoversion(v3)
-)]
-#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
-fn decode_huffman_4streams_x2(
-    source: &[u8],
-    jumps: [usize; 3],
-    x1_table: &[u16; 2048],
-    x2_table: &[u32; 2048],
-    out: &mut [u8],
-    seg: usize,
-) -> Result<(), DecompressLiteralsError> {
-    let [j1, j2, j3] = jumps;
-    let s0 = &source[..j1];
-    let s1 = &source[j1..j2];
-    let s2 = &source[j2..j3];
-    let s3 = &source[j3..];
-
-    let pad0 = init_stream_pad(s0)?;
-    let pad1 = init_stream_pad(s1)?;
-    let pad2 = init_stream_pad(s2)?;
-    let pad3 = init_stream_pad(s3)?;
-
-    let (out0, rest) = out.split_at_mut(seg);
-    let (out1, rest) = rest.split_at_mut(seg);
-    let (out2, out3) = rest.split_at_mut(seg);
-
-    let mut p0 = 0usize;
-    let mut p1 = 0usize;
-    let mut p2 = 0usize;
-    let mut p3 = 0usize;
-
-    let min0 = 8 + (pad0 >> 3) as usize;
-    let min1 = 8 + (pad1 >> 3) as usize;
-    let min2 = 8 + (pad2 >> 3) as usize;
-    let min3 = 8 + (pad3 >> 3) as usize;
-
-    if s0.len() >= min0
-        && s1.len() >= min1
-        && s2.len() >= min2
-        && s3.len() >= min3
-        && out3.len() >= 11
-    {
-        let mut r0 = &s0[..s0.len() - (pad0 >> 3) as usize];
-        let mut r1 = &s1[..s1.len() - (pad1 >> 3) as usize];
-        let mut r2 = &s2[..s2.len() - (pad2 >> 3) as usize];
-        let mut r3 = &s3[..s3.len() - (pad3 >> 3) as usize];
-
-        let mut b0 = (load_tail_u64_huf(r0) | 1) << (pad0 & 7);
-        let mut b1 = (load_tail_u64_huf(r1) | 1) << (pad1 & 7);
-        let mut b2 = (load_tail_u64_huf(r2) | 1) << (pad2 & 7);
-        let mut b3 = (load_tail_u64_huf(r3) | 1) << (pad3 & 7);
-
-        let lim0 = seg - 11;
-        let lim3 = out3.len() - 11;
-
-        macro_rules! x2_step {
-            ($b:ident, $out_s:ident, $p:ident) => {{
-                let e = x2_table[($b >> 53) as usize];
-                $b <<= e as u8;
-                let syms = ((e >> 8) as u16).to_le_bytes();
-                $out_s[$p..$p + 2].copy_from_slice(&syms);
-                $p += (e >> 24) as usize;
-            }};
-        }
-
-        while p0 <= lim0
-            && p1 <= lim0
-            && p2 <= lim0
-            && p3 <= lim3
-            && r0.len() >= 15
-            && r1.len() >= 15
-            && r2.len() >= 15
-            && r3.len() >= 15
-        {
-            for _ in 0..5 {
-                x2_step!(b0, out0, p0);
-                x2_step!(b1, out1, p1);
-                x2_step!(b2, out2, p2);
-                x2_step!(b3, out3, p3);
-            }
-
-            let c0 = b0.trailing_zeros() as usize;
-            let n0 = r0.len() - ((c0 >> 3) & 7);
-            r0 = &r0[..n0];
-            b0 = (u64::from_le_bytes(r0[n0 - 8..n0].try_into().unwrap()) | 1) << (c0 & 7);
-
-            let c1 = b1.trailing_zeros() as usize;
-            let n1 = r1.len() - ((c1 >> 3) & 7);
-            r1 = &r1[..n1];
-            b1 = (u64::from_le_bytes(r1[n1 - 8..n1].try_into().unwrap()) | 1) << (c1 & 7);
-
-            let c2 = b2.trailing_zeros() as usize;
-            let n2 = r2.len() - ((c2 >> 3) & 7);
-            r2 = &r2[..n2];
-            b2 = (u64::from_le_bytes(r2[n2 - 8..n2].try_into().unwrap()) | 1) << (c2 & 7);
-
-            let c3 = b3.trailing_zeros() as usize;
-            let n3 = r3.len() - ((c3 >> 3) & 7);
-            r3 = &r3[..n3];
-            b3 = (u64::from_le_bytes(r3[n3 - 8..n3].try_into().unwrap()) | 1) << (c3 & 7);
-        }
-
-        // Consume one final 4-way round directly from the already-loaded `b0..b3`
-        // (>= 56 valid bits each) before dropping to per-stream tail drain.
-        if p0 <= lim0 && p1 <= lim0 && p2 <= lim0 && p3 <= lim3 {
-            for _ in 0..5 {
-                x2_step!(b0, out0, p0);
-                x2_step!(b1, out1, p1);
-                x2_step!(b2, out2, p2);
-                x2_step!(b3, out3, p3);
-            }
-        }
-
-        return drain_4streams_from_regs_body(
-            source,
-            jumps,
-            x1_table,
-            [r0.len(), r1.len(), r2.len(), r3.len()],
-            [b0, b1, b2, b3],
-            out,
-            seg,
-            [p0, p1, p2, p3],
-        );
-    }
-
-    drain_stream_tail_inline(
-        s0,
-        x1_table,
-        (s0.len() * 8) as isize - pad0 as isize,
-        out0,
-        0,
-    )?;
-    drain_stream_tail_inline(
-        s1,
-        x1_table,
-        (s1.len() * 8) as isize - pad1 as isize,
-        out1,
-        0,
-    )?;
-    drain_stream_tail_inline(
-        s2,
-        x1_table,
-        (s2.len() * 8) as isize - pad2 as isize,
-        out2,
-        0,
-    )?;
-    drain_stream_tail_inline(
-        s3,
-        x1_table,
-        (s3.len() * 8) as isize - pad3 as isize,
-        out3,
-        0,
-    )?;
-    Ok(())
-}
-
 /// Hot-loop-only 4-stream X1 kernel body (`#[inline(always)]` into `_v3`/`_scalar`
 /// wrappers so `decode_huffman_4streams` dispatches CPUID once for loop + tail).
+///
+/// Hoists the safe iteration count `safe_iters = min(n5 - k, min_avail / 7)` before
+/// entering a branch-free, zero-bounds-check inner loop with bit-count accumulators
+/// (zero `tzcnt`, zero `| 1`, fused BMI2 `shlx` load+shift).
 #[inline(always)]
 fn decode_huffman_4streams_loop_body(
     table: &[u16; 2048],
@@ -707,24 +533,29 @@ fn decode_huffman_4streams_loop_body(
     let [j1, j2, j3] = jumps;
     let [pad0, pad1, pad2, pad3] = pads;
 
-    // Share ONE base pointer (`source.ptr`) across all 4 streams so reloads do not
-    // spill/reload 4 separate stream base pointers in the hot loop.
-    let mut r0 = &source[..j1 - (pad0 >> 3) as usize];
-    let mut r1 = &source[..j2 - (pad1 >> 3) as usize];
-    let mut r2 = &source[..j3 - (pad2 >> 3) as usize];
-    let mut r3 = &source[..source.len() - (pad3 >> 3) as usize];
-
-    let min1 = j1 + 8;
-    let min2 = j2 + 8;
-    let min3 = j3 + 8;
-    if min1 < 8 || min2 < 8 || min3 < 8 {
+    let end0 = j1 - (pad0 >> 3) as usize;
+    let end1 = j2 - (pad1 >> 3) as usize;
+    let end2 = j3 - (pad2 >> 3) as usize;
+    let end3 = source.len() - (pad3 >> 3) as usize;
+    if source.len() < 8 || end0 < 8 || end1 < j1 + 8 || end2 < j2 + 8 || end3 < j3 + 8 {
         unreachable!();
     }
 
-    let mut b0 = (load_tail_u64_huf(r0) | 1) << (pad0 & 7);
-    let mut b1 = (load_tail_u64_huf(r1) | 1) << (pad1 & 7);
-    let mut b2 = (load_tail_u64_huf(r2) | 1) << (pad2 & 7);
-    let mut b3 = (load_tail_u64_huf(r3) | 1) << (pad3 & 7);
+    let max_idx = source.len() - 8;
+    let mut pos0 = end0 - 8;
+    let mut pos1 = end1 - 8;
+    let mut pos2 = end2 - 8;
+    let mut pos3 = end3 - 8;
+
+    let mut c0 = (pad0 & 7) as usize;
+    let mut c1 = (pad1 & 7) as usize;
+    let mut c2 = (pad2 & 7) as usize;
+    let mut c3 = (pad3 & 7) as usize;
+
+    let mut b0 = u64::from_le_bytes(source[pos0..pos0 + 8].try_into().unwrap()) << c0;
+    let mut b1 = u64::from_le_bytes(source[pos1..pos1 + 8].try_into().unwrap()) << c1;
+    let mut b2 = u64::from_le_bytes(source[pos2..pos2 + 8].try_into().unwrap()) << c2;
+    let mut b3 = u64::from_le_bytes(source[pos3..pos3 + 8].try_into().unwrap()) << c3;
 
     let (out0, rest) = out.split_at_mut(seg);
     let (out1, rest) = rest.split_at_mut(seg);
@@ -737,81 +568,141 @@ fn decode_huffman_4streams_loop_body(
     let (o2, _) = out2[..n_bytes].as_chunks_mut::<5>();
     let (o3, _) = out3[..n_bytes].as_chunks_mut::<5>();
 
-    macro_rules! step_x1 {
-        ($d0:ident, $d1:ident, $d2:ident, $d3:ident, $idx:expr) => {{
+    let mut k = 0usize;
+    while k < n5 {
+        // Each 5-symbol round consumes at most 5 * 11 = 55 bits -> at most 7 bytes per stream.
+        let min_avail = pos0.min(pos1 - j1).min(pos2 - j2).min(pos3 - j3);
+        let safe_iters = (n5 - k).min(min_avail / 7);
+        if safe_iters == 0 {
+            break;
+        }
+
+        let s0 = &mut o0[k..k + safe_iters];
+        let s1 = &mut o1[k..k + safe_iters];
+        let s2 = &mut o2[k..k + safe_iters];
+        let s3 = &mut o3[k..k + safe_iters];
+
+        macro_rules! step_x1_acc {
+            ($d0:ident, $d1:ident, $d2:ident, $d3:ident, $idx:expr) => {{
+                let e0 = table[(b0 >> 53) as usize];
+                b0 <<= e0 as u8;
+                c0 += (e0 as u8) as usize;
+                $d0[$idx] = (e0 >> 8) as u8;
+
+                let e1 = table[(b1 >> 53) as usize];
+                b1 <<= e1 as u8;
+                c1 += (e1 as u8) as usize;
+                $d1[$idx] = (e1 >> 8) as u8;
+
+                let e2 = table[(b2 >> 53) as usize];
+                b2 <<= e2 as u8;
+                c2 += (e2 as u8) as usize;
+                $d2[$idx] = (e2 >> 8) as u8;
+
+                let e3 = table[(b3 >> 53) as usize];
+                b3 <<= e3 as u8;
+                c3 += (e3 as u8) as usize;
+                $d3[$idx] = (e3 >> 8) as u8;
+            }};
+        }
+
+        let mut done = 0usize;
+        for i in 0..safe_iters {
+            let d0 = &mut s0[i];
+            let d1 = &mut s1[i];
+            let d2 = &mut s2[i];
+            let d3 = &mut s3[i];
+
+            step_x1_acc!(d0, d1, d2, d3, 0);
+            step_x1_acc!(d0, d1, d2, d3, 1);
+            step_x1_acc!(d0, d1, d2, d3, 2);
+            step_x1_acc!(d0, d1, d2, d3, 3);
+
+            // 5th symbol + interleaved refill per stream: starts stream 0's L1d reload
+            // while streams 1..3 finish their 5th decode (hiding reload latency).
+            // `usize` `c0..c3` avoids 8-bit partial-reg writes and `shr %dil + movzbl`.
             let e0 = table[(b0 >> 53) as usize];
-            b0 <<= e0 as u8;
-            $d0[$idx] = (e0 >> 8) as u8;
+            c0 += (e0 as u8) as usize;
+            d0[4] = (e0 >> 8) as u8;
+            pos0 = pos0.wrapping_sub(c0 >> 3);
+            c0 &= 7;
+            if pos0 > max_idx {
+                break;
+            }
+            b0 = u64::from_le_bytes(source[pos0..pos0 + 8].try_into().unwrap()) << c0;
+
             let e1 = table[(b1 >> 53) as usize];
-            b1 <<= e1 as u8;
-            $d1[$idx] = (e1 >> 8) as u8;
+            c1 += (e1 as u8) as usize;
+            d1[4] = (e1 >> 8) as u8;
+            pos1 = pos1.wrapping_sub(c1 >> 3);
+            c1 &= 7;
+            if pos1 > max_idx {
+                break;
+            }
+            b1 = u64::from_le_bytes(source[pos1..pos1 + 8].try_into().unwrap()) << c1;
+
             let e2 = table[(b2 >> 53) as usize];
-            b2 <<= e2 as u8;
-            $d2[$idx] = (e2 >> 8) as u8;
+            c2 += (e2 as u8) as usize;
+            d2[4] = (e2 >> 8) as u8;
+            pos2 = pos2.wrapping_sub(c2 >> 3);
+            c2 &= 7;
+            if pos2 > max_idx {
+                break;
+            }
+            b2 = u64::from_le_bytes(source[pos2..pos2 + 8].try_into().unwrap()) << c2;
+
             let e3 = table[(b3 >> 53) as usize];
-            b3 <<= e3 as u8;
-            $d3[$idx] = (e3 >> 8) as u8;
-        }};
+            c3 += (e3 as u8) as usize;
+            d3[4] = (e3 >> 8) as u8;
+            pos3 = pos3.wrapping_sub(c3 >> 3);
+            c3 &= 7;
+            if pos3 > max_idx {
+                break;
+            }
+            b3 = u64::from_le_bytes(source[pos3..pos3 + 8].try_into().unwrap()) << c3;
+
+            done = i + 1;
+        }
+
+        k += done;
+        if done < safe_iters {
+            break;
+        }
     }
 
-    // Run 4-way 5-symbol rounds all the way down to `n_i < min_i` (`< 8` bytes left
-    // in any stream). Refill streams sequentially so only one `c_i` is live at a
-    // time; breaking mid-refill leaves earlier streams in their fresh post-refill
-    // `(r, b)` state and later streams in their pre-refill `(r, b)` state.
-    let mut k = 0usize;
-    loop {
+    // Restore sentinel bit (`(raw | 1) << c == (raw << c) | (1 << c)`) for tail drain.
+    b0 |= 1u64 << c0;
+    b1 |= 1u64 << c1;
+    b2 |= 1u64 << c2;
+    b3 |= 1u64 << c3;
+
+    // Consume one final 5-symbol round directly from the already-loaded `b0..b3`
+    // (`>= 56` valid bits each) before handing off to per-stream tail drain.
+    if k < n5 {
         let d0 = &mut o0[k];
         let d1 = &mut o1[k];
         let d2 = &mut o2[k];
         let d3 = &mut o3[k];
-
-        step_x1!(d0, d1, d2, d3, 0);
-        step_x1!(d0, d1, d2, d3, 1);
-        step_x1!(d0, d1, d2, d3, 2);
-        step_x1!(d0, d1, d2, d3, 3);
-        step_x1!(d0, d1, d2, d3, 4);
-
+        for idx in 0..5 {
+            let e0 = table[(b0 >> 53) as usize];
+            b0 <<= e0 as u8;
+            d0[idx] = (e0 >> 8) as u8;
+            let e1 = table[(b1 >> 53) as usize];
+            b1 <<= e1 as u8;
+            d1[idx] = (e1 >> 8) as u8;
+            let e2 = table[(b2 >> 53) as usize];
+            b2 <<= e2 as u8;
+            d2[idx] = (e2 >> 8) as u8;
+            let e3 = table[(b3 >> 53) as usize];
+            b3 <<= e3 as u8;
+            d3[idx] = (e3 >> 8) as u8;
+        }
         k += 1;
-        if k >= n5 {
-            break;
-        }
-
-        let c0 = b0.trailing_zeros() as usize;
-        let n0 = r0.len() - ((c0 >> 3) & 7);
-        if n0 < 8 {
-            break;
-        }
-        r0 = &r0[..n0];
-        b0 = (u64::from_le_bytes(r0[n0 - 8..n0].try_into().unwrap()) | 1) << (c0 & 7);
-
-        let c1 = b1.trailing_zeros() as usize;
-        let n1 = r1.len() - ((c1 >> 3) & 7);
-        if n1 < min1 {
-            break;
-        }
-        r1 = &r1[..n1];
-        b1 = (u64::from_le_bytes(r1[n1 - 8..n1].try_into().unwrap()) | 1) << (c1 & 7);
-
-        let c2 = b2.trailing_zeros() as usize;
-        let n2 = r2.len() - ((c2 >> 3) & 7);
-        if n2 < min2 {
-            break;
-        }
-        r2 = &r2[..n2];
-        b2 = (u64::from_le_bytes(r2[n2 - 8..n2].try_into().unwrap()) | 1) << (c2 & 7);
-
-        let c3 = b3.trailing_zeros() as usize;
-        let n3 = r3.len() - ((c3 >> 3) & 7);
-        if n3 < min3 {
-            break;
-        }
-        r3 = &r3[..n3];
-        b3 = (u64::from_le_bytes(r3[n3 - 8..n3].try_into().unwrap()) | 1) << (c3 & 7);
     }
 
     (
         k * 5,
-        [r0.len(), r1.len() - j1, r2.len() - j2, r3.len() - j3],
+        [pos0 + 8, pos1 + 8 - j1, pos2 + 8 - j2, pos3 + 8 - j3],
         [b0, b1, b2, b3],
     )
 }

@@ -4,8 +4,8 @@
 //! with optional runtime-dispatched SIMD acceleration (`simd` feature).
 //!
 //! Originally forked from [`ruzstd`](https://crates.io/crates/ruzstd) for RFC 8878
-//! frame and block parsing, `zenzstd` has rewritten the decode hot paths (4-stream
-//! X2 Huffman literals, fused packed-FSE sequence execution) and added a full
+//! frame and block parsing, `zenzstd` has rewritten the decode hot paths (zero-`tzcnt`
+//! 4-stream Huffman literals, pure-leaf fused packed-FSE sequence execution) and added a full
 //! compressor (fast negative levels `-131_072..=-1` through optimal-parse level 22),
 //! Long-Distance Matching (LDM), `#![no_std]` dictionary training ([`dict`]),
 //! decompression-bomb limits, and cooperative cancellation ([`enough::Stop`]).

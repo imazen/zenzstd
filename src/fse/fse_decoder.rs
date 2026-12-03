@@ -574,7 +574,7 @@ fn build_packed_decoder_table_v3(
 
 /// Fused single-dispatch probability parse + packed `u64` sequence FSE table build.
 /// Uses precomputed compile-time `sym_base: &[u64; 64]` (zero runtime code-table packing)
-/// and BMI1/BMI2 (`lzcnt` + `shlx`) in a 2x-unrolled branchless inner loop.
+/// and BMI1/BMI2 (`lzcnt` + `shlx`) in a pure-GPR scalar inner loop.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn build_packed_decoder_table_body(
@@ -604,97 +604,75 @@ fn build_packed_decoder_table_body(
 
     let mut negative_idx = table_size;
 
-    // 1. Place -1 probabilities at the top of the table directly in packed form.
+    // 1. Single pass over `probs`: place -1 probabilities directly at the top of `dst`
+    //    and linearly splat positive-probability symbols into `flat[..negative_idx]`
+    //    using 8-byte wild stores (1 store, zero inner loop for `prob <= 8`).
+    //    Eliminates per-symbol nested loop branch mispredictions during spreading.
+    let mut flat = [0u8; 520];
+    let mut cursor = 0usize;
     for (symbol, &prob) in probs.iter().enumerate() {
         if prob == -1 {
             negative_idx -= 1;
             let sb = sym_base[symbol & 63];
             dst[negative_idx] = sb | ((acc_log as u64) << 8);
+        } else if prob > 0 {
+            let p = prob as usize;
+            symbol_next[symbol & 63] = p as u16;
+            let wide = [symbol as u8; 8];
+            let end = cursor + p;
+            let mut at = cursor;
+            if at <= 512 {
+                flat[at..at + 8].copy_from_slice(&wide);
+                if p > 8 {
+                    at += 8;
+                    while at < end && at <= 512 {
+                        flat[at..at + 8].copy_from_slice(&wide);
+                        at += 8;
+                    }
+                }
+            }
+            cursor = end;
         }
     }
 
-    // 2. Spread positive-probability symbols into compact byte buffer.
+    // 2. Spread `flat[..negative_idx]` into `sym_buf` in a single flat loop
+    //    (zero nested loops, zero per-symbol branch mispredictions).
     let step = (table_size >> 1) + (table_size >> 3) + 3;
-    let mask = table_size - 1;
+    let mask = (table_size - 1) & 511;
     let mut position = 0usize;
 
     if negative_idx == table_size {
-        for (idx, &prob) in probs.iter().enumerate() {
-            if prob <= 0 {
-                continue;
-            }
-            symbol_next[idx & 63] = prob as u16;
-            let symbol = idx as u8;
-            let mut rem = prob as usize;
-            while rem >= 4 {
-                sym_buf[position] = symbol;
-                position = (position + step) & mask;
-                sym_buf[position] = symbol;
-                position = (position + step) & mask;
-                sym_buf[position] = symbol;
-                position = (position + step) & mask;
-                sym_buf[position] = symbol;
-                position = (position + step) & mask;
-                rem -= 4;
-            }
-            for _ in 0..rem {
-                sym_buf[position] = symbol;
-                position = (position + step) & mask;
-            }
+        let step2 = step + step;
+        let step3 = step2 + step;
+        let step4 = step2 + step2;
+        let (chunks, rem) = flat[..table_size].as_chunks::<4>();
+        for &[s0, s1, s2, s3] in chunks {
+            sym_buf[position & mask] = s0;
+            sym_buf[position.wrapping_add(step) & mask] = s1;
+            sym_buf[position.wrapping_add(step2) & mask] = s2;
+            sym_buf[position.wrapping_add(step3) & mask] = s3;
+            position = position.wrapping_add(step4) & mask;
+        }
+        for &s in rem {
+            sym_buf[position & mask] = s;
+            position = position.wrapping_add(step) & mask;
         }
     } else {
-        for (idx, &prob) in probs.iter().enumerate() {
-            if prob <= 0 {
-                continue;
-            }
-            symbol_next[idx & 63] = prob as u16;
-            let symbol = idx as u8;
-            let mut rem = prob as usize;
-            while rem >= 2 {
-                sym_buf[position] = symbol;
-                position = (position + step) & mask;
-                while position >= negative_idx {
-                    position = (position + step) & mask;
-                }
-                sym_buf[position] = symbol;
-                position = (position + step) & mask;
-                while position >= negative_idx {
-                    position = (position + step) & mask;
-                }
-                rem -= 2;
-            }
-            if rem != 0 {
-                sym_buf[position] = symbol;
-                position = (position + step) & mask;
-                while position >= negative_idx {
-                    position = (position + step) & mask;
-                }
+        for &s in &flat[..negative_idx] {
+            sym_buf[position & mask] = s;
+            position = position.wrapping_add(step) & mask;
+            while position >= negative_idx {
+                position = position.wrapping_add(step) & mask;
             }
         }
     }
 
-    // 3. Emit packed entries directly in one branchless 2x-unrolled pass (`lzcnt` + `shlx`).
-    //    `nb = acc_log - (31 - lz) = lz - (31 - acc_log)`.
+    // 3. Emit packed entries directly in one pure-GPR scalar pass (`lzcnt` + `shlx`).
+    //    Avoids 2-lane `as_chunks_mut::<2>()` which triggers LLVM XMM SLP
+    //    mis-vectorization (GPR<->XMM domain crossings + 3x stack reloads per pair).
     let table_size_u32 = table_size as u32;
     let shift_base = (u32::BITS - 1) - (acc_log as u32);
-    let (dst_pairs, dst_rem) = dst[..negative_idx].as_chunks_mut::<2>();
-    let (sym_pairs, sym_rem) = sym_buf[..negative_idx].as_chunks::<2>();
-    for (d_pair, &[sym0, sym1]) in dst_pairs.iter_mut().zip(sym_pairs) {
-        let s0 = (sym0 as usize) & 63;
-        let ns0 = symbol_next[s0] as u32;
-        symbol_next[s0] = (ns0 + 1) as u16;
-        let nb0 = ns0.leading_zeros() - shift_base;
-        let bl0 = ((ns0 << nb0) - table_size_u32) as u64;
-        d_pair[0] = sym_base[s0] | ((nb0 as u64) << 8) | (bl0 << 16);
-
-        let s1 = (sym1 as usize) & 63;
-        let ns1 = symbol_next[s1] as u32;
-        symbol_next[s1] = (ns1 + 1) as u16;
-        let nb1 = ns1.leading_zeros() - shift_base;
-        let bl1 = ((ns1 << nb1) - table_size_u32) as u64;
-        d_pair[1] = sym_base[s1] | ((nb1 as u64) << 8) | (bl1 << 16);
-    }
-    if let (Some(slot), Some(&sym)) = (dst_rem.first_mut(), sym_rem.first()) {
+    for (slot, &sym) in dst[..negative_idx].iter_mut().zip(&sym_buf[..negative_idx]) {
         let s = (sym as usize) & 63;
         let ns = symbol_next[s] as u32;
         symbol_next[s] = (ns + 1) as u16;
@@ -725,42 +703,47 @@ pub(crate) fn build_weight_fse_u32_inline(
     let mut sym_buf = [0u8; 64];
     let mut symbol_next = [0u16; 16];
 
+    let mut flat = [0u8; 72];
+    let mut cursor = 0usize;
     for (symbol, &prob) in probs[..num_syms].iter().enumerate() {
         if prob == -1 {
             negative_idx -= 1;
-            dst[negative_idx] = (acc_log as u32) | ((symbol as u32) << 16);
+            dst[negative_idx & 63] = (acc_log as u32) | ((symbol as u32) << 16);
+        } else if prob > 0 {
+            let p = prob as usize;
+            symbol_next[symbol & 15] = p as u16;
+            let wide = [symbol as u8; 8];
+            let end = cursor + p;
+            let mut at = cursor;
+            if at <= 64 {
+                flat[at..at + 8].copy_from_slice(&wide);
+                if p > 8 {
+                    at += 8;
+                    while at < end && at <= 64 {
+                        flat[at..at + 8].copy_from_slice(&wide);
+                        at += 8;
+                    }
+                }
+            }
+            cursor = end;
         }
     }
 
     let step = (table_size >> 1) + (table_size >> 3) + 3;
-    let mask = table_size - 1;
+    let mask = (table_size - 1) & 63;
     let mut position = 0usize;
 
     if negative_idx == table_size {
-        for (idx, &prob) in probs[..num_syms].iter().enumerate() {
-            if prob <= 0 {
-                continue;
-            }
-            symbol_next[idx & 15] = prob as u16;
-            let symbol = idx as u8;
-            for _ in 0..prob {
-                sym_buf[position] = symbol;
-                position = (position + step) & mask;
-            }
+        for &s in &flat[..table_size] {
+            sym_buf[position & mask] = s;
+            position = position.wrapping_add(step) & mask;
         }
     } else {
-        for (idx, &prob) in probs[..num_syms].iter().enumerate() {
-            if prob <= 0 {
-                continue;
-            }
-            symbol_next[idx & 15] = prob as u16;
-            let symbol = idx as u8;
-            for _ in 0..prob {
-                sym_buf[position] = symbol;
-                position = (position + step) & mask;
-                while position >= negative_idx {
-                    position = (position + step) & mask;
-                }
+        for &s in &flat[..negative_idx] {
+            sym_buf[position & mask] = s;
+            position = position.wrapping_add(step) & mask;
+            while position >= negative_idx {
+                position = position.wrapping_add(step) & mask;
             }
         }
     }

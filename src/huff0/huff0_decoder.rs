@@ -13,12 +13,6 @@ pub(crate) const MAX_MAX_NUM_BITS: u8 = 11;
 const TABLE_SIZE: usize = 1 << MAX_MAX_NUM_BITS;
 #[allow(dead_code)]
 const TABLE_MASK: usize = TABLE_SIZE - 1;
-/// 11-bit double-symbol (X2) table size (`2048` entries = 8 KiB): fits cleanly in L1d,
-/// builds 2× faster than 12-bit, and allows 5 X2 lookups per 64-bit sentinel-bit refill
-/// (`5 * 11 = 55 <= 56` bits, decoding up to 10 symbols per refill).
-pub(crate) const X2_TABLE_BITS: u8 = 11;
-pub(crate) const X2_TABLE_SIZE: usize = 1 << X2_TABLE_BITS;
-const X2_TABLE_MASK: usize = X2_TABLE_SIZE - 1;
 
 #[allow(dead_code)]
 pub struct HuffmanDecoder<'table> {
@@ -105,21 +99,6 @@ pub struct HuffmanTable {
     /// so `b <<= entry as u8` compiles directly to `shlx` with zero shift/mask on
     /// the critical dependency chain, and `(bits >> 53)` indexes with zero bounds checks.
     decode: Vec<u16>,
-    /// Lazily-built 4096-entry (12-bit) double-symbol (X2) table for 4-stream decoding.
-    /// Packed `u32`: bits 0..8 = `total_bits` (1..=12), bits 8..16 = `sym0`,
-    /// bits 16..24 = `sym1` (0 when single-symbol), bits 24..32 = output bit count
-    /// (`8` for 1 symbol, `16` for 2 symbols).
-    decode_x2: Vec<u32>,
-    x2_ready: bool,
-    /// True when at least half of the 12-bit table slots can decode 2 symbols at once,
-    /// so building `decode_x2` pays off on large 4-stream literal blocks.
-    x2_profitable: bool,
-    /// Minimum code length in this Huffman table (1..=11), used to skip single-symbol
-    /// prefix ranges when building `decode_x2`.
-    min_num_bits: u8,
-    /// Starting 11-bit `decode` table index for each code length `b` (`rank_start_x1[b]`
-    /// is the exact boundary where codes of length `> b` end and codes `<= b` begin).
-    rank_start_x1: [u16; 12],
     /// The weight of a symbol is the number of occurences in a table.
     /// Stored inline (256 bytes) to eliminate heap allocation and per-block
     /// stack-to-Vec copies; `weights[..num_weights + 1]` includes the inferred
@@ -138,11 +117,6 @@ impl HuffmanTable {
     pub fn new() -> HuffmanTable {
         HuffmanTable {
             decode: Vec::new(),
-            decode_x2: Vec::new(),
-            x2_ready: false,
-            x2_profitable: false,
-            min_num_bits: 0,
-            rank_start_x1: [0; 12],
             weights: [0; 256],
             num_weights: 0,
             max_num_bits: 0,
@@ -159,64 +133,12 @@ impl HuffmanTable {
             .expect("decode table must be TABLE_SIZE entries")
     }
 
-    /// Whether the 12-bit double-symbol (X2) table is worthwhile for this Huffman tree.
-    #[inline(always)]
-    pub(crate) fn is_x2_profitable(&self) -> bool {
-        self.x2_profitable
-    }
-
-    /// Ensure the 4096-entry (12-bit) double-symbol (X2) decode table is built from
-    /// `decode`, returning references to both `(x1, x2)` tables. Built lazily on first
-    /// large 4-stream block and reused across `Treeless` blocks.
-    #[inline(never)]
-    pub(crate) fn ensure_tables_x1_x2(&mut self) -> (&[u16; TABLE_SIZE], &[u32; X2_TABLE_SIZE]) {
-        if !self.x2_ready {
-            self.build_x2_table();
-        }
-        let x1: &[u16; TABLE_SIZE] = self
-            .decode
-            .as_slice()
-            .try_into()
-            .expect("decode table must be TABLE_SIZE entries");
-        let x2: &[u32; X2_TABLE_SIZE] = self
-            .decode_x2
-            .as_slice()
-            .try_into()
-            .expect("x2 decode table must be X2_TABLE_SIZE entries");
-        (x1, x2)
-    }
-
-    fn build_x2_table(&mut self) {
-        if self.decode_x2.len() < X2_TABLE_SIZE {
-            self.decode_x2.resize(X2_TABLE_SIZE, 0);
-        }
-        let x1: &[u16; TABLE_SIZE] = self
-            .decode
-            .as_slice()
-            .try_into()
-            .expect("decode table must be TABLE_SIZE entries");
-        let x2: &mut [u32; X2_TABLE_SIZE] = self
-            .decode_x2
-            .as_mut_slice()
-            .try_into()
-            .expect("x2 decode table must be X2_TABLE_SIZE entries");
-        let max_bits = self.max_num_bits;
-        let max_first_for_pair = X2_TABLE_BITS.saturating_sub(self.min_num_bits);
-        fill_x2_table_inner(x1, x2, &self.rank_start_x1, max_bits, max_first_for_pair);
-        let _ = X2_TABLE_MASK;
-        self.x2_ready = true;
-    }
-
     /// Completely empty the table then repopulate as a replica
     /// of `other`.
     pub fn reinit_from(&mut self, other: &Self) {
         self.reset();
         self.decode.clear();
         self.decode.extend_from_slice(&other.decode);
-        self.x2_ready = false;
-        self.x2_profitable = other.x2_profitable;
-        self.min_num_bits = other.min_num_bits;
-        self.rank_start_x1 = other.rank_start_x1;
         self.weights = other.weights;
         self.num_weights = other.num_weights;
         self.max_num_bits = other.max_num_bits;
@@ -237,9 +159,6 @@ impl HuffmanTable {
 
     /// Completely empty the table of all data, keeping backing allocations warm.
     pub fn reset(&mut self) {
-        self.x2_ready = false;
-        self.x2_profitable = false;
-        self.min_num_bits = 0;
         self.num_weights = 0;
         self.max_num_bits = 0;
     }
@@ -264,7 +183,6 @@ impl HuffmanTable {
         weight_fse: &mut [u32; 64],
         sorted_syms: &mut [u8; 256],
     ) -> Result<u32, HuffmanTableError> {
-        self.x2_ready = false;
         if self.decode.len() < TABLE_SIZE {
             self.decode.resize(TABLE_SIZE, 0);
         }
@@ -272,18 +190,15 @@ impl HuffmanTable {
             .try_into()
             .expect("decode table must be TABLE_SIZE entries");
 
-        let (bytes_used, num_weights, max_bits, min_b, x2_prof) = build_huffman_decoder_fused(
+        let (bytes_used, num_weights, max_bits) = build_huffman_decoder_fused(
             source,
             &mut self.weights,
             decode,
-            &mut self.rank_start_x1,
             weight_fse,
             sorted_syms,
         )?;
         self.num_weights = num_weights;
         self.max_num_bits = max_bits;
-        self.min_num_bits = min_b;
-        self.x2_profitable = x2_prof;
         Ok(bytes_used)
     }
 }
@@ -300,10 +215,9 @@ fn build_huffman_decoder_fused(
     source: &[u8],
     weights: &mut [u8; 256],
     decode: &mut [u16; TABLE_SIZE],
-    rank_start_x1: &mut [u16; 12],
     weight_fse: &mut [u32; 64],
     sorted_syms: &mut [u8; 256],
-) -> Result<(u32, u16, u8, u8, bool), HuffmanTableError> {
+) -> Result<(u32, u16, u8), HuffmanTableError> {
     use HuffmanTableError as err;
 
     if source.is_empty() {
@@ -377,15 +291,8 @@ fn build_huffman_decoder_fused(
         }
     }
 
-    let (max_bits, min_b, x2_prof) =
-        build_x1_from_weights(weights, num_weights, decode, rank_start_x1, sorted_syms)?;
-    Ok((
-        bits_read.div_ceil(8) as u32,
-        num_weights as u16,
-        max_bits,
-        min_b,
-        x2_prof,
-    ))
+    let max_bits = build_x1_from_weights(weights, num_weights, decode, sorted_syms)?;
+    Ok((bits_read.div_ceil(8) as u32, num_weights as u16, max_bits))
 }
 
 /// Read `n` bits (`0..=6`) from MSB of left-aligned `u64` (branchless).
@@ -418,7 +325,7 @@ fn decode_fse_weights_stack(
     }
     let pad = last.leading_zeros() as isize + 1;
     let mut bits_rem = (src.len() as isize) * 8 - pad;
-    let fse_mask = (1usize << acc_log) - 1;
+    let fse_mask = ((1usize << (acc_log & 7)) - 1) & 63;
 
     // Load initial `u64` window to read both initial states (`2 * acc_log <= 12` bits).
     let (mut st1, mut st2);
@@ -427,8 +334,8 @@ fn decode_fse_weights_stack(
         let idx = total_bytes - 8;
         let bit_off = (total_bytes * 8 - bits_rem as usize) as u32;
         let mut b = u64::from_le_bytes(src[idx..idx + 8].try_into().unwrap()) << bit_off;
-        st1 = fse[take_top_weight_bits(&mut b, acc_log as u32) & fse_mask];
-        st2 = fse[take_top_weight_bits(&mut b, acc_log as u32) & fse_mask];
+        st1 = fse[(take_top_weight_bits(&mut b, acc_log as u32) & fse_mask) & 63];
+        st2 = fse[(take_top_weight_bits(&mut b, acc_log as u32) & fse_mask) & 63];
         bits_rem -= (acc_log as isize) * 2;
     } else {
         let mut b = if bits_rem > 0 {
@@ -446,34 +353,35 @@ fn decode_fse_weights_stack(
         } else {
             0
         };
-        st1 = fse[take_top_weight_bits(&mut b, acc_log as u32) & fse_mask];
-        st2 = fse[take_top_weight_bits(&mut b, acc_log as u32) & fse_mask];
+        st1 = fse[(take_top_weight_bits(&mut b, acc_log as u32) & fse_mask) & 63];
+        st2 = fse[(take_top_weight_bits(&mut b, acc_log as u32) & fse_mask) & 63];
         bits_rem -= (acc_log as isize) * 2;
     }
 
     let mut wlen = 0usize;
 
-    // Fast loop: reload once per 4+ weight pairs while `bits_rem >= 64`.
-    while bits_rem >= 64 + 12 && wlen + 2 <= 255 {
+    // Fast loop: reload once per 4+ weight pairs while `bits_rem >= 64 + 12`.
+    // Zero bounds checks on `wbuf` (`& 255`) and `fse` (`& 63`).
+    while bits_rem >= 64 + 12 && wlen < 254 {
         let total_bytes = (bits_rem as usize).div_ceil(8);
         let idx = total_bytes - 8;
         let bit_off = (total_bytes * 8 - bits_rem as usize) as u32;
         let mut b = u64::from_le_bytes(src[idx..idx + 8].try_into().unwrap()) << bit_off;
-        let mut avail = 64 - bit_off as isize;
-        while avail >= 12 && bits_rem >= 64 + 12 && wlen + 2 <= 255 {
-            wbuf[wlen] = (st1 >> 16) as u8;
-            wbuf[wlen + 1] = (st2 >> 16) as u8;
+        let mut avail = (64 - bit_off as isize).min(bits_rem - 64);
+        let start_avail = avail;
+        while avail >= 12 && wlen < 254 {
+            wbuf[wlen & 255] = (st1 >> 16) as u8;
+            wbuf[(wlen + 1) & 255] = (st2 >> 16) as u8;
             wlen += 2;
-            let n1 = st1 & 0xFF;
+            let n1 = st1 & 63;
             let add1 = take_top_weight_bits(&mut b, n1);
-            st1 = fse[(((st1 >> 8) & 0xFF) as usize + add1) & fse_mask];
-            let n2 = st2 & 0xFF;
+            st1 = fse[((((st1 >> 8) & 0xFF) as usize + add1) & fse_mask) & 63];
+            let n2 = st2 & 63;
             let add2 = take_top_weight_bits(&mut b, n2);
-            st2 = fse[(((st2 >> 8) & 0xFF) as usize + add2) & fse_mask];
-            let tot = (n1 + n2) as isize;
-            avail -= tot;
-            bits_rem -= tot;
+            st2 = fse[((((st2 >> 8) & 0xFF) as usize + add2) & fse_mask) & 63];
+            avail -= (n1 + n2) as isize;
         }
+        bits_rem -= start_avail - avail;
     }
 
     // Drain 64..75 remaining bits (single 8-byte load).
@@ -595,9 +503,8 @@ fn build_x1_from_weights(
     weights: &mut [u8; 256],
     num_weights: usize,
     decode: &mut [u16; TABLE_SIZE],
-    rank_start_x1: &mut [u16; 12],
     sorted_syms: &mut [u8; 256],
-) -> Result<(u8, u8, bool), HuffmanTableError> {
+) -> Result<u8, HuffmanTableError> {
     use HuffmanTableError as err;
 
     if num_weights >= 256 {
@@ -663,50 +570,34 @@ fn build_x1_from_weights(
     weights[num_weights] = last_weight;
     weight_ranks[last_weight as usize] += 1;
 
-    // 2. Compute rank offsets, canonical table starts, min_num_bits, and X2 heuristic
-    //    in one tiny 1..=max_bits loop (`b = max_bits + 1 - w`).
-    let mut rank_off = [0usize; 12];
+    // 2. Compute rank offsets in one tiny 1..=max_bits loop.
+    let mut rank_off = [0usize; 16];
     let mut acc = 0usize;
-    rank_start_x1[max_bits as usize] = 0;
-    let mut min_b = max_bits;
-    let mut short_mass = 0u32;
-    let cap = 5u8.min(max_bits);
-
     for w in 1..=max_bits as usize {
-        let cnt = weight_ranks[w];
         rank_off[w] = acc;
-        acc += cnt as usize;
-        let b = (max_bits as usize) + 1 - w;
-        rank_start_x1[b - 1] = rank_start_x1[b] + ((cnt as u16) << (MAX_MAX_NUM_BITS as usize - b));
-        if cnt > 0 {
-            min_b = b as u8;
-            if (b as u8) <= cap {
-                short_mass += cnt << (X2_TABLE_BITS - b as u8);
-            }
-        }
+        acc += weight_ranks[w] as usize;
     }
-    debug_assert_eq!(rank_start_x1[0] as usize, TABLE_SIZE);
 
-    // 3. Counting-sort active symbols directly by weight into caller-provided scratch.
+    // 3. Zero-bounds-check counting sort of active symbols by weight.
     let mut cursor = rank_off;
-    for (sym, &w) in weights[..=num_weights].iter().enumerate() {
+    for (sym, &w) in weights[..num_weights + 1].iter().enumerate() {
         if w != 0 {
-            let wi = (w as usize) & 15;
+            let wi = (w & 15) as usize;
             let idx = cursor[wi];
             cursor[wi] = idx + 1;
-            sorted_syms[idx] = sym as u8;
+            sorted_syms[idx & 255] = sym as u8;
         }
     }
 
     // 4. Fill `decode[0..2048]` strictly sequentially with power-of-2 specialized stores.
     let mut pos = 0usize;
     for w in 1..=max_bits as usize {
-        let count = weight_ranks[w] as usize;
+        let count = weight_ranks[w & 15] as usize;
         if count == 0 {
             continue;
         }
         let b = (max_bits as usize) + 1 - w;
-        let start = rank_off[w];
+        let start = rank_off[w & 15];
         let syms = &sorted_syms[start..start + count];
         let b_u16 = b as u16;
         match b {
@@ -753,7 +644,7 @@ fn build_x1_from_weights(
         }
     }
 
-    Ok((max_bits, min_b, short_mass >= (X2_TABLE_SIZE as u32 / 2)))
+    Ok(max_bits)
 }
 
 impl Default for HuffmanTable {
@@ -772,58 +663,6 @@ pub struct Entry {
     pub(crate) symbol: u8,
     /// The number of bits the prefix code occupies.
     pub(crate) num_bits: u8,
-}
-
-/// Populate the 2048-entry 11-bit X2 table from the 2048-entry 11-bit X1 table
-/// using canonical-rank spans so single-symbol ranges compile to wide SIMD fills.
-///
-/// Packed `u32` entry layout:
-/// - bits  0..8 : `total_bits` (1..=11)
-/// - bits  8..16: `sym0`
-/// - bits 16..24: `sym1` (0 when single-symbol)
-/// - bits 24..32: symbol count (`1` or `2`)
-#[cfg_attr(
-    all(feature = "simd", target_arch = "x86_64"),
-    archmage::autoversion(v3)
-)]
-#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
-fn fill_x2_table_inner(
-    x1: &[u16; TABLE_SIZE],
-    x2: &mut [u32; X2_TABLE_SIZE],
-    rank_start_x1: &[u16; 12],
-    max_bits: u8,
-    max_first_for_pair: u8,
-) {
-    let mut i1 = 0usize;
-    while i1 < TABLE_SIZE {
-        let e0 = x1[i1];
-        let b0 = e0 as u8;
-        let span = 1usize << (MAX_MAX_NUM_BITS - b0);
-        let one = (e0 as u32) | (1u32 << 24);
-        if b0 > max_first_for_pair {
-            x2[i1..i1 + span].fill(one);
-        } else {
-            let max_b1 = X2_TABLE_BITS - b0;
-            let cutoff = if max_b1 >= max_bits {
-                0
-            } else {
-                rank_start_x1[max_b1 as usize] as usize
-            };
-            let step = 1usize << b0;
-            let first_pair = cutoff.div_ceil(step).min(span);
-            if first_pair > 0 {
-                x2[i1..i1 + first_pair].fill(one);
-            }
-            let base_two = (b0 as u32) | ((e0 as u32) & 0xFF00) | (2u32 << 24);
-            let mut rem = first_pair * step;
-            for dst in &mut x2[i1 + first_pair..i1 + span] {
-                let e1 = x1[rem & TABLE_MASK];
-                *dst = (base_two + (e1 as u8 as u32)) | (((e1 >> 8) as u32) << 16);
-                rem += step;
-            }
-        }
-        i1 += span;
-    }
 }
 
 /// Assert that the provided value is greater than zero, and returns the
