@@ -46,18 +46,22 @@ exclude = [
 ]
 
 [package.metadata.docs.rs]
-features = ["std", "simd", "dict_builder"]
+features = ["std", "simd", "ruzstd-compat", "dict_builder"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["hash", "std", "simd"]
+default = ["std", "simd"]
 std = []
+simd = ["dep:archmage", "dep:magetypes"]
+# Opt-in legacy API compatibility with upstream `ruzstd` (`decoding`, `encoding`, `io` modules).
+ruzstd-compat = []
 # Retained as a no-op compatibility feature; RFC 8878 XXH64 checksums are always
 # compiled (zero dependencies) and controlled at runtime via encoder settings.
 hash = []
+# Legacy `ruzstd` raw-dictionary trainer (`dictionary` module; pulls in `fastrand`).
+# Prefer the zero-dep `#![no_std]` `dict` module.
 dict_builder = ["std", "dep:fastrand"]
-fuzz_exports = []
-simd = ["dep:archmage", "dep:magetypes"]
+fuzz_exports = ["ruzstd-compat"]
 
 [lints.clippy]
 too_many_arguments = "allow"
@@ -83,15 +87,59 @@ zenbench = "0.1.11"
 # `arbitrary` parsing the fuzz targets use. Keep in sync with fuzz/Cargo.toml.
 arbitrary = { version = "1.4.2", features = ["derive"] }
 
+[[test]]
+name = "cancellation"
+required-features = ["ruzstd-compat"]
+
+[[test]]
+name = "dict_training"
+required-features = ["ruzstd-compat"]
+
+[[test]]
+name = "fuzz_regression"
+required-features = ["ruzstd-compat"]
+
+[[test]]
+name = "window_declaration"
+required-features = ["ruzstd-compat"]
+
+[[example]]
+name = "bench_decode"
+required-features = ["ruzstd-compat"]
+
+[[example]]
+name = "bench_l1"
+required-features = ["ruzstd-compat"]
+
+[[example]]
+name = "byte_identity"
+required-features = ["ruzstd-compat"]
+
+[[example]]
+name = "compare"
+required-features = ["ruzstd-compat"]
+
+[[example]]
+name = "decode_mixed"
+required-features = ["ruzstd-compat"]
+
+[[bench]]
+name = "compress_all"
+path = "benches/compress_all.rs"
+harness = false
+required-features = ["ruzstd-compat"]
+
 [[bench]]
 name = "decode_all"
 path = "benches/decode_all.rs"
 harness = false
+required-features = ["ruzstd-compat"]
 
 [[bench]]
 name = "compress_compare"
 path = "benches/compress_compare.rs"
 harness = false
+required-features = ["ruzstd-compat"]
 
 [[bench]]
 name = "peer_compare"
@@ -106,3 +154,4 @@ required-features = ["simd"]
 [[bench]]
 name = "compress_e2e"
 harness = false
+required-features = ["ruzstd-compat"]

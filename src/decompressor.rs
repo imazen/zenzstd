@@ -2,7 +2,9 @@
 
 use alloc::vec::Vec;
 
-use crate::decoding::{DEFAULT_DECODE_OUTPUT_CAP, Dictionary, FrameDecoder};
+use crate::DEFAULT_DECODE_OUTPUT_CAP;
+use crate::decoding::FrameDecoder;
+use crate::dict::DecoderDictionary;
 use crate::error::DecompressError;
 
 /// Controls how [`Decompressor`] handles RFC 8878 32-bit XXH64 content
@@ -131,8 +133,8 @@ impl Decompressor {
         self.checksum_policy
     }
 
-    /// Builder-style registration of a pre-parsed [`Dictionary`].
-    pub fn with_dictionary(mut self, dict: Dictionary) -> Self {
+    /// Builder-style registration of a pre-parsed [`DecoderDictionary`].
+    pub fn with_dictionary(mut self, dict: DecoderDictionary) -> Self {
         self.add_dictionary(dict);
         self
     }
@@ -143,8 +145,8 @@ impl Decompressor {
         Ok(self)
     }
 
-    /// Register a pre-parsed [`Dictionary`] for frames referencing its ID.
-    pub fn add_dictionary(&mut self, dict: Dictionary) -> &mut Self {
+    /// Register a pre-parsed [`DecoderDictionary`] for frames referencing its ID.
+    pub fn add_dictionary(&mut self, dict: DecoderDictionary) -> &mut Self {
         let _ = self.decoder.add_dict(dict);
         self
     }

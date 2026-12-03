@@ -260,9 +260,9 @@ fn compressor_and_decompressor_with_trained_dictionary() {
         assert_eq!(dec.decompress_to_vec(&frame, Unstoppable).unwrap(), *sample);
     }
 
-    // Exercise builder/setter dictionary symmetry, Clone on Dictionary, Debug impls,
-    // and const helpers.
-    let parsed_dec = zenzstd::decoding::Dictionary::decode_dict(&dict_bytes).unwrap();
+    // Exercise builder/setter dictionary symmetry, Clone on DecoderDictionary,
+    // Debug impls, stream::Decoder, and const helpers.
+    let parsed_dec = zenzstd::dict::DecoderDictionary::from_formatted(&dict_bytes).unwrap();
     let cloned_dec = parsed_dec.clone();
     assert_eq!(parsed_dec.id(), cloned_dec.id());
     assert_eq!(parsed_dec.content(), cloned_dec.content());
@@ -288,6 +288,15 @@ fn compressor_and_decompressor_with_trained_dictionary() {
     assert!(format!("{comp_setter:?}").contains("Compressor"));
     assert!(format!("{dec_builder:?}").contains("Decompressor"));
     assert!(format!("{parsed_dec:?}").contains("Dictionary"));
+
+    // stream::Decoder with formatted dictionary + Debug + max_output_size
+    let mut sdec = zenzstd::stream::Decoder::with_dictionary_bytes(frame.as_slice(), &dict_bytes)
+        .unwrap()
+        .with_max_output_size(Some(samples[1].len()));
+    assert!(format!("{sdec:?}").contains("Decoder"));
+    let mut s_out = Vec::new();
+    std::io::Read::read_to_end(&mut sdec, &mut s_out).unwrap();
+    assert_eq!(s_out, samples[1]);
 }
 
 #[test]

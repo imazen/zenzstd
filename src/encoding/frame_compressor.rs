@@ -21,6 +21,8 @@ use crate::io::{Read, Write};
 ///
 /// # Examples
 /// ```
+/// # #[cfg(feature = "ruzstd-compat")]
+/// # {
 /// use zenzstd::encoding::{FrameCompressor, CompressionLevel};
 /// let mock_data: &[_] = &[0x1, 0x2, 0x3, 0x4];
 /// let mut output = std::vec::Vec::new();
@@ -31,6 +33,7 @@ use crate::io::{Read, Write};
 ///
 /// // `compress` writes the compressed output into the provided buffer.
 /// compressor.compress();
+/// # }
 /// ```
 pub struct FrameCompressor<R: Read, W: Write, M: Matcher> {
     uncompressed_data: Option<R>,
@@ -723,7 +726,7 @@ mod tests {
         let trained_dict = zstd::dict::from_samples(&sample_refs, 4096)
             .expect("failed to train dictionary with C zstd");
 
-        let encoder_dict = super::EncoderDictionary::parse(&trained_dict)
+        let encoder_dict = super::EncoderDictionary::from_formatted(&trained_dict)
             .expect("failed to parse trained dictionary");
 
         let mut data = Vec::new();

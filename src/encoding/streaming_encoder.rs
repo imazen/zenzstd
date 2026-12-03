@@ -33,10 +33,11 @@ const DEFAULT_BLOCK_SIZE: usize = 128 * 1024;
 /// # Example
 /// ```rust
 /// use std::io::Write;
-/// use zenzstd::encoding::{StreamingEncoder, CompressionLevel};
+/// use zenzstd::CompressionLevel;
+/// use zenzstd::stream::Encoder;
 ///
 /// let mut output = Vec::new();
-/// let mut encoder = StreamingEncoder::new(&mut output, CompressionLevel::Default);
+/// let mut encoder = Encoder::new(&mut output, CompressionLevel::Default);
 /// encoder.write_all(b"Hello, world!").unwrap();
 /// let _inner = encoder.finish().unwrap();
 /// // `output` now contains a valid zstd frame
@@ -55,6 +56,17 @@ pub struct StreamingEncoder<W: io::Write> {
     is_first_block: bool,
     /// Cross-block match state for levels >= 3.
     match_state: Option<MatchState>,
+}
+
+impl<W: io::Write> core::fmt::Debug for StreamingEncoder<W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Encoder")
+            .field("level", &self.level)
+            .field("content_checksum", &self.content_checksum)
+            .field("dictionary_id", &self.dictionary.as_ref().map(|d| d.id))
+            .field("finished", &self.finished)
+            .finish()
+    }
 }
 
 impl<W: io::Write> StreamingEncoder<W> {

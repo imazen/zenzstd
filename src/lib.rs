@@ -1,11 +1,14 @@
-//! A pure Rust implementation of the [Zstandard compression format](https://www.rfc-editor.org/rfc/rfc8878.pdf) (RFC 8878).
+//! A pure-Rust implementation of the [Zstandard compression format](https://www.rfc-editor.org/rfc/rfc8878.pdf) (RFC 8878).
 //!
-//! `zenzstd` is an unconditionally `#![forbid(unsafe_code)]`, `#![no_std] + alloc`
-//! compressor and decompressor built on [`ruzstd`](https://crates.io/crates/ruzstd),
-//! extended with full compression (negative fast acceleration levels through
-//! optimal-parse level 22), Long-Distance Matching (LDM), `no_std` dictionary
-//! training ([`dict`]), cooperative cancellation ([`enough::Stop`]), and optional
-//! runtime-dispatched SIMD acceleration.
+//! `zenzstd` is unconditionally `#![forbid(unsafe_code)]` and `#![no_std] + alloc`,
+//! with optional runtime-dispatched SIMD acceleration (`simd` feature).
+//!
+//! Originally forked from [`ruzstd`](https://crates.io/crates/ruzstd) for RFC 8878
+//! frame and block parsing, `zenzstd` has rewritten the decode hot paths (4-stream
+//! X2 Huffman literals, fused packed-FSE sequence execution) and added a full
+//! compressor (fast negative levels `-131_072..=-1` through optimal-parse level 22),
+//! Long-Distance Matching (LDM), `#![no_std]` dictionary training ([`dict`]),
+//! decompression-bomb limits, and cooperative cancellation ([`enough::Stop`]).
 //!
 //! ## Quick start
 //!
@@ -35,11 +38,17 @@
 //! assert_eq!(restored, data);
 //! ```
 //!
-//! ## Streaming & low-level modules
-//! - `stream` (`std` feature): `zstd`-compatible `encode_all`, `decode_all`, `copy_encode`, `copy_decode`, `Encoder`, `Decoder`.
-//! - [`decoding`]: [`decoding::StreamingDecoder`], [`decoding::FrameDecoder`], [`decoding::Dictionary`].
-//! - [`encoding`]: `StreamingEncoder` (`std`), [`encoding::FrameCompressor`], [`encoding::EncoderDictionary`].
-//! - [`dict`]: `#![no_std] + alloc` RFC 8878 dictionary training.
+//! ## Modules
+//! - Crate root: [`compress`], [`decompress`], [`Compressor`], [`Decompressor`],
+//!   [`CompressionLevel`], [`ChecksumPolicy`], [`DecompressOutcome`],
+//!   [`CompressError`], [`DecompressError`], [`DEFAULT_DECODE_OUTPUT_CAP`].
+//! - [`dict`]: `#![no_std] + alloc` RFC 8878 dictionary training and
+//!   [`dict::EncoderDictionary`] / [`dict::DecoderDictionary`].
+//! - `stream` (`std` feature): `std::io` one-shot helpers (`encode_all`, `decode_all`,
+//!   `copy_encode`, `copy_decode`) plus streaming `Encoder` (`Write`) and `Decoder` (`Read`).
+//! - `decoding`, `encoding`, `io` (`ruzstd-compat` feature, opt-in): legacy `ruzstd`
+//!   compatibility API (`FrameDecoder`, `StreamingDecoder`, `FrameCompressor`,
+//!   `decoding::errors`).
 //!
 #![no_std]
 #![forbid(unsafe_code)]
@@ -66,16 +75,27 @@ macro_rules! vprintln {
 mod bit_io;
 mod common;
 mod compressor;
+#[cfg(feature = "ruzstd-compat")]
+#[cfg_attr(docsrs, doc(cfg(feature = "ruzstd-compat")))]
 pub mod decoding;
+#[cfg(not(feature = "ruzstd-compat"))]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod decoding;
 mod decompressor;
 pub mod dict;
 #[cfg(feature = "dict_builder")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dict_builder")))]
 pub mod dictionary;
+#[cfg(feature = "ruzstd-compat")]
+#[cfg_attr(docsrs, doc(cfg(feature = "ruzstd-compat")))]
 pub mod encoding;
+#[cfg(not(feature = "ruzstd-compat"))]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod encoding;
 mod error;
 
 pub use compressor::Compressor;
+pub use decoding::DEFAULT_DECODE_OUTPUT_CAP;
 pub use decompressor::{ChecksumPolicy, DecompressOutcome, Decompressor};
 pub use encoding::CompressionLevel;
 pub use enough::{Stop, StopReason, Unstoppable};
@@ -154,24 +174,30 @@ pub(crate) mod huff0;
 
 pub(crate) mod xxhash64;
 
-/// Streaming compression/decompression API matching the `zstd` crate.
-///
-/// Provides `encode_all`, `decode_all`, `copy_encode`, `copy_decode`,
-/// plus `Encoder` and `Decoder` type aliases.
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod stream;
 
-/// Minimal `Read`/`Write`/`Error` I/O abstraction (re-exports `std::io` when
-/// the `std` feature is enabled, or provides a `no_std + alloc` subset otherwise).
-#[cfg(feature = "std")]
+/// Minimal `Read`/`Write`/`Error` I/O abstraction (legacy `ruzstd-compat` surface).
+#[cfg(all(feature = "ruzstd-compat", feature = "std"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "ruzstd-compat", feature = "std"))))]
 #[path = "io_std.rs"]
 pub mod io;
 
-/// Minimal `Read`/`Write`/`Error` I/O abstraction (re-exports `std::io` when
-/// the `std` feature is enabled, or provides a `no_std + alloc` subset otherwise).
-#[cfg(not(feature = "std"))]
+#[cfg(all(not(feature = "ruzstd-compat"), feature = "std"))]
+#[allow(dead_code, unused_imports)]
+#[path = "io_std.rs"]
+pub(crate) mod io;
+
+/// Minimal `Read`/`Write`/`Error` I/O abstraction (legacy `ruzstd-compat` surface).
+#[cfg(all(feature = "ruzstd-compat", not(feature = "std")))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "ruzstd-compat", not(feature = "std")))))]
 #[path = "io_nostd.rs"]
 pub mod io;
+
+#[cfg(all(not(feature = "ruzstd-compat"), not(feature = "std")))]
+#[allow(dead_code, unused_imports)]
+#[path = "io_nostd.rs"]
+pub(crate) mod io;
 
 mod tests;

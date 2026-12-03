@@ -1,21 +1,23 @@
-//! Pure-Rust, `#![no_std] + alloc` RFC 8878 Zstandard dictionary trainer.
+//! Pure-Rust, `#![no_std] + alloc` RFC 8878 Zstandard dictionary training and
+//! pre-parsed dictionary handles.
 //!
-//! Produces deterministic, RFC 8878 Section 5 formatted dictionaries (magic
-//! `0xEC30A437`, non-zero dictionary ID, trained Huffman literal weights,
-//! trained FSE sequence tables in OF/ML/LL order, trained repeat offsets, and
-//! FastCover-selected dictionary content).
+//! [`train_from_samples`] and [`train_from_samples_with_config`] produce
+//! deterministic, RFC 8878 Section 5 formatted dictionaries (magic `0xEC30A437`,
+//! non-zero dictionary ID, trained Huffman literal weights, trained FSE sequence
+//! tables in OF/ML/LL order, trained repeat offsets, and FastCover-selected
+//! dictionary content).
 //!
 //! Dictionaries produced by this module are directly consumable by both
-//! `zenzstd` ([`crate::encoding::EncoderDictionary::from_formatted`],
-//! [`crate::decoding::Dictionary::decode_dict`],
-//! [`crate::decoding::decode_with_dict`]) and reference C `libzstd`.
+//! `zenzstd` ([`EncoderDictionary::from_formatted`],
+//! [`DecoderDictionary::from_formatted`],
+//! [`crate::Compressor::with_formatted_dictionary`],
+//! [`crate::Decompressor::with_dictionary_bytes`]) and reference C `libzstd`.
 //!
 //! # Example
 //!
 //! ```rust
 //! use zenzstd::dict::train_from_samples;
-//! use zenzstd::encoding::{CompressionLevel, EncoderDictionary, compress_to_vec_with_dict};
-//! use zenzstd::decoding::decode_with_dict;
+//! use zenzstd::{CompressionLevel, Compressor, Decompressor, Unstoppable};
 //!
 //! let samples: Vec<Vec<u8>> = (0..32)
 //!     .map(|i| format!("{{\"kind\":\"event\",\"idx\":{i},\"status\":\"ok\",\"region\":\"us-west\"}}").into_bytes())
@@ -23,10 +25,15 @@
 //! let refs: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
 //!
 //! let dict_bytes = train_from_samples(&refs, 4096).unwrap();
-//! let enc_dict = EncoderDictionary::from_formatted(&dict_bytes).unwrap();
+//! let mut comp = Compressor::new(CompressionLevel::Default)
+//!     .with_formatted_dictionary(&dict_bytes)
+//!     .unwrap();
+//! let mut dec = Decompressor::new()
+//!     .with_dictionary_bytes(&dict_bytes)
+//!     .unwrap();
 //!
-//! let compressed = compress_to_vec_with_dict(refs[0], CompressionLevel::Default, &enc_dict);
-//! let restored = decode_with_dict(&compressed, &dict_bytes).unwrap();
+//! let compressed = comp.compress_to_vec(refs[0], Unstoppable).unwrap();
+//! let restored = dec.decompress_to_vec(&compressed, Unstoppable).unwrap();
 //! assert_eq!(restored, refs[0]);
 //! ```
 
@@ -34,12 +41,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+pub use crate::decoding::Dictionary as DecoderDictionary;
+pub use crate::encoding::EncoderDictionary;
+
 use crate::bit_io::BitWriter;
 use crate::decoding::dictionary::MAGIC_NUM;
+use crate::encoding::CompressionLevel;
 use crate::encoding::blocks::count_sequence_codes;
 use crate::encoding::compress_params::encoder_params_for_level;
 use crate::encoding::zstd_match::{MatchState, RepCodes, SequenceOut};
-use crate::encoding::{CompressionLevel, EncoderDictionary};
 use crate::fse::fse_encoder::{FSETable, build_dict_table_from_counts};
 use crate::huff0::huff0_encoder::HuffmanTable;
 

@@ -3,6 +3,8 @@
 use alloc::vec::Vec;
 
 use crate::common::MAX_BLOCK_SIZE;
+use crate::dict::EncoderDictionary;
+use crate::encoding::CompressionLevel;
 use crate::encoding::block_header::BlockHeader;
 use crate::encoding::block_splitter;
 use crate::encoding::compress_params::encoder_params_for_level;
@@ -13,7 +15,6 @@ use crate::encoding::levels::zstd_levels::{
     compress_level, compress_level_slice, compress_level_slice_ldm,
 };
 use crate::encoding::zstd_match::MatchState;
-use crate::encoding::{CompressionLevel, EncoderDictionary};
 use crate::error::CompressError;
 use crate::xxhash64::XxHash64;
 

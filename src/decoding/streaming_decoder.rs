@@ -29,7 +29,7 @@ use crate::io::{Error, Read};
 ///
 /// ```no_run
 /// // `read_to_end` is not implemented by the no_std implementation.
-/// #[cfg(feature = "std")]
+/// #[cfg(all(feature = "std", feature = "ruzstd-compat"))]
 /// {
 ///     use std::fs::File;
 ///     use std::io::Read;

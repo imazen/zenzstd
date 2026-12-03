@@ -29,6 +29,8 @@ const MAXIMUM_ALLOWED_WINDOW_SIZE: u64 = 1024 * 1024 * 128;
 ///
 /// Workflow is as follows:
 /// ```
+/// # #[cfg(feature = "ruzstd-compat")]
+/// # fn example() {
 /// use zenzstd::decoding::BlockDecodingStrategy;
 ///
 /// # #[cfg(feature = "std")]
@@ -70,6 +72,7 @@ const MAXIMUM_ALLOWED_WINDOW_SIZE: u64 = 1024 * 1024 * 128;
 /// # #[cfg(feature = "std")]
 ///     std::io::stdout().write_all(data).unwrap();
 /// }
+/// # }
 /// ```
 pub struct FrameDecoder {
     state: Option<FrameDecoderState>,
@@ -371,7 +374,7 @@ impl FrameDecoder {
     /// Parse a formatted RFC 8878 Zstd dictionary from `raw_dict` and register
     /// it with this decoder, returning its dictionary ID.
     pub fn add_dict_bytes(&mut self, raw_dict: &[u8]) -> Result<u32, FrameDecoderError> {
-        let dict = Dictionary::decode_dict(raw_dict)?;
+        let dict = Dictionary::decode_dict_inner(raw_dict)?;
         let id = dict.id;
         insert_dict(&mut self.dicts, dict);
         Ok(id)

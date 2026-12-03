@@ -27,13 +27,14 @@ pub use streaming_encoder::StreamingEncoder;
 
 use crate::io::{Read, Write};
 use alloc::vec::Vec;
+#[cfg(feature = "ruzstd-compat")]
 use core::convert::TryInto;
 
 /// A dictionary that can be used during compression to improve compression ratio
 /// on small or repetitive data.
 ///
 /// Dictionaries are created by training on representative samples of the data
-/// to be compressed (see the `dict_builder` feature for training). This struct
+/// to be compressed (see [`crate::dict::train_from_samples`]). This struct
 /// holds a pre-parsed dictionary for use with the encoder.
 ///
 /// The dictionary can be either a "formatted" dictionary (with the zstd magic
@@ -43,26 +44,33 @@ use core::convert::TryInto;
 ///
 /// # Examples
 /// ```
-/// use zenzstd::encoding::EncoderDictionary;
+/// use zenzstd::dict::EncoderDictionary;
 ///
 /// // Create a raw content dictionary
 /// let dict_content = b"repeated phrase repeated phrase repeated phrase";
 /// let dict = EncoderDictionary::new_raw(42, dict_content.to_vec());
-///
-/// // Or parse a formatted dictionary (with zstd magic number)
-/// // let dict = EncoderDictionary::parse(&formatted_dict_bytes).unwrap();
+/// assert_eq!(dict.id(), 42);
 /// ```
 #[derive(Clone)]
 pub struct EncoderDictionary {
     /// Dictionary ID. Must be non-zero. The decoder uses this to verify
     /// it has the matching dictionary.
+    #[cfg(feature = "ruzstd-compat")]
     pub id: u32,
+    #[cfg(not(feature = "ruzstd-compat"))]
+    pub(crate) id: u32,
     /// The raw content of the dictionary, used as match history that
     /// logically precedes the data to compress.
+    #[cfg(feature = "ruzstd-compat")]
     pub content: Vec<u8>,
+    #[cfg(not(feature = "ruzstd-compat"))]
+    pub(crate) content: Vec<u8>,
     /// Initial repeat offsets. A formatted dictionary specifies these;
     /// for raw content dictionaries the zstd defaults `[1, 4, 8]` are used.
+    #[cfg(feature = "ruzstd-compat")]
     pub offset_hist: [u32; 3],
+    #[cfg(not(feature = "ruzstd-compat"))]
+    pub(crate) offset_hist: [u32; 3],
     /// Pre-parsed Huffman literal encoder table from a formatted dictionary
     /// (enables zero-header Treeless literals on block 0).
     pub(crate) huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
@@ -135,10 +143,9 @@ impl EncoderDictionary {
     /// Huffman and FSE tables so the encoder can reuse them on the first block
     /// via Treeless literals and FSE Repeat mode.
     #[inline(never)]
-    pub fn from_formatted(
-        raw: &[u8],
-    ) -> Result<Self, crate::decoding::errors::DictionaryDecodeError> {
-        let decoded = crate::decoding::dictionary::Dictionary::decode_dict(raw)?;
+    pub fn from_formatted(raw: &[u8]) -> Result<Self, crate::CompressError> {
+        let decoded = crate::decoding::dictionary::Dictionary::decode_dict_inner(raw)
+            .map_err(|_| crate::CompressError::InvalidDictionary)?;
 
         let huff_table = decoded.huf.table.full_weights().map(|(w, len, max_bits)| {
             crate::huff0::huff0_encoder::HuffmanTable::build_from_weights_u8(&w[..len], max_bits)
@@ -176,6 +183,8 @@ impl EncoderDictionary {
     /// Returns `None` if the dictionary is too short, has an invalid magic
     /// number, or has malformed entropy tables. See [`Self::from_formatted`]
     /// for structured error reporting.
+    #[cfg(feature = "ruzstd-compat")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "ruzstd-compat")))]
     pub fn parse(raw: &[u8]) -> Option<Self> {
         if raw.len() < 8 {
             return None;
@@ -190,10 +199,13 @@ impl EncoderDictionary {
 
 /// Convenience function to compress some source into a target without reusing any resources of the compressor
 /// ```rust
+/// # #[cfg(feature = "ruzstd-compat")]
+/// # {
 /// use zenzstd::encoding::{compress, CompressionLevel};
 /// let data: &[u8] = &[0,0,0,0,0,0,0,0,0,0,0,0];
 /// let mut target = Vec::new();
 /// compress(data, &mut target, CompressionLevel::Fastest);
+/// # }
 /// ```
 pub fn compress<R: Read, W: Write>(source: R, target: W, level: CompressionLevel) {
     let mut frame_enc = FrameCompressor::new(level);
@@ -204,9 +216,12 @@ pub fn compress<R: Read, W: Write>(source: R, target: W, level: CompressionLevel
 
 /// Convenience function to compress some source into a Vec without reusing any resources of the compressor
 /// ```rust
+/// # #[cfg(feature = "ruzstd-compat")]
+/// # {
 /// use zenzstd::encoding::{compress_to_vec, CompressionLevel};
 /// let data: &[u8] = &[0,0,0,0,0,0,0,0,0,0,0,0];
 /// let compressed = compress_to_vec(data, CompressionLevel::Fastest);
+/// # }
 /// ```
 pub fn compress_to_vec<R: Read>(source: R, level: CompressionLevel) -> Vec<u8> {
     let mut vec = Vec::new();
@@ -217,11 +232,14 @@ pub fn compress_to_vec<R: Read>(source: R, level: CompressionLevel) -> Vec<u8> {
 /// Convenience function to compress with a dictionary.
 ///
 /// ```rust
+/// # #[cfg(feature = "ruzstd-compat")]
+/// # {
 /// use zenzstd::encoding::{compress_with_dict, CompressionLevel, EncoderDictionary};
 /// let dict = EncoderDictionary::new_raw(1, b"some dictionary content here".to_vec());
 /// let data: &[u8] = &[0,0,0,0,0,0,0,0,0,0,0,0];
 /// let mut target = Vec::new();
 /// compress_with_dict(data, &mut target, CompressionLevel::Default, &dict);
+/// # }
 /// ```
 pub fn compress_with_dict<R: Read, W: Write>(
     source: R,
@@ -239,10 +257,13 @@ pub fn compress_with_dict<R: Read, W: Write>(
 /// Convenience function to compress with a dictionary into a Vec.
 ///
 /// ```rust
+/// # #[cfg(feature = "ruzstd-compat")]
+/// # {
 /// use zenzstd::encoding::{compress_to_vec_with_dict, CompressionLevel, EncoderDictionary};
 /// let dict = EncoderDictionary::new_raw(1, b"some dictionary content here".to_vec());
 /// let data: &[u8] = &[0,0,0,0,0,0,0,0,0,0,0,0];
 /// let compressed = compress_to_vec_with_dict(data, CompressionLevel::Default, &dict);
+/// # }
 /// ```
 pub fn compress_to_vec_with_dict<R: Read>(
     source: R,

@@ -5,15 +5,17 @@ use crate::decoding::errors::DictionaryDecodeError;
 use crate::decoding::scratch::FSEScratch;
 use crate::decoding::scratch::HuffmanScratch;
 
-/// Zstandard includes support for "raw content" dictionaries, that store bytes optionally used
-/// during sequence execution.
+/// A pre-parsed Zstandard dictionary for decompression (raw content or RFC 8878
+/// formatted with pre-trained Huffman/FSE tables and repeat offsets).
 ///
 /// <https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#dictionary-format>
 #[derive(Clone)]
 pub struct Dictionary {
-    /// A 4 byte value used by decoders to check if they can use
-    /// the correct dictionary. This value must not be zero.
+    /// A 4-byte value used by decoders to verify the matching dictionary.
+    #[cfg(feature = "ruzstd-compat")]
     pub id: u32,
+    #[cfg(not(feature = "ruzstd-compat"))]
+    pub(crate) id: u32,
     /// A dictionary can contain an entropy table, either FSE or
     /// Huffman.
     #[cfg(feature = "fuzz_exports")]
@@ -30,21 +32,16 @@ pub struct Dictionary {
     /// Huffman.
     #[cfg(not(feature = "fuzz_exports"))]
     pub(crate) huf: HuffmanScratch,
-    /// The content of a dictionary acts as a "past" in front of data
-    /// to compress or decompress,
-    /// so it can be referenced in sequence commands.
-    /// As long as the amount of data decoded from this frame is less than or
-    /// equal to Window_Size, sequence commands may specify offsets longer than
-    /// the total length of decoded output so far to reference back to the
-    /// dictionary, even parts of the dictionary with offsets larger than Window_Size.
-    /// After the total output has surpassed Window_Size however,
-    /// this is no longer allowed and the dictionary is no longer accessible
+    /// Raw dictionary bytes used as initial match history.
+    #[cfg(feature = "ruzstd-compat")]
     pub dict_content: Vec<u8>,
-    /// The 3 most recent offsets are stored so that they can be used
-    /// during sequence execution, see
-    /// <https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#repeat-offsets>
-    /// for more.
+    #[cfg(not(feature = "ruzstd-compat"))]
+    pub(crate) dict_content: Vec<u8>,
+    /// Initial repeat offset history `[offset1, offset2, offset3]`.
+    #[cfg(feature = "ruzstd-compat")]
     pub offset_hist: [u32; 3],
+    #[cfg(not(feature = "ruzstd-compat"))]
+    pub(crate) offset_hist: [u32; 3],
 }
 
 /// This 4 byte (little endian) magic number refers to the start of a dictionary
@@ -81,7 +78,7 @@ impl Dictionary {
 
     /// Return the dictionary ID.
     #[inline]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.id
     }
 
@@ -93,18 +90,30 @@ impl Dictionary {
 
     /// Return the initial repeat offset history `[offset1, offset2, offset3]`.
     #[inline]
-    pub fn offset_history(&self) -> [u32; 3] {
+    pub const fn offset_history(&self) -> [u32; 3] {
         self.offset_hist
     }
 
-    /// Parses the dictionary from `raw` and set the tables
-    /// it returns the dict_id for checking with the frame's `dict_id``
-    ///
-    /// Returns [`DictionaryDecodeError::DictionaryTooShort`] if `raw` is shorter than the
-    /// 8-byte dictionary header (4-byte magic number + 4-byte dict_id), and
-    /// [`DictionaryDecodeError::MissingOffsetHistory`] if the entropy tables consume the
-    /// input before the trailing 12 rep-offset bytes can be read.
+    /// Parse a formatted RFC 8878 Zstandard dictionary (magic `0xEC30A437`,
+    /// dictionary ID, entropy tables, repeat offsets, and content).
+    pub fn from_formatted(raw: &[u8]) -> Result<Self, crate::DecompressError> {
+        Self::decode_dict_inner(raw).map_err(|_| crate::DecompressError::InvalidDictionary)
+    }
+
+    /// Parses the dictionary from `raw` and populates its entropy tables
+    /// (legacy `ruzstd-compat` constructor with detailed error enum).
+    #[cfg(feature = "ruzstd-compat")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "ruzstd-compat")))]
     pub fn decode_dict(raw: &[u8]) -> Result<Dictionary, DictionaryDecodeError> {
+        Self::decode_dict_inner(raw)
+    }
+
+    #[cfg(all(test, not(feature = "ruzstd-compat")))]
+    pub(crate) fn decode_dict(raw: &[u8]) -> Result<Dictionary, DictionaryDecodeError> {
+        Self::decode_dict_inner(raw)
+    }
+
+    pub(crate) fn decode_dict_inner(raw: &[u8]) -> Result<Dictionary, DictionaryDecodeError> {
         // Header is 4 bytes magic + 4 bytes dict_id. Indexing without this check
         // would panic on inputs <8 bytes (CVE-class denial of service).
         const DICT_HEADER_LEN: usize = 8;

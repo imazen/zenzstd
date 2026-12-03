@@ -16,7 +16,7 @@
 
 A pure-Rust [Zstandard](https://www.rfc-editor.org/rfc/rfc8878) (RFC 8878, Yann Collet) compressor and decompressor. Unconditionally `#![forbid(unsafe_code)]`, `#![no_std] + alloc`, MSRV 1.89, running on x86_64, aarch64, i686, and WebAssembly (`wasm32` / `simd128`).
 
-The decoder builds on the well-maintained [`ruzstd`](https://crates.io/crates/ruzstd) decoder (39M+ downloads). `zenzstd` adds a full compressor (fast negative levels through optimal-parse level 22), Long-Distance Matching (LDM), `no_std` dictionary training, `std::io` streaming encode/decode, cooperative cancellation, and optional runtime-dispatched SIMD acceleration via [archmage](https://crates.io/crates/archmage).
+Originally forked from Moritz Borcherding's well-maintained [`ruzstd`](https://crates.io/crates/ruzstd) for RFC 8878 frame, block, and bitstream parsing (~25% of `src/` still traces to that foundation), `zenzstd` has rewritten the decode hot paths (4-stream X2 Huffman literals, fused packed-FSE sequence execution) and added a full compressor (fast negative levels through optimal-parse level 22), Long-Distance Matching (LDM), `#![no_std]` RFC 8878 dictionary training, decompression-bomb caps, cooperative cancellation, and optional runtime-dispatched SIMD via [archmage](https://crates.io/crates/archmage) (~75% new/rewritten code). Legacy `ruzstd` API compatibility is opt-in behind the `ruzstd-compat` feature.
 
 ## Status
 
@@ -60,30 +60,28 @@ assert_eq!(restored.as_slice(), data);
 
 ### Streaming `std::io` helpers (`std` feature)
 
-The [`stream`](https://docs.rs/zenzstd/latest/zenzstd/stream/index.html) module mirrors the [`zstd`](https://crates.io/crates/zstd) crate's `std::io` helpers:
+The [`stream`](https://docs.rs/zenzstd/latest/zenzstd/stream/index.html) module mirrors the [`zstd`](https://crates.io/crates/zstd) crate's `std::io` helpers and provides incremental `Encoder` (`Write`) and `Decoder` (`Read`):
 
 ```rust
-use zenzstd::stream;
+use std::io::{Read, Write};
+use zenzstd::CompressionLevel;
+use zenzstd::stream::{self, Decoder, Encoder};
 
+// One-shot Reader/Writer helpers
 let compressed = stream::encode_all(&b"hello hello hello world"[..], 3).unwrap();
 let original = stream::decode_all(&compressed[..]).unwrap();
 assert_eq!(original.as_slice(), &b"hello hello hello world"[..]);
 
-// Reader-to-writer variants:
-// stream::copy_encode(source, &mut dest, 3)?;
-// stream::copy_decode(compressed_reader, &mut dest)?;
-```
-
-For incremental `std::io::Write` / `std::io::Read` streaming, use [`stream::Encoder`](https://docs.rs/zenzstd/latest/zenzstd/stream/type.Encoder.html) (`encoding::StreamingEncoder`) and [`stream::Decoder`](https://docs.rs/zenzstd/latest/zenzstd/stream/type.Decoder.html) (`decoding::StreamingDecoder`):
-
-```rust
-use std::io::Write;
-use zenzstd::encoding::{CompressionLevel, StreamingEncoder};
-
+// Incremental Write / Read streaming
 let mut output = Vec::new();
-let mut encoder = StreamingEncoder::new(&mut output, CompressionLevel::Level(3));
+let mut encoder = Encoder::new(&mut output, CompressionLevel::Default);
 encoder.write_all(b"streamed payload").unwrap();
 encoder.finish().unwrap();
+
+let mut decoder = Decoder::new(output.as_slice()).unwrap();
+let mut restored = Vec::new();
+decoder.read_to_end(&mut restored).unwrap();
+assert_eq!(restored, b"streamed payload");
 ```
 
 ## Compression levels & Long-Distance Matching (LDM)
@@ -113,26 +111,27 @@ let _compressed = compressor.compress_to_vec(b"large repetitive payload", Unstop
 
 ## Decompression safety, checksums & cancellation
 
-`Decompressor`, `stream::decode_all`, and `stream::copy_decode` apply a **1 GiB** output-size cap by default — a few KB of crafted RLE blocks can otherwise expand to terabytes — and verify RFC 8878 32-bit XXH64 content checksums whenever present:
+`Decompressor`, `stream::Decoder`, `stream::decode_all`, and `stream::copy_decode` apply a **1 GiB** output-size cap (`DEFAULT_DECODE_OUTPUT_CAP`) by default — a few KB of crafted RLE blocks can otherwise expand to terabytes — and verify RFC 8878 32-bit XXH64 content checksums whenever present:
 
 - `Decompressor::with_max_output_size(Some(bytes))` / `None` (trusted input only).
 - `Decompressor::with_checksum_policy(ChecksumPolicy::Verify | ChecksumPolicy::Ignore)`.
-- `stream::decode_all_with_max` / `copy_decode_with_max`, or `*_unbounded` for trusted input; `StreamingDecoder::set_max_output_size`.
-- Cooperative cancellation via [`enough::Stop`](https://crates.io/crates/enough): passed directly to every `Compressor` and `Decompressor` call (pass `Unstoppable` when unused), or installed on `FrameDecoder::set_stop` / `with_stop` and `StreamingDecoder::set_stop` (polled once per Zstandard block).
+- `stream::decode_all_with_max` / `copy_decode_with_max`, or `*_unbounded` for trusted input; `stream::Decoder::with_max_output_size`.
+- Cooperative cancellation via [`enough::Stop`](https://crates.io/crates/enough): passed directly to every `Compressor` and `Decompressor` call (pass `Unstoppable` when unused), or installed on `stream::Decoder::with_stop` / `set_stop` (polled once per Zstandard block).
 
 ## Dictionaries (`no_std + alloc`)
 
-[`zenzstd::dict::train_from_samples`](https://docs.rs/zenzstd/latest/zenzstd/dict/fn.train_from_samples.html) trains standard RFC 8878 formatted Zstandard dictionaries in pure `#![forbid(unsafe_code)]`, `#![no_std] + alloc` Rust (interoperable both directions with C `libzstd`). Attach them with `Compressor::with_formatted_dictionary` / `with_dictionary` and `Decompressor::with_dictionary_bytes` / `add_dictionary_bytes`.
+[`zenzstd::dict::train_from_samples`](https://docs.rs/zenzstd/latest/zenzstd/dict/fn.train_from_samples.html) trains standard RFC 8878 formatted Zstandard dictionaries in pure `#![forbid(unsafe_code)]`, `#![no_std] + alloc` Rust (interoperable both directions with C `libzstd`). Attach them via `Compressor::with_formatted_dictionary` / `dict::EncoderDictionary` and `Decompressor::with_dictionary_bytes` / `dict::DecoderDictionary` (or `stream::Encoder::with_dictionary` / `stream::Decoder::with_dictionary_bytes`).
 
 ## Features
 
 | Feature | Default | Description |
 |---------|:-------:|-------------|
-| `std` | yes | `std::io` traits, `StreamingEncoder`/`StreamingDecoder`, and the `stream` module |
-| `hash` | yes | Compatibility no-op; RFC 8878 XXH64 checksums are always compiled (zero deps) |
+| `std` | yes | `std::io` streaming (`stream` module: `Encoder`, `Decoder`, `encode_all`, `decode_all`, `copy_encode`, `copy_decode`) |
 | `simd` | yes | Runtime-dispatched AVX2/BMI2, NEON, and WASM128 acceleration via [archmage](https://crates.io/crates/archmage) / [magetypes](https://crates.io/crates/magetypes) |
-| `dict_builder` | no | Legacy `ruzstd` dictionary trainer (`dictionary` module; pulls in `fastrand`; implies `std`). Prefer the zero-dep `no_std` `dict` module. |
-| `fuzz_exports` | no | Exposes FSE/Huffman internals for fuzz targets |
+| `ruzstd-compat` | no | Opt-in legacy `ruzstd` API compatibility (`decoding`, `encoding`, and `io` modules: `FrameDecoder`, `StreamingDecoder`, `FrameCompressor`, `decoding::errors`) |
+| `dict_builder` | no | Legacy `ruzstd` raw-dictionary trainer (`dictionary` module; pulls in `fastrand`; implies `std`). Prefer the zero-dep `no_std` `dict` module. |
+| `hash` | no | No-op compatibility feature; RFC 8878 XXH64 checksums are always compiled (zero deps) |
+| `fuzz_exports` | no | Exposes FSE/Huffman internals for fuzz targets (implies `ruzstd-compat`) |
 
 For `no_std + alloc`, disable default features (optionally re-enabling `simd`):
 
@@ -158,9 +157,9 @@ The entire `zenzstd` crate is unconditionally `#![forbid(unsafe_code)]` — zero
 `zenzstd` ships comparison harnesses against the reference C implementation ([`zstd`](https://crates.io/crates/zstd) / `libzstd`), the pure-Rust `#![forbid(unsafe_code)]` peer [`mzstd`](https://crates.io/crates/mzstd), and upstream [`ruzstd`](https://crates.io/crates/ruzstd). Results are machine-specific — reproduce on your own hardware:
 
 ```sh
-cargo bench --bench peer_compare --features simd      # zenbench: steady-state vs C libzstd & mzstd
-cargo bench --bench compress_compare --features simd  # zenbench: synthetic ratio + encode + decode
-cargo run --release --example compare --features simd # quick table across levels and datasets
+cargo bench --bench peer_compare --features simd                  # zenbench: steady-state vs C libzstd & mzstd
+cargo bench --bench compress_compare --features simd,ruzstd-compat # zenbench: synthetic ratio + encode + decode
+cargo run --release --example compare --features simd,ruzstd-compat # quick table across levels and datasets
 ```
 
 Across levels `-5..=19`, `zenzstd` achieves near-parity compression ratios with reference `libzstd` and steady-state `#![forbid(unsafe_code)]` encode/decode throughput competitive with both C `libzstd` and `mzstd`, while keeping Linux x86_64 and `wasm32 +simd128` codegen compact. Methodology, pinned peer versions, and exact repro commands live in **[benchmarks/README.md](https://github.com/imazen/zenzstd/blob/main/benchmarks/README.md)**.
@@ -189,7 +188,7 @@ Developed with AI coding assistance. Not all code has been manually line-reviewe
 
 Sustainably maintained by [Imazen](https://www.imazen.io). Our business, for the last 15 years, has been entirely focused on providing reliable OSS libraries, tools, and imaging servers to developers. Need our dual-licensed `zen*` codecs or imaging servers in closed-source or SaaS projects? One [All Products Pack](https://www.imazen.io/pricing) commercial-permissive license covers all of them (starting at $1 for qualifying startups/OSS).
 
-MIT. A fork of [`ruzstd`](https://github.com/KillingSpark/zstd-rs) by Moritz Borcherding, extended with full compression. See [LICENSE](https://github.com/imazen/zenzstd/blob/main/LICENSE).
+MIT. Originally derived from [`ruzstd`](https://github.com/KillingSpark/zstd-rs) by Moritz Borcherding; see [LICENSE](https://github.com/imazen/zenzstd/blob/main/LICENSE).
 
 ## Part of the Imazen Ecosystem
 

@@ -11,24 +11,25 @@ breaking changes bump the minor version.
 
 ## [0.1.0] - 2026-12-03
 
-Initial crates.io release of `zenzstd` — an unconditionally `#![forbid(unsafe_code)]`, `#![no_std] + alloc` pure-Rust Zstandard (RFC 8878) compressor and decompressor built on [`ruzstd`](https://crates.io/crates/ruzstd).
+Initial crates.io release of `zenzstd` — an unconditionally `#![forbid(unsafe_code)]`, `#![no_std] + alloc` pure-Rust Zstandard (RFC 8878) compressor and decompressor (originally derived from [`ruzstd`](https://crates.io/crates/ruzstd) for RFC 8878 frame/block parsing, with rewritten decode hot paths and a full levels `-131_072..=22` compressor).
 
 ### Added
-- **Root one-shot & allocation-amortized codec API (`no_std + alloc`):**
-  - Crate-root `zenzstd::compress(data, level)` and `zenzstd::decompress(data, max_output_size)` one-shot helpers.
+- **Focused 3-module default API (`(root)`, `dict`, `stream`):**
+  - Crate-root `zenzstd::compress(data, level)` and `zenzstd::decompress(data, max_output_size)` one-shot helpers plus `DEFAULT_DECODE_OUTPUT_CAP` (1 GiB).
   - Reusable `Compressor` (`compress`, `compress_into`, `compress_to_vec`, `compress_bound`, `with_level`, `with_checksum`, `with_dictionary`, `with_formatted_dictionary`, `set_formatted_dictionary`, `with_ldm`, `with_window_log`) and `Decompressor` (`decompress`, `decompress_into`, `decompress_to_vec`, `with_max_output_size`, `with_checksum_policy`, `with_dictionary`, `with_dictionary_bytes`, `add_dictionary`, `add_dictionary_bytes`).
   - Allocation-free, `#[non_exhaustive]` `CompressError`, `DecompressError`, `ChecksumPolicy`, and `DecompressOutcome` implementing `core::error::Error` in `no_std`.
-  - Cooperative cancellation via `enough::Stop` (`Stop`, `StopReason`, and `Unstoppable` re-exported at crate root; also supported on `FrameDecoder` and `StreamingDecoder`).
+  - Cooperative cancellation via `enough::Stop` (`Stop`, `StopReason`, and `Unstoppable` re-exported at crate root; also supported on `stream::Decoder`).
 - **Full Zstandard compression engine (`-131_072..=22`):**
   - All 9 `libzstd` compression strategies (`Fast`, `DFast`, `Greedy`, `Lazy`, `Lazy2`, `BtLazy2`, `BtOpt`, `BtUltra`, `BtUltra2`), named presets (`Uncompressed`, `Fastest`, `Default`, `Better`, `Best`), and negative fast acceleration levels (`CompressionLevel::fast(accel)` / `Level(-131_072..=-1)` matching `libzstd --fast=N`).
   - Pure-Rust `#![no_std] + alloc` Long-Distance Matching (`with_ldm(true)` / `with_window_log(Some(10..=27))`) with 64-byte content-defined rolling hash and up to 128 MiB window.
   - SIMD 16/32/64-way row-hash match finding, generational O(1)-reset `MatchState`, zero-copy slice encoding, RFC 8878 `RLE_Mode` + Repeat-of-RLE sequence tables, `< 256 B` single-stream Huffman literals, and stride-43 fingerprint block splitting.
-- **Pure-Rust `#![no_std] + alloc` dictionary training (`zenzstd::dict`):**
+- **Pure-Rust `#![no_std] + alloc` dictionary training & handles (`zenzstd::dict`):**
   - `train_from_samples` and `train_from_samples_with_config` (`DictTrainConfig`, `DictTrainError`) producing deterministic RFC 8878 Section 5 formatted dictionaries (FastCover content selection + trained Huffman/FSE/repeat-offset tables) interoperable bidirectionally with C `libzstd`.
-  - `Clone` and `Debug` support on both `encoding::EncoderDictionary` and `decoding::Dictionary`.
-- **Streaming `std::io` compatibility (`stream` module, `std` feature):**
-  - `stream::{encode_all, decode_all, decode_all_with_max, decode_all_unbounded, copy_encode, copy_decode, copy_decode_with_max, copy_decode_unbounded}` plus `stream::Encoder` (`StreamingEncoder`) and `stream::Decoder` (`StreamingDecoder`).
-  - Default **1 GiB** decompression-bomb output cap and RFC 8878 32-bit XXH64 content-checksum verification across `Decompressor`, `StreamingDecoder`, and `stream::*`.
+  - Symmetric `dict::EncoderDictionary` and `dict::DecoderDictionary` (`new_raw`, `from_formatted`, `id`, `content`, `offset_history`, `Clone`, `Debug`, private fields by default).
+- **Streaming `std::io` module (`stream`, `std` feature):**
+  - `stream::{encode_all, decode_all, decode_all_with_max, decode_all_unbounded, copy_encode, copy_decode, copy_decode_with_max, copy_decode_unbounded}` plus `stream::Encoder<W: Write>` and `stream::Decoder<R: Read>` (returning `std::io::Result`, enforcing the 1 GiB bomb cap and XXH64 checksum verification by default, with dictionary and `Stop` support).
+- **Opt-in `ruzstd-compat` feature:**
+  - Gates legacy `ruzstd`-compatible `decoding`, `encoding`, and `io` modules (`FrameDecoder`, `StreamingDecoder`, `FrameCompressor`, `decoding::errors`, `Dictionary::decode_dict`, `EncoderDictionary::parse`, and legacy public struct fields) behind `--features ruzstd-compat` (`default = ["std", "simd"]`; `hash` retained as a no-op compatibility feature).
 - **Verification & benchmark harnesses:**
   - `tests/codec_api.rs`, `tests/dict_training.rs`, `tests/window_declaration.rs`, `tests/cancellation.rs`, `tests/count_match_parity.rs`, `tests/fuzz_regression.rs` (hard-gated regression seed replay), `examples/byte_identity.rs` (12,842-case C-interop hash verifier), `benches/peer_compare.rs` (`zenbench`), and 6 `cargo-fuzz` targets.
 
@@ -43,7 +44,7 @@ Initial crates.io release of `zenzstd` — an unconditionally `#![forbid(unsafe_
 
 ### Changed & Fixed
 - **Unconditionally `#![forbid(unsafe_code)]`:** Removed dead `unsafe-decompress` and `unsafe-compress` Cargo features and unused `unsafe_ops.rs` module.
-- **Public API cleanup:** Made internal `encoding::compress_params`, `encoding::zstd_match`, and duplicate `io_std`/`io_nostd` modules private (retaining `zenzstd::io`), implemented `Debug` on `Compressor`/`Decompressor`/`Dictionary`/`EncoderDictionary`, implemented `Default` on `CompressionLevel`, and verified zero warnings across `rustdoc` (`--all-features`, `--no-default-features`, and `docs.rs` nightly `--cfg docsrs`).
+- **Public API & docs hygiene:** Shrunk default public API from 10 modules / 48 types to 3 modules / 13 types with zero private-in-public leaks, `Debug` on every public type, `Default` on `CompressionLevel`, and zero warnings across `rustdoc` (default, `--no-default-features`, `--all-features`, and nightly `--cfg docsrs`).
 - **RFC 8878 conformance & interop fixes:**
   - Symmetric 128 MiB (`1 << 27`) decoder window cap across init and reset (#10).
   - Accurate `Window_Descriptor` frame-header declarations across one-shot, streaming, and dictionary encoders matching C `libzstd` (#9).

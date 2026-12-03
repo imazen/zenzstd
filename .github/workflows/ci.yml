@@ -39,6 +39,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --lib --tests --examples
       - run: cargo test --doc
+      - run: cargo test --features ruzstd-compat --tests --examples
+      - run: cargo test --features ruzstd-compat --doc
 
   test-features:
     name: Test (no_std, features, regression, wasm32)
@@ -56,12 +58,14 @@ jobs:
         run: cargo test --no-default-features --lib
       - name: Test no_std (simd)
         run: cargo test --no-default-features --features simd --lib
-      - name: Test hash + dict_builder
-        run: cargo test --features "hash,dict_builder" --lib --tests
+      - name: Test no_std (ruzstd-compat)
+        run: cargo test --no-default-features --features ruzstd-compat --lib
+      - name: Test ruzstd-compat + hash + dict_builder
+        run: cargo test --features "ruzstd-compat,hash,dict_builder" --lib --tests
       - name: Test fuzz regression seeds
         run: cargo test --features fuzz_exports --test fuzz_regression
       - name: Check benches compile
-        run: cargo test --no-run --benches --features simd
+        run: cargo test --no-run --benches --all-features
       - name: Check wasm32-unknown-unknown (scalar & simd128)
         run: |
           cargo check --target wasm32-unknown-unknown --no-default-features
@@ -84,7 +88,7 @@ jobs:
           tool: cross
       - uses: Swatinem/rust-cache@v2
       - name: Test lib on 32-bit i686
-        run: cross test --target i686-unknown-linux-gnu --lib --features "hash,std,simd,dict_builder"
+        run: cross test --target i686-unknown-linux-gnu --lib --features "std,simd,ruzstd-compat,hash,dict_builder"
 
   conformance:
     name: Conformance
@@ -109,6 +113,7 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --no-default-features --lib -- -D warnings
 
@@ -131,8 +136,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-default-features --no-deps
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
 
   package:
     name: Package
@@ -154,5 +160,6 @@ jobs:
         with:
           toolchain: "1.89"
       - uses: Swatinem/rust-cache@v2
+      - run: cargo check
       - run: cargo check --all-features
       - run: cargo check --no-default-features
