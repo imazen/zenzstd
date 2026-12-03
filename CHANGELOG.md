@@ -33,7 +33,7 @@ Initial crates.io release of `zenzstd` — an unconditionally `#![forbid(unsafe_
   - `tests/codec_api.rs`, `tests/dict_training.rs`, `tests/window_declaration.rs`, `tests/cancellation.rs`, `tests/count_match_parity.rs`, `tests/fuzz_regression.rs` (hard-gated regression seed replay), `examples/byte_identity.rs` (12,842-case C-interop hash verifier), `benches/peer_compare.rs` (`zenbench`), and 6 `cargo-fuzz` targets.
 
 ### Performance & Codegen
-- **Safe decoder hot-path overhaul (`35d150a5`):**
+- **Safe decoder hot-path overhaul (`d1cca114`):**
   - Eliminated bounds checks in the fused sequence decode + execute loop via fixed-size 512/256-entry packed `u64` `PackedSeqTables` (`[u64; 512]`/`[u64; 256]`) and single-pass `FSECompressed` table builds.
   - Added 11-bit double-symbol (X2) 4-stream lockstep Huffman literal decoding (5 X2 lookups = up to 10 symbols per 64-bit refill per stream) with direct-to-slice decode, lazy `XxHash64` state reset, and specialized 1/2/4/8-byte RLE + short-offset overlap loops.
   - Matches C `libzstd 1.6.0` on 4 KiB steady-state decode and cuts the remaining single-threaded binary/source decode gap roughly in half while staying 100% `#![forbid(unsafe_code)]`.
