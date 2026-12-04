@@ -13,7 +13,7 @@
 
 A pure-Rust [Zstandard](https://www.rfc-editor.org/rfc/rfc8878) (RFC 8878, Yann Collet) compressor and decompressor. Unconditionally `#![forbid(unsafe_code)]`, `#![no_std] + alloc`, MSRV 1.89, running on x86_64, aarch64, i686, and WebAssembly (`wasm32` / `simd128`).
 
-Originally forked from Moritz Borcherding's well-maintained [`ruzstd`](https://crates.io/crates/ruzstd) for RFC 8878 frame, block, and bitstream parsing (~25% of `src/` still traces to that foundation), `zenzstd` has rewritten the decode hot paths (4-stream X2 Huffman literals, fused packed-FSE sequence execution) and added a full compressor (fast negative levels through optimal-parse level 22), Long-Distance Matching (LDM), `#![no_std]` RFC 8878 dictionary training, decompression-bomb caps, cooperative cancellation, and optional runtime-dispatched SIMD via [archmage](https://crates.io/crates/archmage) (~75% new/rewritten code). Legacy `ruzstd` API compatibility is opt-in behind the `ruzstd-compat` feature.
+Originally forked from Moritz Borcherding's well-maintained [`ruzstd`](https://crates.io/crates/ruzstd) for RFC 8878 frame, block, and bitstream parsing (~25% of `src/` still traces to that foundation), `zenzstd` has rewritten the decode hot paths (4-stream X1 & adaptive 12-bit X2 Huffman literals, fused 32-byte packed-FSE sequence execution, zero-copy dictionary table reuse) and added a full compressor (fast negative levels through optimal-parse level 22, pre-hashed dictionary match caching), Long-Distance Matching (LDM), `#![no_std]` RFC 8878 dictionary training, decompression-bomb caps, cooperative cancellation, and optional runtime-dispatched SIMD via [archmage](https://crates.io/crates/archmage) (~75% new/rewritten code). Legacy `ruzstd` API compatibility is opt-in behind the `ruzstd-compat` feature.
 
 ## Status
 
@@ -24,7 +24,7 @@ Originally forked from Moritz Borcherding's well-maintained [`ruzstd`](https://c
 
 ```toml
 [dependencies]
-zenzstd = "0.1.0"
+zenzstd = "0.1.1"
 ```
 
 For isolated in-memory calls, use the crate-root [`compress`](https://docs.rs/zenzstd/latest/zenzstd/fn.compress.html) and [`decompress`](https://docs.rs/zenzstd/latest/zenzstd/fn.decompress.html) helpers (works in both `std` and `no_std + alloc`):
@@ -134,7 +134,7 @@ For `no_std + alloc`, disable default features (optionally re-enabling `simd`):
 
 ```toml
 [dependencies]
-zenzstd = { version = "0.1.0", default-features = false, features = ["simd"] }
+zenzstd = { version = "0.1.1", default-features = false, features = ["simd"] }
 ```
 
 ## Safety & Supply Chain
@@ -178,7 +178,7 @@ MIT. Originally derived from [`ruzstd`](https://github.com/KillingSpark/zstd-rs)
 
 | | |
 |:--|:--|
-| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] · [zenjxl] · [zenjxl-decoder] · [jxl-encoder] · [zenbitmaps] · [zentiff] · [ultrahdr] |
+| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] · [zenjxl] · [zenjxl-decoder] · [jxl-encoder] · [zenbitmaps] · [zentiff] |
 | Internals & compression | [rav1d-safe] · [zenavif-parse] · [zenavif-serialize] · [zenav1-svt] · [zenflate] · **zenzstd** · [zenhash] |
 | Processing & color | [zenresize] · [zenquant] · [zenblend] · [zenfilters] · [zensally] · [zentone] · [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] · [zenyuv] · [lcms] |
 | Pipeline, metrics & ML | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zensim] · [zensim-regress] · [fast-ssim2] · [butteraugli] · [zenanalyze] · [zenpredict] · [zenpicker] · [zenanalyze-api] · [imazen-26] |
@@ -199,7 +199,6 @@ MIT. Originally derived from [`ruzstd`](https://github.com/KillingSpark/zstd-rs)
 [jxl-encoder]: https://github.com/imazen/jxl-encoder
 [zenbitmaps]: https://github.com/imazen/zenbitmaps
 [zentiff]: https://github.com/imazen/zenextras
-[ultrahdr]: https://github.com/imazen/ultrahdr
 [rav1d-safe]: https://github.com/imazen/rav1d-safe
 [zenavif-parse]: https://github.com/imazen/zenavif
 [zenavif-serialize]: https://github.com/imazen/zenavif

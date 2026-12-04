@@ -1,5 +1,7 @@
 # Changelog
 
+[![commits since latest](https://img.shields.io/github/commits-since/imazen/zenzstd/latest?style=flat-square)](https://github.com/imazen/zenzstd/releases)
+
 All notable changes to zenzstd are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/); this crate is pre-1.0, so
 breaking changes bump the minor version.
@@ -8,6 +10,31 @@ breaking changes bump the minor version.
 
 ### QUEUED BREAKING CHANGES
 - None yet.
+
+## [0.1.1] - 2026-12-04
+
+Performance and ratio release across decoding, dictionary compression/decompression, negative fast levels, and incompressible/image data — with zero public API changes (`196/196` semver checks pass vs `0.1.0`) and unconditionally `#![forbid(unsafe_code)]`.
+
+### Performance
+- **Faster multi-MB & single-shot decoding (`0717a02`, `5674fc4`, `0092295`):**
+  - Unlocked the fused 32-byte direct-linear sequence decode/execute loop past `window_size` (up to 4 GiB) by validating offsets against `window_size` only on new offsets (`raw_of > 3`), speeding up multi-MB Silesia and large-image decode by **+15%–55%**.
+  - Kept the fused 32-byte sequence loop a pure leaf function with out-of-line cold helpers for `> 56`-bit sequences and small-offset overlaps; replaced trailing-zero refills in 4-stream Huffman X1 with hoisted `safe_iters` and bit-count accumulators, and replaced nested FSE table-spread loops with 8-byte wild-store flat splats.
+  - Added a lazily built, compact **12-bit X2 Huffman** 4-stream decoder (4096 entries, ~5 KiB WASM footprint, gated on large skewed blocks `>= 40 KiB` fresh / `>= 16 KiB` warm `Treeless`) with a zero-spill sentinel-bit loop and 2-way/1-way lagging-stream drain for unbalanced streams (filtered photos, skewed text).
+  - Cut tiny-frame decode overhead via zero-copy slice frame/literals header parsers, single-pass header + dictionary resolution in `decompress_into_vec_inner`, O(1) predefined FSE table reuse across consecutive predefined frames (preserving block-0 `ModeType::Repeat` validation), and direct-linear sequence execution down to 1-byte bitstreams.
+- **2.8–2.9× faster dictionary decode & 5–16× faster dictionary encode (`cf61da1`):**
+  - Reused pre-loaded dictionary Huffman and FSE tables across repeated direct-decode frames via monotonic `dict_uid` tracking and per-table dirty flags (with lazy FSE restoration on `Repeat` and inline dictionary match copies in the direct-linear loop).
+  - Added a pre-hashed read-only `DictMatchCache` (`Fast`, `DFast`, and SIMD `RowHash`) inside `Compressor` with generational O(1) epoch reset and zero-copy `EntropyScratch` reuse, and skipped redundant table builds on short `Treeless`/`Repeat` blocks.
+- **Faster negative fast levels & incompressible/image compression (`c6c1204`):**
+  - Negative fast levels (`CompressionLevel::fast(n)` / `Level(-131_072..=-1)`) now emit raw literals directly (bypassing Huffman), scale miss-step acceleration with `-level`, and short-circuit to raw blocks when no sequences are found — matching `libzstd --fast=N` semantics and speeding up negative-level image and small-file compression by **+60%–489%**.
+
+### Fixed
+- **Dictionary compression ratio parity (`cf61da1`):** Selected compression parameters using `src_size + dict_size` (matching C `ZSTD_getCParams`) and enabled `single_segment` on dictionary frames when `src_size <= window_size`, bringing L1/L3 1 KiB dictionary ratios to parity with or better than C `libzstd` (`0.96×–0.99×` C size, down from `1.19×` at L3).
+- **Block-splitter false splits on uniform/high-entropy inputs (`c6c1204`):** Fixed Poisson false divergence in `block_splitter::split_params` on incompressible/noisy data (such as PNGs and noisy photos) via a fast 32 KiB border pre-filter at L1–L4 and higher sampling density at higher levels, speeding up incompressible L1/L3 compression by **+235%–290%** and noisy-image L9 compression by **+722%**.
+
+### Maintenance
+- Configured Dependabot version updates for Cargo and GitHub Actions (`664204a`, #18).
+- Kept `DecoderScratch` struct-literal constructible for `0.1.x` semver compatibility by storing `loaded_dict_uid` in `FSEScratch` (`77748ca`).
+- Added unit tests covering 12-bit X2 skewed/treeless/unbalanced/corrupt streams and consecutive predefined tiny frames + block-0 `ModeType::Repeat` rejection (`0092295`).
 
 ## [0.1.0] - 2026-12-03
 
