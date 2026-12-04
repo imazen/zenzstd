@@ -152,21 +152,22 @@ impl FrameDecoderState {
         }
     }
 
-    pub fn reset_for_direct(
+    pub(crate) fn reset_for_direct_with_dict(
         &mut self,
         frame_header: frame::FrameHeader,
         header_size: u8,
         window_size: usize,
+        dict: Option<&Dictionary>,
     ) {
         self.frame_header = frame_header;
         self.frame_finished = false;
         self.block_counter = 0;
-        self.decoder_scratch.reset_for_direct(window_size);
+        self.decoder_scratch.prepare_for_direct(window_size, dict);
         self.decoder_scratch.buffer.checksum_enabled =
             self.frame_header.descriptor.content_checksum_flag();
         self.bytes_read_counter = u64::from(header_size);
         self.check_sum = None;
-        self.using_dict = None;
+        self.using_dict = dict.map(|d| d.id);
     }
 
     pub fn reset_for_streaming_lazy(
@@ -484,6 +485,7 @@ impl FrameDecoder {
 
         let buffer_size_before = state.decoder_scratch.buffer.len();
         let block_counter_before = state.block_counter;
+
         loop {
             check_stop(stop)?;
             vprintln!("################");
@@ -644,6 +646,7 @@ impl FrameDecoder {
                 }
 
                 let stop = self.stop.as_deref();
+
                 loop {
                     check_stop(stop)?;
                     //check if there are enough bytes for the next header
@@ -810,33 +813,43 @@ impl FrameDecoder {
 
         let last_checksum;
         let window_size_usize = window_size as usize;
+        let dict_opt: Option<&Dictionary> = if let Some(dict_id) = frame_header.dictionary_id() {
+            Some(find_dict(dicts, dict_id).ok_or(err::DictNotProvided { dict_id })?)
+        } else {
+            None
+        };
         let state = match state_slot {
             Some(s) => {
-                s.reset_for_direct(frame_header, header_size, window_size_usize);
-                s
-            }
-            None => {
-                *state_slot = Some(FrameDecoderState::new_for_direct(
+                s.reset_for_direct_with_dict(
                     frame_header,
                     header_size,
                     window_size_usize,
-                ));
+                    dict_opt,
+                );
+                s
+            }
+            None => {
+                let mut fresh =
+                    FrameDecoderState::new_for_direct(frame_header, header_size, window_size_usize);
+                if let Some(d) = dict_opt {
+                    fresh
+                        .decoder_scratch
+                        .prepare_for_direct(window_size_usize, Some(d));
+                    fresh.using_dict = Some(d.id);
+                }
+                *state_slot = Some(fresh);
                 state_slot.as_mut().unwrap()
             }
         };
 
-        let dict_content: &[u8] = if let Some(dict_id) = state.frame_header.dictionary_id() {
-            let dict = find_dict(dicts, dict_id).ok_or(err::DictNotProvided { dict_id })?;
-            state.decoder_scratch.init_from_dict_for_direct(dict);
-            state.using_dict = Some(dict_id);
-            &dict.dict_content
-        } else {
-            &[]
-        };
+        let dict_content: &[u8] = dict_opt.map_or(&[], |d| d.dict_content.as_slice());
 
         let frame_content_size = state.frame_header.declared_content_size();
         let mut frame_pos = 0usize;
         let mut frame_total_out = 0u64;
+
+        let mut first_seq_block = true;
+        let dict_fse: Option<&crate::decoding::scratch::FSEScratch> = dict_opt.map(|d| &d.fse);
 
         loop {
             check_stop(stop)?;
@@ -1009,10 +1022,19 @@ impl FrameDecoder {
 
                     if seq_section.num_sequences != 0 {
                         let block_limit = frame_pos + MAX_BLOCK_SIZE as usize;
+                        // Lazily restore only the dictionary FSE tables that the
+                        // first sequence block actually consumes via `Repeat`.
+                        let lazy_dict_fse = if first_seq_block {
+                            first_seq_block = false;
+                            dict_fse
+                        } else {
+                            None
+                        };
                         decode_and_execute_sequences_to_slice(
                             &seq_section,
                             seq_src,
                             &mut state.decoder_scratch.fse,
+                            lazy_dict_fse,
                             &mut state.decoder_scratch.offset_hist,
                             literals_buf,
                             regen_size,

@@ -20,7 +20,7 @@ pub fn decode_sequences(
     scratch: &mut FSEScratch,
     target: &mut Vec<Sequence>,
 ) -> Result<(), DecodeSequenceError> {
-    let bytes_read = maybe_update_fse_tables(section, source, scratch)?;
+    let bytes_read = maybe_update_fse_tables(section, source, scratch, None)?;
     scratch.ensure_decodes_built()?;
 
     vprintln!("Updating tables used {} bytes", bytes_read);
@@ -475,6 +475,7 @@ fn maybe_update_fse_tables(
     section: &SequencesHeader,
     source: &[u8],
     scratch: &mut FSEScratch,
+    lazy_dict_fse: Option<&FSEScratch>,
 ) -> Result<usize, DecodeSequenceError> {
     let modes = section
         .modes
@@ -490,6 +491,8 @@ fn maybe_update_fse_tables(
 
     match modes.ll_mode() {
         ModeType::FSECompressed => {
+            scratch.ll_dirty = true;
+            scratch.ll_is_predefined = false;
             let bytes = scratch.build_fse_packed_ll(
                 source,
                 LL_MAX_LOG,
@@ -505,6 +508,8 @@ fn maybe_update_fse_tables(
             scratch.ll_rle = None;
         }
         ModeType::RLE => {
+            scratch.ll_dirty = true;
+            scratch.ll_is_predefined = false;
             vprintln!("Use RLE ll table");
             if source.is_empty() {
                 return Err(DecodeSequenceError::MissingByteForRleLlTable);
@@ -516,6 +521,7 @@ fn maybe_update_fse_tables(
             scratch.ll_rle = Some(source[0]);
         }
         ModeType::Predefined => {
+            scratch.ll_dirty = true;
             vprintln!("Use predefined ll table");
             scratch.build_predefined_ll_seq(
                 LL_DEFAULT_ACC_LOG,
@@ -526,6 +532,12 @@ fn maybe_update_fse_tables(
         }
         ModeType::Repeat => {
             vprintln!("Repeat ll table");
+            if scratch.ll_dirty {
+                if let Some(df) = lazy_dict_fse {
+                    scratch.reinit_ll_from(df);
+                    scratch.ll_dirty = false;
+                }
+            }
             if scratch.ll_rle.is_none()
                 && scratch.literal_lengths.accuracy_log != 0
                 && !scratch.packed_ll_ready
@@ -539,6 +551,8 @@ fn maybe_update_fse_tables(
 
     match modes.of_mode() {
         ModeType::FSECompressed => {
+            scratch.of_dirty = true;
+            scratch.of_is_predefined = false;
             let bytes = scratch.build_fse_packed_of(
                 of_source,
                 OF_MAX_LOG,
@@ -552,6 +566,8 @@ fn maybe_update_fse_tables(
             scratch.of_rle = None;
         }
         ModeType::RLE => {
+            scratch.of_dirty = true;
+            scratch.of_is_predefined = false;
             vprintln!("Use RLE of table");
             if of_source.is_empty() {
                 return Err(DecodeSequenceError::MissingByteForRleOfTable);
@@ -563,12 +579,19 @@ fn maybe_update_fse_tables(
             scratch.of_rle = Some(of_source[0]);
         }
         ModeType::Predefined => {
+            scratch.of_dirty = true;
             vprintln!("Use predefined of table");
             scratch.build_predefined_of_seq(OF_DEFAULT_ACC_LOG, &OFFSET_DEFAULT_DISTRIBUTION)?;
             scratch.of_rle = None;
         }
         ModeType::Repeat => {
             vprintln!("Repeat of table");
+            if scratch.of_dirty {
+                if let Some(df) = lazy_dict_fse {
+                    scratch.reinit_of_from(df);
+                    scratch.of_dirty = false;
+                }
+            }
             if scratch.of_rle.is_none()
                 && scratch.offsets.accuracy_log != 0
                 && !scratch.packed_of_ready
@@ -582,6 +605,8 @@ fn maybe_update_fse_tables(
 
     match modes.ml_mode() {
         ModeType::FSECompressed => {
+            scratch.ml_dirty = true;
+            scratch.ml_is_predefined = false;
             let bytes = scratch.build_fse_packed_ml(
                 ml_source,
                 ML_MAX_LOG,
@@ -596,6 +621,8 @@ fn maybe_update_fse_tables(
             scratch.ml_rle = None;
         }
         ModeType::RLE => {
+            scratch.ml_dirty = true;
+            scratch.ml_is_predefined = false;
             vprintln!("Use RLE ml table");
             if ml_source.is_empty() {
                 return Err(DecodeSequenceError::MissingByteForRleMlTable);
@@ -607,6 +634,7 @@ fn maybe_update_fse_tables(
             scratch.ml_rle = Some(ml_source[0]);
         }
         ModeType::Predefined => {
+            scratch.ml_dirty = true;
             vprintln!("Use predefined ml table");
             scratch.build_predefined_ml_seq(
                 ML_DEFAULT_ACC_LOG,
@@ -617,6 +645,12 @@ fn maybe_update_fse_tables(
         }
         ModeType::Repeat => {
             vprintln!("Repeat ml table");
+            if scratch.ml_dirty {
+                if let Some(df) = lazy_dict_fse {
+                    scratch.reinit_ml_from(df);
+                    scratch.ml_dirty = false;
+                }
+            }
             if scratch.ml_rle.is_none()
                 && scratch.match_lengths.accuracy_log != 0
                 && !scratch.packed_ml_ready
@@ -706,6 +740,7 @@ pub(crate) fn decode_and_execute_sequences_to_slice(
     section: &SequencesHeader,
     seq_src: &[u8],
     fse: &mut FSEScratch,
+    lazy_dict_fse: Option<&FSEScratch>,
     offset_hist: &mut [u32; 3],
     literals_buf: &[u8],
     literals_len: usize,
@@ -718,8 +753,24 @@ pub(crate) fn decode_and_execute_sequences_to_slice(
     block_limit: usize,
     overflow_is_target_too_small: bool,
 ) -> Result<(), DirectSeqError> {
-    let bytes_read = maybe_update_fse_tables(section, seq_src, fse)?;
-    let bit_stream = &seq_src[bytes_read..];
+    let all_repeat_ready = section.modes.is_some_and(|m| {
+        matches!(m.ll_mode(), ModeType::Repeat)
+            && matches!(m.of_mode(), ModeType::Repeat)
+            && matches!(m.ml_mode(), ModeType::Repeat)
+    }) && fse.packed_ll_ready
+        && fse.packed_ml_ready
+        && fse.packed_of_ready
+        && fse.ll_rle.is_none()
+        && fse.ml_rle.is_none()
+        && fse.of_rle.is_none()
+        && !(lazy_dict_fse.is_some() && (fse.ll_dirty || fse.ml_dirty || fse.of_dirty));
+
+    let bit_stream = if all_repeat_ready {
+        seq_src
+    } else {
+        let bytes_read = maybe_update_fse_tables(section, seq_src, fse, lazy_dict_fse)?;
+        &seq_src[bytes_read..]
+    };
 
     if fse.ll_rle.is_some() || fse.ml_rle.is_some() || fse.of_rle.is_some() {
         fse.ensure_decodes_built()
@@ -1955,13 +2006,23 @@ fn execute_batch_exact(
     Ok(())
 }
 
-/// Copy `1..=16` bytes between non-overlapping slices using at most two
-/// overlapping power-of-2 integer loads/stores (zero libc `memcpy`/`memmove` calls).
+/// Copy `1..=64` bytes between non-overlapping slices using at most two
+/// overlapping power-of-2 loads/stores (zero libc `memcpy`/`memmove` calls).
 #[inline(always)]
 fn copy_small_nonoverlap(dst: &mut [u8], src: &[u8]) {
     let n = src.len();
-    debug_assert!(n <= 16 && dst.len() == n);
-    if n >= 8 {
+    debug_assert!(n <= 64 && dst.len() == n);
+    if n >= 32 {
+        let a: [u8; 32] = src[..32].try_into().unwrap();
+        let b: [u8; 32] = src[n - 32..n].try_into().unwrap();
+        dst[..32].copy_from_slice(&a);
+        dst[n - 32..n].copy_from_slice(&b);
+    } else if n >= 16 {
+        let a: [u8; 16] = src[..16].try_into().unwrap();
+        let b: [u8; 16] = src[n - 16..n].try_into().unwrap();
+        dst[..16].copy_from_slice(&a);
+        dst[n - 16..n].copy_from_slice(&b);
+    } else if n >= 8 {
         let a: [u8; 8] = src[..8].try_into().unwrap();
         let b: [u8; 8] = src[n - 8..n].try_into().unwrap();
         dst[..8].copy_from_slice(&a);
@@ -1980,12 +2041,22 @@ fn copy_small_nonoverlap(dst: &mut [u8], src: &[u8]) {
     }
 }
 
-/// Copy `1..=16` non-overlapping match bytes inside `out` (`src + n <= pos`)
+/// Copy `1..=64` non-overlapping match bytes inside `out` (`src + n <= pos`)
 /// using at most two overlapping power-of-2 loads/stores (zero libc `memmove` calls).
 #[inline(always)]
 fn copy_small_match_in_slice(out: &mut [u8], src: usize, pos: usize, n: usize) {
-    debug_assert!(n <= 16 && src + n <= pos);
-    if n >= 8 {
+    debug_assert!(n <= 64 && src + n <= pos);
+    if n >= 32 {
+        let a: [u8; 32] = out[src..src + 32].try_into().unwrap();
+        let b: [u8; 32] = out[src + n - 32..src + n].try_into().unwrap();
+        out[pos..pos + 32].copy_from_slice(&a);
+        out[pos + n - 32..pos + n].copy_from_slice(&b);
+    } else if n >= 16 {
+        let a: [u8; 16] = out[src..src + 16].try_into().unwrap();
+        let b: [u8; 16] = out[src + n - 16..src + n].try_into().unwrap();
+        out[pos..pos + 16].copy_from_slice(&a);
+        out[pos + n - 16..pos + n].copy_from_slice(&b);
+    } else if n >= 8 {
         let a: [u8; 8] = out[src..src + 8].try_into().unwrap();
         let b: [u8; 8] = out[src + n - 8..src + n].try_into().unwrap();
         out[pos..pos + 8].copy_from_slice(&a);
@@ -2041,8 +2112,29 @@ fn read_rev_bits_u64(bit_stream: &[u8], bits_rem: &mut isize, n: usize) -> Optio
     Some(val)
 }
 
-/// Execute a single exact sequence inside a direct-linear, no-dictionary block
-/// (`window_base == 0`, `base_total_out == 0`, `dict_content.is_empty()`).
+/// Cold helper for a rare match that starts in `dict_content` and crosses into `out[0..]`.
+#[cold]
+#[inline(never)]
+fn copy_dict_boundary_match(out: &mut [u8], pos: usize, dict_tail: &[u8], ml: usize) {
+    let from_dict = dict_tail.len();
+    out[pos..pos + from_dict].copy_from_slice(dict_tail);
+    let rem = ml - from_dict;
+    let dst_start = pos + from_dict;
+    if dst_start >= rem {
+        out.copy_within(0..rem, dst_start);
+    } else {
+        out.copy_within(0..dst_start, dst_start);
+        let mut written = dst_start;
+        while written < rem {
+            let step = written.min(rem - written);
+            out.copy_within(dst_start..dst_start + step, dst_start + written);
+            written += step;
+        }
+    }
+}
+
+/// Execute a single exact sequence inside a direct-linear block
+/// (`window_base == 0`, `base_total_out == 0`), supporting optional `dict_content`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn exec_direct_in_window_exact_one(
@@ -2054,6 +2146,7 @@ fn exec_direct_in_window_exact_one(
     out: &mut [u8],
     p: &mut usize,
     window_size: usize,
+    dict_content: &[u8],
     block_limit: usize,
     overflow_is_target_too_small: bool,
     o1: &mut u32,
@@ -2072,7 +2165,7 @@ fn exec_direct_in_window_exact_one(
             .into());
         }
         check_out_space(*p, ll, block_limit, out.len(), overflow_is_target_too_small)?;
-        if ll <= 16 {
+        if ll <= 64 {
             copy_small_nonoverlap(&mut out[*p..*p + ll], &literals[*lp..high]);
         } else {
             out[*p..*p + ll].copy_from_slice(&literals[*lp..high]);
@@ -2099,17 +2192,35 @@ fn exec_direct_in_window_exact_one(
                 .into());
             }
         } else if actual_off > *p {
-            return Err(ExecuteSequencesError::DecodebufferError(
-                crate::decoding::errors::DecodeBufferError::NotEnoughBytesInDictionary {
-                    got: 0,
-                    need: actual_off - *p,
-                },
-            )
-            .into());
+            let bytes_from_dict = actual_off - *p;
+            if bytes_from_dict > dict_content.len() {
+                return Err(ExecuteSequencesError::DecodebufferError(
+                    crate::decoding::errors::DecodeBufferError::NotEnoughBytesInDictionary {
+                        got: dict_content.len(),
+                        need: bytes_from_dict,
+                    },
+                )
+                .into());
+            }
+            let dict_start = dict_content.len() - bytes_from_dict;
+            if bytes_from_dict >= ml {
+                if ml <= 64 {
+                    copy_small_nonoverlap(
+                        &mut out[*p..*p + ml],
+                        &dict_content[dict_start..dict_start + ml],
+                    );
+                } else {
+                    out[*p..*p + ml].copy_from_slice(&dict_content[dict_start..dict_start + ml]);
+                }
+            } else {
+                copy_dict_boundary_match(out, *p, &dict_content[dict_start..], ml);
+            }
+            *p += ml;
+            return Ok(());
         }
         let src = *p - actual_off;
         if actual_off >= ml {
-            if ml <= 16 {
+            if ml <= 64 {
                 copy_small_match_in_slice(out, src, *p, ml);
             } else {
                 out.copy_within(src..src + ml, *p);
@@ -2195,6 +2306,7 @@ fn finish_direct_in_window_tail(
     rem_to_decode: usize,
     literals: &[u8],
     out: &mut [u8],
+    dict_content: &[u8],
     block_limit: usize,
     overflow_is_target_too_small: bool,
 ) -> Result<(), DirectSeqError> {
@@ -2309,6 +2421,7 @@ fn finish_direct_in_window_tail(
             out,
             &mut p,
             st.window_size,
+            dict_content,
             block_limit,
             overflow_is_target_too_small,
             &mut o1,
@@ -2340,7 +2453,7 @@ fn finish_direct_in_window_tail(
             st.off3 = o3;
             return Err(e);
         }
-        if remaining <= 16 {
+        if remaining <= 64 {
             copy_small_nonoverlap(&mut out[p..p + remaining], &literals[lp..]);
         } else {
             out[p..p + remaining].copy_from_slice(&literals[lp..]);
@@ -2418,12 +2531,7 @@ fn batched_decode_execute_to_slice(
     let direct_linear =
         window_base == 0 && base_total_out == 0 && eff_out_limit <= (u32::MAX as usize) - 64;
 
-    if direct_linear
-        && dict_content.is_empty()
-        && bit_stream.len() >= 12
-        && of_all_valid
-        && ml_all_nonzero
-    {
+    if direct_linear && bit_stream.len() >= 8 && of_all_valid && ml_all_nonzero {
         let last_byte = bit_stream[bit_stream.len() - 1];
         if last_byte == 0 {
             return Err(DecodeSequenceError::ExtraPadding { skipped_bits: 9 }.into());
@@ -2431,6 +2539,9 @@ fn batched_decode_execute_to_slice(
         let mut bits_consumed = (last_byte.leading_zeros() + 1) as u8;
         let init_container = load_tail_u64(bit_stream);
         let init_total = ll_al + of_al + ml_al;
+        if (bit_stream.len() * 8) < (bits_consumed as usize + init_total as usize) {
+            return Err(DecodeSequenceError::NotEnoughBytesForNumSequences.into());
+        }
         let init_shift = (64u8.wrapping_sub(bits_consumed).wrapping_sub(init_total)) & 63;
         let mut iw = init_container >> init_shift;
         let ml_st = pop_lsb(&mut iw, ml_al) as usize;
@@ -2456,8 +2567,13 @@ fn batched_decode_execute_to_slice(
             off2,
             off3,
         };
-        if eff_out_limit >= 32 && literals_buf.len() >= 32 {
+        // Short dictionary blocks hit `dict_content` on almost every sequence;
+        // go straight to `finish_direct_in_window_tail` instead of bouncing
+        // in and out of `fused_v3` on every match.
+        let try_fused = dict_content.is_empty() || fst.pos >= window_size || num_sequences > 128;
+        if try_fused && eff_out_limit >= 32 && literals_buf.len() >= 32 {
             let lit_limit = literals_len.min(literals_buf.len() - 32);
+            let mut short_dict_exits = 0u32;
             while seq_idx < last_idx
                 && fst.src_rem.len() >= ((fst.bits_consumed >> 3) as usize) + 8
                 && fst.pos + 32 <= eff_out_limit
@@ -2507,6 +2623,7 @@ fn batched_decode_execute_to_slice(
                     out,
                     &mut fst.pos,
                     window_size,
+                    dict_content,
                     block_limit,
                     overflow_is_target_too_small,
                     &mut fst.off1,
@@ -2520,6 +2637,12 @@ fn batched_decode_execute_to_slice(
                     offset_hist[2] = fst.off3;
                     return Err(e);
                 }
+                if !dict_content.is_empty() && fst.pos < window_size && done < 4 {
+                    short_dict_exits += 1;
+                    if short_dict_exits >= 2 {
+                        break;
+                    }
+                }
             }
         }
 
@@ -2530,6 +2653,7 @@ fn batched_decode_execute_to_slice(
             num_sequences - seq_idx,
             &literals_buf[..literals_len],
             out,
+            dict_content,
             block_limit,
             overflow_is_target_too_small,
         );
@@ -2568,97 +2692,6 @@ fn batched_decode_execute_to_slice(
             let mut of_st = pop_lsb(&mut iw, of_al) as usize;
             let mut ll_st = low_bits(iw, ll_al) as usize;
             bits_consumed += init_total;
-
-            if direct_linear && eff_out_limit >= 48 && literals_buf.len() >= 32 {
-                let lit_limit = literals_len.min(literals_buf.len() - 32);
-                let mut fst = FusedExecState {
-                    src_rem,
-                    bits_consumed,
-                    ll_st,
-                    ml_st,
-                    of_st,
-                    pos,
-                    lit_pos,
-                    window_size,
-                    off1,
-                    off2,
-                    off3,
-                };
-                while seq_idx < last_idx
-                    && fst.src_rem.len() >= ((fst.bits_consumed >> 3) as usize) + 8
-                    && fst.pos + 48 <= eff_out_limit
-                    && fst.lit_pos <= lit_limit
-                    && (fst.off1 as usize) <= window_size
-                    && (fst.off2 as usize) <= window_size
-                    && (fst.off3 as usize) <= window_size
-                {
-                    let mut exit = FusedExit::Done;
-                    let done = fused_decode_execute_direct_in_window(
-                        tabs,
-                        &mut fst,
-                        last_idx - seq_idx,
-                        literals_buf,
-                        literals_len,
-                        &mut out[..eff_out_limit],
-                        &mut exit,
-                    );
-                    seq_idx += done;
-                    let seq = match exit {
-                        FusedExit::Pending(seq) => seq,
-                        FusedExit::PendingMatch { actual_off, ml } => {
-                            finish_pending_overlap_match(
-                                &mut out[..eff_out_limit],
-                                &mut fst.pos,
-                                actual_off as usize,
-                                ml as usize,
-                            );
-                            seq_idx += 1;
-                            continue;
-                        }
-                        FusedExit::Over56 => {
-                            let Some(seq) = decode_fused_over56(tabs, &mut fst) else {
-                                break;
-                            };
-                            seq
-                        }
-                        FusedExit::Done => break,
-                    };
-                    if let Err(e) = execute_batch_exact(
-                        core::slice::from_ref(&seq),
-                        &literals_buf[..literals_len],
-                        &mut fst.lit_pos,
-                        out,
-                        &mut fst.pos,
-                        base_total_out,
-                        window_base,
-                        window_size,
-                        dict_content,
-                        block_limit,
-                        overflow_is_target_too_small,
-                        &mut fst.off1,
-                        &mut fst.off2,
-                        &mut fst.off3,
-                    ) {
-                        *out_pos = fst.pos;
-                        *total_out = base_total_out + fst.pos as u64;
-                        offset_hist[0] = fst.off1;
-                        offset_hist[1] = fst.off2;
-                        offset_hist[2] = fst.off3;
-                        return Err(e);
-                    }
-                    seq_idx += 1;
-                }
-                src_rem = fst.src_rem;
-                bits_consumed = fst.bits_consumed;
-                ll_st = fst.ll_st;
-                ml_st = fst.ml_st;
-                of_st = fst.of_st;
-                pos = fst.pos;
-                lit_pos = fst.lit_pos;
-                off1 = fst.off1;
-                off2 = fst.off2;
-                off3 = fst.off3;
-            }
 
             while seq_idx < last_idx && src_rem.len() >= 24 {
                 let target = (last_idx - seq_idx).min(SEQ_BATCH_SIZE);
@@ -3112,6 +3145,7 @@ pub fn decode_and_execute_sequences(
         section,
         seq_src,
         fse,
+        None,
         offset_hist,
         literals_buffer,
         literals_len,
@@ -3198,14 +3232,14 @@ fn direct_linear_window_boundary_enforced() {
         &mut out,
         &mut p,
         window_size,
+        &[],
         out_len,
         false,
         &mut o1,
         &mut o2,
         &mut o3,
     )
-    .err()
-    .expect("must reject offset > pos");
+    .expect_err("must reject offset > pos");
     assert!(matches!(
         err,
         DirectSeqError::Block(DecompressBlockError::ExecuteSequencesError(
@@ -3227,6 +3261,7 @@ fn direct_linear_window_boundary_enforced() {
             &mut out,
             &mut p,
             window_size,
+            &[],
             out_len,
             false,
             &mut o1,
@@ -3248,14 +3283,14 @@ fn direct_linear_window_boundary_enforced() {
         &mut out,
         &mut p,
         window_size,
+        &[],
         out_len,
         false,
         &mut o1,
         &mut o2,
         &mut o3,
     )
-    .err()
-    .expect("must reject offset > window_size when pos > window_size");
+    .expect_err("must reject offset > window_size when pos > window_size");
     assert!(matches!(
         err,
         DirectSeqError::Block(DecompressBlockError::ExecuteSequencesError(

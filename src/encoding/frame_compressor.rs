@@ -88,6 +88,13 @@ pub(crate) struct EntropyScratch {
     /// Reusable pre-computed packed sequence codes (`ll | (ml << 8) | (of << 16)`),
     /// computed once during histogramming and reused during reverse FSE encoding.
     pub(crate) seq_codes: Vec<u32>,
+    /// `EncoderDictionary::uid` whose initial entropy tables are cached here
+    /// (`0` when no dictionary is loaded).
+    pub(crate) loaded_dict_uid: u64,
+    pub(crate) huff_dirty: bool,
+    pub(crate) ll_dirty: bool,
+    pub(crate) ml_dirty: bool,
+    pub(crate) of_dirty: bool,
 }
 
 impl EntropyScratch {
@@ -99,20 +106,54 @@ impl EntropyScratch {
             lit_buf: Vec::new(),
             seq_buf: Vec::new(),
             seq_codes: Vec::new(),
+            loaded_dict_uid: 0,
+            huff_dirty: true,
+            ll_dirty: true,
+            ml_dirty: true,
+            of_dirty: true,
         }
     }
 
     pub(crate) fn reset_for_dict(&mut self, dict: Option<&EncoderDictionary>) {
         if let Some(dict) = dict {
-            self.last_huff_table = dict.huff_table.clone();
-            self.fse_tables.ll_previous = dict.fse_ll.clone();
-            self.fse_tables.ml_previous = dict.fse_ml.clone();
-            self.fse_tables.of_previous = dict.fse_of.clone();
+            if self.loaded_dict_uid == dict.uid {
+                if self.huff_dirty {
+                    self.last_huff_table = dict.huff_table.clone();
+                    self.huff_dirty = false;
+                }
+                if self.ll_dirty {
+                    self.fse_tables.ll_previous = dict.fse_ll.clone();
+                    self.ll_dirty = false;
+                }
+                if self.ml_dirty {
+                    self.fse_tables.ml_previous = dict.fse_ml.clone();
+                    self.ml_dirty = false;
+                }
+                if self.of_dirty {
+                    self.fse_tables.of_previous = dict.fse_of.clone();
+                    self.of_dirty = false;
+                }
+            } else {
+                self.last_huff_table = dict.huff_table.clone();
+                self.fse_tables.ll_previous = dict.fse_ll.clone();
+                self.fse_tables.ml_previous = dict.fse_ml.clone();
+                self.fse_tables.of_previous = dict.fse_of.clone();
+                self.loaded_dict_uid = dict.uid;
+                self.huff_dirty = false;
+                self.ll_dirty = false;
+                self.ml_dirty = false;
+                self.of_dirty = false;
+            }
         } else {
+            self.loaded_dict_uid = 0;
             self.last_huff_table = None;
             self.fse_tables.ll_previous = None;
             self.fse_tables.ml_previous = None;
             self.fse_tables.of_previous = None;
+            self.huff_dirty = true;
+            self.ll_dirty = true;
+            self.ml_dirty = true;
+            self.of_dirty = true;
         }
     }
 }
@@ -695,13 +736,8 @@ mod tests {
         );
 
         let mut decoder = FrameDecoder::new();
-        let decoding_dict = crate::decoding::dictionary::Dictionary {
-            id: 42,
-            fse: crate::decoding::scratch::FSEScratch::new(),
-            huf: crate::decoding::scratch::HuffmanScratch::new(),
-            dict_content: dict_content.clone(),
-            offset_hist: [1, 4, 8],
-        };
+        let decoding_dict =
+            crate::decoding::dictionary::Dictionary::new_raw(42, dict_content.clone());
         decoder.add_dict(decoding_dict).unwrap();
         let mut decoded = Vec::with_capacity(data.len() + 1024);
         decoder
@@ -800,13 +836,8 @@ mod tests {
             let compressed =
                 crate::encoding::compress_to_vec_with_dict(data.as_slice(), level, &dict);
             let mut decoder = FrameDecoder::new();
-            let decoding_dict = crate::decoding::dictionary::Dictionary {
-                id: 1,
-                fse: crate::decoding::scratch::FSEScratch::new(),
-                huf: crate::decoding::scratch::HuffmanScratch::new(),
-                dict_content: dict_content.clone(),
-                offset_hist: [1, 4, 8],
-            };
+            let decoding_dict =
+                crate::decoding::dictionary::Dictionary::new_raw(1, dict_content.clone());
             decoder.add_dict(decoding_dict).unwrap();
             let mut decoded = Vec::with_capacity(data.len() + 1024);
             decoder
@@ -846,13 +877,8 @@ mod tests {
             &dict,
         );
         let mut decoder = FrameDecoder::new();
-        let decoding_dict = crate::decoding::dictionary::Dictionary {
-            id: 1,
-            fse: crate::decoding::scratch::FSEScratch::new(),
-            huf: crate::decoding::scratch::HuffmanScratch::new(),
-            dict_content: make_test_dict_content(),
-            offset_hist: [1, 4, 8],
-        };
+        let decoding_dict =
+            crate::decoding::dictionary::Dictionary::new_raw(1, make_test_dict_content());
         decoder.add_dict(decoding_dict).unwrap();
         let mut decoded = Vec::with_capacity(1024);
         decoder

@@ -557,13 +557,7 @@ mod tests {
 
         // Decode with our decoder + dictionary
         let mut decoder = crate::decoding::FrameDecoder::new();
-        let decoding_dict = crate::decoding::dictionary::Dictionary {
-            id: 42,
-            fse: crate::decoding::scratch::FSEScratch::new(),
-            huf: crate::decoding::scratch::HuffmanScratch::new(),
-            dict_content,
-            offset_hist: [1, 4, 8],
-        };
+        let decoding_dict = crate::decoding::dictionary::Dictionary::new_raw(42, dict_content);
         decoder.add_dict(decoding_dict).unwrap();
         let mut decoded = Vec::with_capacity(data.len() + 1024);
         decoder.decode_all_to_vec(&output, &mut decoded).unwrap();

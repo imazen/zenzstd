@@ -9,6 +9,7 @@
 //! - [`SequenceOut`]: a single match sequence
 //! - [`MatchCandidate`]: internal match candidate during search
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use super::compress_params::{CompressionParams, Strategy};
@@ -1349,6 +1350,203 @@ impl MatchState {
         } else {
             self.compact_history_non_bt(src.len());
             self.history.extend_from_slice(src);
+        }
+    }
+
+    /// Compress a single-block input directly against an attached read-only
+    /// pre-hashed dictionary (`DictMatchCache`), touching zero dictionary table
+    /// entries and using O(1) generational epoch reset on `self`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compress_attached_dict_block_into(
+        &mut self,
+        input: &[u8],
+        dict_tail: &[u8],
+        dict_cache: &DictMatchCache,
+        params: &CompressionParams,
+        initial_rep: &[u32; 3],
+        literals: &mut Vec<u8>,
+        sequences: &mut Vec<SequenceOut>,
+    ) -> usize {
+        sequences.clear();
+        if input.is_empty() {
+            return 0;
+        }
+        self.init_tables_for_strategy_epoch(params);
+        let buf_base = self.buf_base;
+
+        let (lit_len, rep_from_core) = match &dict_cache.tables {
+            DictMatchTables::Fast { dict_hash } => {
+                let (ll, final_rep) = super::zstd_fast::compress_fast_attached_dict_into(
+                    input,
+                    dict_tail,
+                    dict_hash,
+                    buf_base,
+                    params,
+                    &mut self.hash_table,
+                    initial_rep,
+                    literals,
+                    sequences,
+                );
+                (ll, Some(final_rep))
+            }
+            DictMatchTables::DFast {
+                dict_short,
+                dict_long,
+            } => {
+                let (ll, final_rep) = super::zstd_fast::compress_dfast_attached_dict_into(
+                    input,
+                    dict_tail,
+                    dict_short,
+                    dict_long,
+                    buf_base,
+                    params,
+                    &mut self.hash_table,
+                    &mut self.hash_table2,
+                    initial_rep,
+                    literals,
+                    sequences,
+                );
+                (ll, Some(final_rep))
+            }
+            DictMatchTables::RowHash { dict_row } => {
+                literals.clear();
+                let row_table = self.row_hash.as_mut().unwrap();
+                super::zstd_lazy::compress_row_attached_dict_into(
+                    input,
+                    dict_tail,
+                    dict_row,
+                    buf_base,
+                    params,
+                    row_table,
+                    initial_rep,
+                    lazy_level_for_strategy(params.strategy),
+                    literals,
+                    sequences,
+                );
+                (literals.len(), None)
+            }
+        };
+
+        self.high_water_mark = self
+            .high_water_mark
+            .max(buf_base.saturating_add(input.len() as u32));
+        self.tables_populated = true;
+        if let Some(final_rep) = rep_from_core {
+            self.rep_offsets = final_rep;
+        } else {
+            self.rep_offsets = *initial_rep;
+            self.update_rep_offsets(sequences);
+        }
+        lit_len
+    }
+}
+
+/// Pre-hashed read-only dictionary match tables cached per `(dict_uid, params)`
+/// on `Compressor`, matching C libzstd's `dictMatchState` optimization.
+pub(crate) enum DictMatchTables {
+    Fast {
+        dict_hash: Vec<u32>,
+    },
+    DFast {
+        dict_short: Vec<u32>,
+        dict_long: Vec<u32>,
+    },
+    RowHash {
+        dict_row: super::zstd_lazy::RowHashTable,
+    },
+}
+
+pub(crate) struct DictMatchCache {
+    dict_uid: u64,
+    strategy: Strategy,
+    window_log: u32,
+    hash_log: u32,
+    chain_log: u32,
+    search_log: u32,
+    min_match: u32,
+    pub(crate) tables: DictMatchTables,
+}
+
+impl DictMatchCache {
+    /// Returns whether `params` is supported by the read-only attached
+    /// dictionary match finder (`Fast`, `DFast`, or SIMD `RowHash`).
+    #[inline]
+    pub(crate) fn supports(params: &CompressionParams) -> bool {
+        matches!(params.strategy, Strategy::Fast | Strategy::DFast) || use_row_hash(params)
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, dict_uid: u64, params: &CompressionParams) -> bool {
+        self.dict_uid == dict_uid
+            && self.strategy == params.strategy
+            && self.window_log == params.window_log
+            && self.hash_log == params.hash_log
+            && self.chain_log == params.chain_log
+            && self.search_log == params.search_log
+            && self.min_match == params.min_match
+    }
+
+    /// Build read-only match tables for `dict_tail` once (stored with `buf_base = 1`,
+    /// so `0` means empty and `v != 0` maps to `dp = (v - 1) as usize`).
+    #[inline(never)]
+    pub(crate) fn build(dict_uid: u64, dict_tail: &[u8], params: &CompressionParams) -> Self {
+        let dict_len = dict_tail.len();
+        let tables = match params.strategy {
+            Strategy::Fast => {
+                let mut dict_hash = vec![0u32; 1usize << params.hash_log];
+                prefill_hash_table_ext(
+                    &mut dict_hash,
+                    params.hash_log,
+                    dict_tail,
+                    dict_len,
+                    1,
+                    params.min_match.max(4),
+                );
+                DictMatchTables::Fast { dict_hash }
+            }
+            Strategy::DFast => {
+                let short_hash_log = params.chain_log.min(params.hash_log);
+                let long_hash_log = params.hash_log.min(27);
+                let mut dict_short = vec![0u32; 1usize << short_hash_log];
+                let mut dict_long = vec![0u32; 1usize << long_hash_log];
+                prefill_hash_table_ext(
+                    &mut dict_short,
+                    short_hash_log,
+                    dict_tail,
+                    dict_len,
+                    1,
+                    params.min_match.max(4),
+                );
+                if dict_len >= 8 {
+                    let end = dict_len.saturating_sub(7);
+                    for pos in 0..end {
+                        let lh = super::hash::hash8(&dict_tail[pos..], long_hash_log);
+                        dict_long[lh] = 1 + pos as u32;
+                    }
+                }
+                DictMatchTables::DFast {
+                    dict_short,
+                    dict_long,
+                }
+            }
+            Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => {
+                let (row_log, chunks) = super::zstd_lazy::RowHashTable::row_params(params);
+                let mut dict_row = super::zstd_lazy::RowHashTable::new(row_log, chunks);
+                dict_row.prefill_dict(dict_tail, dict_len, params.min_match.max(4), 1);
+                DictMatchTables::RowHash { dict_row }
+            }
+            _ => unreachable!("DictMatchCache::build called for unsupported strategy"),
+        };
+        Self {
+            dict_uid,
+            strategy: params.strategy,
+            window_log: params.window_log,
+            hash_log: params.hash_log,
+            chain_log: params.chain_log,
+            search_log: params.search_log,
+            min_match: params.min_match,
+            tables,
         }
     }
 }

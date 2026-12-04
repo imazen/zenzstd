@@ -313,7 +313,6 @@ fn truncated_dictionary_returns_error_does_not_panic() {
 fn dict_roundtrip_l15_issue5() {
     use crate::decoding::FrameDecoder;
     use crate::decoding::dictionary::Dictionary;
-    use crate::decoding::scratch::{FSEScratch, HuffmanScratch};
     use crate::encoding::{CompressionLevel, EncoderDictionary, compress_to_vec_with_dict};
     use alloc::vec;
 
@@ -330,13 +329,7 @@ fn dict_roundtrip_l15_issue5() {
     let compressed =
         compress_to_vec_with_dict(data.as_slice(), CompressionLevel::Level(15), &enc_dict);
 
-    let dec_dict = Dictionary {
-        id: dict_id,
-        fse: FSEScratch::new(),
-        huf: HuffmanScratch::new(),
-        dict_content: dict_content.clone(),
-        offset_hist: [1, 4, 8],
-    };
+    let dec_dict = Dictionary::new_raw(dict_id, dict_content.clone());
     let mut decoder = FrameDecoder::new();
     decoder.add_dict(dec_dict).unwrap();
 
@@ -359,7 +352,6 @@ fn dict_roundtrip_l15_issue5() {
 fn dict_roundtrip_all_levels_issue5() {
     use crate::decoding::FrameDecoder;
     use crate::decoding::dictionary::Dictionary;
-    use crate::decoding::scratch::{FSEScratch, HuffmanScratch};
     use crate::encoding::{CompressionLevel, EncoderDictionary, compress_to_vec_with_dict};
     use alloc::vec;
 
@@ -376,13 +368,7 @@ fn dict_roundtrip_all_levels_issue5() {
         let enc_dict = EncoderDictionary::new_raw(dict_id, dict_content.clone());
         let compressed =
             compress_to_vec_with_dict(data.as_slice(), CompressionLevel::Level(lvl), &enc_dict);
-        let dec_dict = Dictionary {
-            id: dict_id,
-            fse: FSEScratch::new(),
-            huf: HuffmanScratch::new(),
-            dict_content: dict_content.clone(),
-            offset_hist: [1, 4, 8],
-        };
+        let dec_dict = Dictionary::new_raw(dict_id, dict_content.clone());
         let mut decoder = FrameDecoder::new();
         decoder.add_dict(dec_dict).unwrap();
         let mut decompressed = vec::Vec::with_capacity(data.len());

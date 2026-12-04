@@ -12,8 +12,9 @@ use crate::encoding::frame_compressor::EntropyScratch;
 use crate::encoding::frame_header::FrameHeader;
 use crate::encoding::ldm::{LdmMatch, LdmState, MAX_LDM_WINDOW_LOG, MIN_WINDOW_LOG};
 use crate::encoding::levels::zstd_levels::{
-    compress_level, compress_level_slice, compress_level_slice_ldm,
+    compress_level, compress_level_attached_dict, compress_level_slice, compress_level_slice_ldm,
 };
+use crate::encoding::match_state::DictMatchCache;
 use crate::encoding::zstd_match::MatchState;
 use crate::error::CompressError;
 use crate::xxhash64::XxHash64;
@@ -42,6 +43,7 @@ pub struct Compressor {
     ldm: bool,
     window_log: Option<u32>,
     dictionary: Option<EncoderDictionary>,
+    dict_match_cache: Option<DictMatchCache>,
     state: EntropyScratch,
     match_state: Option<MatchState>,
     ldm_state: Option<LdmState>,
@@ -77,6 +79,7 @@ impl Compressor {
             ldm: false,
             window_log: None,
             dictionary: None,
+            dict_match_cache: None,
             state: EntropyScratch::new(),
             match_state: None,
             ldm_state: None,
@@ -169,6 +172,7 @@ impl Compressor {
     /// Builder-style setter for an [`EncoderDictionary`].
     pub fn with_dictionary(mut self, dict: EncoderDictionary) -> Self {
         self.dictionary = Some(dict);
+        self.dict_match_cache = None;
         self
     }
 
@@ -181,6 +185,7 @@ impl Compressor {
     /// Set an [`EncoderDictionary`] for subsequent frames.
     pub fn set_dictionary(&mut self, dict: EncoderDictionary) -> &mut Self {
         self.dictionary = Some(dict);
+        self.dict_match_cache = None;
         self
     }
 
@@ -192,12 +197,14 @@ impl Compressor {
         let dict = EncoderDictionary::from_formatted(raw_dict)
             .map_err(|_| CompressError::InvalidDictionary)?;
         self.dictionary = Some(dict);
+        self.dict_match_cache = None;
         Ok(self)
     }
 
     /// Remove any attached dictionary.
     pub fn clear_dictionary(&mut self) -> &mut Self {
         self.dictionary = None;
+        self.dict_match_cache = None;
         self
     }
 
@@ -371,8 +378,16 @@ impl Compressor {
         }
 
         let level_num = self.level.to_level();
-        let src_size = Some(src_len_u64);
-        let mut params = encoder_params_for_level(level_num, src_size);
+        // Match C libzstd's `ZSTD_getCParams(level, srcSize, dictSize)`: size table
+        // selection accounts for `srcSize + dictSize` so a 1 KiB payload with a
+        // 16 KiB dictionary selects the 128 KiB parameter table instead of the
+        // 16 KiB table (avoiding tiny window truncation and over-splitting).
+        let dict_len_u64 = self
+            .dictionary
+            .as_ref()
+            .map_or(0, |d| d.content.len() as u64);
+        let param_src_size = Some(src_len_u64.saturating_add(dict_len_u64));
+        let mut params = encoder_params_for_level(level_num, param_src_size);
 
         let effective_window_log = match (self.ldm, self.window_log) {
             (_, Some(wl)) => wl.clamp(MIN_WINDOW_LOG, MAX_LDM_WINDOW_LOG),
@@ -387,7 +402,7 @@ impl Compressor {
         }
         let window_size = 1u64 << effective_window_log;
 
-        let single_segment = self.dictionary.is_none() && src_len_u64 <= window_size;
+        let single_segment = src_len_u64 <= window_size;
         let header = FrameHeader {
             frame_content_size: Some(src_len_u64),
             single_segment,
@@ -400,6 +415,59 @@ impl Compressor {
             },
         };
         header.serialize(output);
+
+        // RFC 8878 §3.1.1.2: Block_Maximum_Size = min(Window_Size, 128 KiB).
+        let max_block = (MAX_BLOCK_SIZE as usize).min(window_size as usize);
+
+        // Fast attached read-only dictionary (`dictMatchState`) path for single-block
+        // frames: hashes the dictionary once per `(dict, params)` and compresses each
+        // call in O(input.len()) with generational epoch reset and zero dict copies.
+        if !self.ldm
+            && input.len() <= max_block
+            && DictMatchCache::supports(&params)
+            && let Some(dict) = self.dictionary.as_ref()
+            && !dict.content.is_empty()
+        {
+            let win_usize = window_size as usize;
+            let dict_tail = &dict.content[dict.content.len().saturating_sub(win_usize)..];
+            let cache_hit = self
+                .dict_match_cache
+                .as_ref()
+                .is_some_and(|c| c.matches(dict.uid, &params));
+            if !cache_hit {
+                self.dict_match_cache = Some(DictMatchCache::build(dict.uid, dict_tail, &params));
+            }
+            let dict_cache = self.dict_match_cache.as_ref().unwrap();
+            let ms = match &mut self.match_state {
+                Some(ms) => {
+                    ms.prepare_for_slice(&params, input.len());
+                    ms
+                }
+                None => {
+                    let mut fresh = MatchState::new(&params);
+                    fresh.prepare_for_slice(&params, input.len());
+                    self.match_state.insert(fresh)
+                }
+            };
+            compress_level_attached_dict(
+                &mut self.state,
+                input,
+                dict_tail,
+                dict_cache,
+                level_num,
+                &params,
+                &dict.offset_hist,
+                output,
+                ms,
+            );
+            if self.content_checksum {
+                let mut hasher = XxHash64::with_seed(0);
+                hasher.write(input);
+                let checksum = hasher.finish() as u32;
+                output.extend_from_slice(&checksum.to_le_bytes());
+            }
+            return Ok(());
+        }
 
         // Reuse MatchState across calls with generational epoch reset (no per-call
         // table zeroing) and zero-copy slice indexing when no dictionary is active.
@@ -434,8 +502,6 @@ impl Compressor {
         };
         let ldm_window_size = window_size as usize;
 
-        // RFC 8878 §3.1.1.2: Block_Maximum_Size = min(Window_Size, 128 KiB).
-        let max_block = (MAX_BLOCK_SIZE as usize).min(window_size as usize);
         let mut offset = 0usize;
         let mut is_first_block = true;
         let mut hasher = if self.content_checksum {
@@ -492,7 +558,7 @@ impl Compressor {
                         last_block,
                         chunk,
                         level_num,
-                        src_size,
+                        param_src_size,
                         output,
                         if is_first_block { dict_content } else { None },
                         if is_first_block { dict_rep } else { None },
@@ -542,7 +608,7 @@ impl Compressor {
                             sub_last,
                             sub_data,
                             level_num,
-                            src_size,
+                            param_src_size,
                             output,
                             if is_first_block { dict_content } else { None },
                             if is_first_block { dict_rep } else { None },

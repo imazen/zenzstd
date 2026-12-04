@@ -112,6 +112,7 @@ fn decompress_literals_into_slice(
 
     match section.ls_type {
         LiteralsSectionType::Compressed => {
+            scratch.dirty = true;
             bytes_read += scratch.table.build_decoder_with_scratch(
                 source,
                 &mut scratch.weight_fse,

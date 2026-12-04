@@ -43,6 +43,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             &mut writer,
         ) {
             state.entropy.last_huff_table.replace(table);
+            state.entropy.huff_dirty = true;
         }
     } else {
         raw_literals(&literals_vec, &mut writer);
@@ -98,12 +99,15 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         let of_new = of_mode.into_owned_update();
         if let Some(opt) = ll_new {
             state.entropy.fse_tables.ll_previous = opt;
+            state.entropy.ll_dirty = true;
         }
         if let Some(opt) = ml_new {
             state.entropy.fse_tables.ml_previous = opt;
+            state.entropy.ml_dirty = true;
         }
         if let Some(opt) = of_new {
             state.entropy.fse_tables.of_previous = opt;
+            state.entropy.of_dirty = true;
         }
     }
     writer.flush();
@@ -173,10 +177,12 @@ fn choose_table_from_counts<'a>(
     // already an RLE table for the exact same symbol!
     let mut distinct = 0usize;
     let mut single_sym = 0u8;
+    let mut total = 0usize;
     for (sym, &c) in counts_slice.iter().enumerate() {
         if c > 0 {
             distinct += 1;
             single_sym = sym as u8;
+            total += c;
         }
     }
     if distinct <= 1 {
@@ -188,22 +194,38 @@ fn choose_table_from_counts<'a>(
         return FseTableMode::Rle(single_sym, FSETable::new_rle(single_sym));
     }
 
+    // Estimate zero-overhead existing tables first. On very small blocks
+    // (`total < 40`), building a fresh FSE table header (~40-96 bits) cannot
+    // meaningfully beat an already-valid Repeat or Predefined table; skip
+    // `normalize_counts_into` directly (matching C libzstd's short-block skip).
+    let default_cost = estimate_encoding_cost_with_table(default_table, counts_slice);
+    let repeat_cost = previous.map(|prev| estimate_encoding_cost_with_table(prev, counts_slice));
+
+    if total < 40 {
+        let (best_existing, is_repeat) = match repeat_cost {
+            Some(rc) if rc <= default_cost => (rc, true),
+            _ => (default_cost, false),
+        };
+        if best_existing < usize::MAX && best_existing <= total * 5 + 32 {
+            return if is_repeat {
+                FseTableMode::RepeateLast(previous.unwrap())
+            } else {
+                FseTableMode::Predefined(default_table)
+            };
+        }
+    }
+
     // Normalize probabilities on the stack first so we only pay for full
     // `FSETable` construction (4 KiB + heap Vec) if Encoded actually wins!
-    let mut probs = [0i32; 256];
-    let probs_slice = &mut probs[..counts_slice.len()];
+    // LL (<=36), ML (<=53), and OF (<=32) always fit in 64 entries.
+    let mut probs_buf = [0i32; 64];
+    let probs_slice = &mut probs_buf[..counts_slice.len()];
     let acc_log = normalize_counts_into(counts_slice, max_log, false, probs_slice);
 
     // Estimate encoded size with new table: table description + entropy bits
     let new_table_desc_bits = table_description_bits_from_probs(probs_slice, acc_log);
     let new_entropy_bits = estimate_encoding_cost_from_probs(probs_slice, acc_log, counts_slice);
     let new_cost = new_table_desc_bits + new_entropy_bits;
-
-    // Estimate encoded size with predefined/default table (0 table overhead)
-    let default_cost = estimate_encoding_cost_with_table(default_table, counts_slice);
-
-    // Estimate encoded size with previous table (0 table overhead)
-    let repeat_cost = previous.map(|prev| estimate_encoding_cost_with_table(prev, counts_slice));
 
     // Pick the cheapest option (preserving exact tie-breaking: Repeat >= Predefined >= Encoded).
     let mut best_cost = new_cost;
@@ -984,11 +1006,23 @@ pub(crate) fn encode_compressed_block_checked(
     let mut writer = BitWriter::from(&mut *output);
 
     // Literals section:
-    // - >= 32 B: full histogram + new-vs-Treeless Huffman selection.
-    // - < 32 B with an active previous/dictionary Huffman table: zero-histogram
-    //   fast path checking RLE and 1-stream Treeless directly against raw.
+    // - < 128 B with an active previous/dictionary Huffman table: zero-histogram
+    //   fast path checking RLE and 1-stream Treeless directly (avoids building and
+    //   discarding a fresh Huffman tree on tiny dictionary literal runs).
+    // - >= 32 B (or when fast Treeless didn't win on 32..128 B): full histogram +
+    //   new-vs-Treeless Huffman selection.
     // - < 32 B without a previous table: RLE if uniform (>= 2 B), else raw.
-    let new_huff_table = if literals_vec.len() >= 32 {
+    let new_huff_table = if literals_vec.len() < 128
+        && let Some(last) = state.last_huff_table.as_ref()
+        && try_treeless_short_literals_with_scratch(
+            literals_vec,
+            last,
+            &mut writer,
+            &mut scratch,
+            literals_vec.len() < 32,
+        ) {
+        None
+    } else if literals_vec.len() >= 32 {
         compress_literals_with_scratch(
             literals_vec,
             state.last_huff_table.as_ref(),
@@ -996,9 +1030,6 @@ pub(crate) fn encode_compressed_block_checked(
             &mut scratch,
             fast_huff,
         )
-    } else if let Some(last) = state.last_huff_table.as_ref() {
-        try_treeless_short_literals_with_scratch(literals_vec, last, &mut writer, &mut scratch);
-        None
     } else if literals_vec.len() >= 2 && literals_vec.iter().all(|&b| b == literals_vec[0]) {
         rle_literals(literals_vec[0], literals_vec.len(), &mut writer);
         None
@@ -1067,16 +1098,20 @@ pub(crate) fn encode_compressed_block_checked(
     if comp_len < raw_limit {
         if let Some(table) = new_huff_table {
             state.last_huff_table = Some(table);
+            state.huff_dirty = true;
         }
         if let Some((ll_new, ml_new, of_new)) = fse_updates {
             if let Some(opt) = ll_new {
                 state.fse_tables.ll_previous = opt;
+                state.ll_dirty = true;
             }
             if let Some(opt) = ml_new {
                 state.fse_tables.ml_previous = opt;
+                state.ml_dirty = true;
             }
             if let Some(opt) = of_new {
                 state.fse_tables.of_previous = opt;
+                state.of_dirty = true;
             }
         }
         true
@@ -1181,35 +1216,43 @@ fn rle_literals(byte: u8, len: usize, writer: &mut BitWriter<&mut Vec<u8>>) {
     writer.write_bits(byte, 8);
 }
 
-/// Fast path for short literal runs (`< 32` bytes) when a previous or
+/// Fast path for short literal runs (`< 128` bytes) when a previous or
 /// dictionary Huffman table is active.
 ///
-/// Skips the 256-bin histogram and new-table construction completely (a new
-/// weight table can never beat raw on `< 32` bytes), checking RLE and exact
-/// 1-stream Treeless byte length directly.
+/// Skips the 256-bin histogram and new-table construction completely when
+/// 1-stream Treeless already beats raw (or RLE applies). When `emit_raw_on_miss`
+/// is `false` (`32..128` B) and Treeless doesn't achieve >= ~12.5% savings,
+/// returns `false` so the caller can fall through to full new-table Huffman.
 fn try_treeless_short_literals_with_scratch(
     literals: &[u8],
     last_table: &huff0_encoder::HuffmanTable,
     writer: &mut BitWriter<&mut Vec<u8>>,
     scratch: &mut Vec<u8>,
-) {
+    emit_raw_on_miss: bool,
+) -> bool {
     let len = literals.len();
     if len == 0 {
         raw_literals(literals, writer);
-        return;
+        return true;
     }
     if len >= 2 && literals.iter().all(|&b| b == literals[0]) {
         rle_literals(literals[0], len, writer);
-        return;
+        return true;
     }
-    // Raw (< 32 B) takes `1 + len` bytes.
     // 1-stream Treeless (`size_format = 0b00`) takes `3` header bytes +
-    // `(bits >> 3) + 1` stream bytes (payload + sentinel 1-bit) = `4 + (bits >> 3)`.
-    // So Treeless strictly beats raw iff `3 + (bits >> 3) < len` (impossible for `len < 4`).
+    // `(bits >> 3) + 1` stream bytes. For `< 32` B, raw takes `1 + len` bytes;
+    // for `32..128` B, require at least `len / 8` bytes saved over raw (`2 + len`)
+    // before skipping fresh-tree evaluation.
     if len >= 4 {
         if let Some(bits) = last_table.estimate_bits_slice(literals) {
             let encoded_len = (bits >> 3) + 1;
-            if 3 + encoded_len < len + 1 {
+            let raw_total = len + if len < 32 { 1 } else { 2 };
+            let min_gain = if emit_raw_on_miss {
+                1
+            } else {
+                (len >> 3).max(1)
+            };
+            if 3 + encoded_len + min_gain <= raw_total {
                 writer.write_bits(3u8, 2); // Treeless compressed literals
                 writer.write_bits(0b00u8, 2); // 1-stream, 10-bit sizes
                 writer.write_bits(len as u32, 10);
@@ -1219,11 +1262,16 @@ fn try_treeless_short_literals_with_scratch(
                 let ok = encoder.try_encode_with_scratch(literals, false, scratch);
                 debug_assert!(ok);
                 debug_assert_eq!((writer.index() - index_before) / 8, encoded_len);
-                return;
+                return true;
             }
         }
     }
-    raw_literals(literals, writer);
+    if emit_raw_on_miss {
+        raw_literals(literals, writer);
+        true
+    } else {
+        false
+    }
 }
 
 fn compress_literals(

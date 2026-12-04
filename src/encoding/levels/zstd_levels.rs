@@ -8,7 +8,60 @@ use crate::encoding::block_splitter;
 use crate::encoding::compress_params::encoder_params_for_level;
 use crate::encoding::frame_compressor::EntropyScratch;
 use crate::encoding::ldm::{LdmMatch, LdmState};
+use crate::encoding::match_state::DictMatchCache;
 use crate::encoding::zstd_match::{MatchState, RepCodes, SequenceOut, compress_block_zstd};
+
+/// Compress a single-block payload directly against a pre-hashed read-only
+/// attached dictionary (`dictMatchState`), with zero dictionary copying and
+/// O(1) generational table reset.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compress_level_attached_dict(
+    state: &mut EntropyScratch,
+    input: &[u8],
+    dict_tail: &[u8],
+    dict_cache: &DictMatchCache,
+    level: i32,
+    params: &crate::encoding::compress_params::CompressionParams,
+    initial_rep: &[u32; 3],
+    output: &mut Vec<u8>,
+    match_state: &mut MatchState,
+) {
+    let block_size = input.len() as u32;
+    if !input.is_empty() && input.iter().all(|&x| x == input[0]) {
+        let header = BlockHeader {
+            last_block: true,
+            block_type: crate::blocks::block::BlockType::RLE,
+            block_size,
+        };
+        header.serialize(output);
+        output.push(input[0]);
+        return;
+    }
+
+    let mut lit_buf = core::mem::take(&mut state.lit_buf);
+    let mut seq_buf = core::mem::take(&mut state.seq_buf);
+    let lit_len = match_state.compress_attached_dict_block_into(
+        input,
+        dict_tail,
+        dict_cache,
+        params,
+        initial_rep,
+        &mut lit_buf,
+        &mut seq_buf,
+    );
+
+    encode_block_after_match(
+        state,
+        true,
+        input,
+        level,
+        &lit_buf[..lit_len],
+        &seq_buf,
+        output,
+    );
+    state.lit_buf = lit_buf;
+    state.seq_buf = seq_buf;
+}
 
 /// Compress a single block directly from a contiguous slice prefix `full_prefix`
 /// (`&input[..block_end]`) starting at `block_start`, avoiding any copy into

@@ -81,6 +81,24 @@ pub struct EncoderDictionary {
     pub(crate) fse_ml: Option<crate::fse::fse_encoder::FSETable>,
     /// Pre-parsed offset-code FSE encoder table from a formatted dictionary.
     pub(crate) fse_of: Option<crate::fse::fse_encoder::FSETable>,
+    /// Monotonic identity token used by `EntropyScratch` and `Compressor` to
+    /// reuse cached dictionary entropy and match tables across frames.
+    pub(crate) uid: u64,
+}
+
+fn next_enc_dict_uid() -> u64 {
+    #[cfg(target_has_atomic = "64")]
+    {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+    #[cfg(not(target_has_atomic = "64"))]
+    {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed) as u64
+    }
 }
 
 impl core::fmt::Debug for EncoderDictionary {
@@ -133,6 +151,7 @@ impl EncoderDictionary {
             fse_ll: None,
             fse_ml: None,
             fse_of: None,
+            uid: next_enc_dict_uid(),
         }
     }
 
@@ -174,6 +193,7 @@ impl EncoderDictionary {
             fse_ll,
             fse_ml,
             fse_of,
+            uid: next_enc_dict_uid(),
         })
     }
 
