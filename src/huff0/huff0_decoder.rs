@@ -14,6 +14,13 @@ const TABLE_SIZE: usize = 1 << MAX_MAX_NUM_BITS;
 #[allow(dead_code)]
 const TABLE_MASK: usize = TABLE_SIZE - 1;
 
+/// 12-bit X2 table size: 4096 entries (16 KiB, fits in L1d). Captures 6+6, 5+7,
+/// 4+8, 3+9, 2+10, and 1+11 symbol pairs (~70-85% 2-symbol hit rate on text and
+/// filtered image literals).
+pub(crate) const X2_TABLE_BITS: u8 = 12;
+pub(crate) const X2_TABLE_SIZE: usize = 1 << X2_TABLE_BITS;
+const X2_TABLE_MASK: usize = X2_TABLE_SIZE - 1;
+
 #[allow(dead_code)]
 pub struct HuffmanDecoder<'table> {
     /// Fixed-size reference to the decode table. Converting from Vec to
@@ -99,6 +106,19 @@ pub struct HuffmanTable {
     /// so `b <<= entry as u8` compiles directly to `shlx` with zero shift/mask on
     /// the critical dependency chain, and `(bits >> 53)` indexes with zero bounds checks.
     decode: Vec<u16>,
+    /// Lazily built 4096-entry 12-bit X2 (2-symbol) decode table for large skewed blocks.
+    /// Packed `u32`: bits 0..8 = `total_bits` (1..=12), bits 8..16 = `sym0`,
+    /// bits 16..24 = `sym1`, bits 24..32 = `num_syms` (`1` or `2`).
+    decode_x2: Vec<u32>,
+    /// True when `decode_x2` is up to date with `decode`.
+    x2_valid: bool,
+    /// Number of 11-bit X1 entries (out of 2048) whose code length is `<= 6` bits.
+    /// Zero for flat/high-entropy distributions (no 2-symbol pair fits in 12 bits);
+    /// large (`>= 768`) for skewed text and filtered image data where 12-bit X2 wins.
+    short_mass: u16,
+    /// First index in `decode[0..2048]` whose code length `nb1` satisfies
+    /// `nb1 + min_nb <= 12` (all earlier entries can never form a 2-symbol X2 entry).
+    x2_pair_start: u16,
     /// The weight of a symbol is the number of occurences in a table.
     /// Stored inline (256 bytes) to eliminate heap allocation and per-block
     /// stack-to-Vec copies; `weights[..num_weights + 1]` includes the inferred
@@ -117,6 +137,10 @@ impl HuffmanTable {
     pub fn new() -> HuffmanTable {
         HuffmanTable {
             decode: Vec::new(),
+            decode_x2: Vec::new(),
+            x2_valid: false,
+            short_mass: 0,
+            x2_pair_start: 0,
             weights: [0; 256],
             num_weights: 0,
             max_num_bits: 0,
@@ -133,12 +157,63 @@ impl HuffmanTable {
             .expect("decode table must be TABLE_SIZE entries")
     }
 
+    /// Whether 12-bit X2 decoding is profitable for a 4-stream block of `regen_size` literals.
+    ///
+    /// Triggered only for high-skew (`>= 62.5%` probability mass in `<= 6`-bit codes)
+    /// literal-heavy blocks (`>= 40 KiB` fresh, or `>= 16 KiB` when reusing a warm
+    /// X2 table on `Treeless` blocks) so the 16 KiB X2 table never evicts L1d
+    /// sequence tables on match-heavy blocks.
+    #[inline(always)]
+    pub(crate) fn should_use_x2(&self, regen_size: usize) -> bool {
+        if self.short_mass < 1280 {
+            return false;
+        }
+        if self.x2_valid {
+            regen_size >= 16_384
+        } else {
+            regen_size >= 40_960
+        }
+    }
+
+    /// Lazily build (if stale) and return both the 11-bit X1 table (for tail drain)
+    /// and the 4096-entry 12-bit X2 table.
+    #[inline]
+    pub(crate) fn table_entries_x2(&mut self) -> (&[u16; TABLE_SIZE], &[u32; X2_TABLE_SIZE]) {
+        if !self.x2_valid {
+            if self.decode_x2.len() < X2_TABLE_SIZE {
+                self.decode_x2.resize(X2_TABLE_SIZE, 0);
+            }
+            let x1: &[u16; TABLE_SIZE] = self
+                .decode
+                .as_slice()
+                .try_into()
+                .expect("decode table must be TABLE_SIZE entries");
+            let x2: &mut [u32; X2_TABLE_SIZE] = (&mut self.decode_x2[..X2_TABLE_SIZE])
+                .try_into()
+                .expect("x2 decode table must be X2_TABLE_SIZE entries");
+            build_x2_from_x1(x1, x2, self.x2_pair_start as usize);
+            self.x2_valid = true;
+        }
+        let x1: &[u16; TABLE_SIZE] = self
+            .decode
+            .as_slice()
+            .try_into()
+            .expect("decode table must be TABLE_SIZE entries");
+        let x2: &[u32; X2_TABLE_SIZE] = self.decode_x2[..X2_TABLE_SIZE]
+            .try_into()
+            .expect("x2 decode table must be X2_TABLE_SIZE entries");
+        (x1, x2)
+    }
+
     /// Completely empty the table then repopulate as a replica
     /// of `other`.
     pub fn reinit_from(&mut self, other: &Self) {
         self.reset();
         self.decode.clear();
         self.decode.extend_from_slice(&other.decode);
+        self.x2_valid = false;
+        self.short_mass = other.short_mass;
+        self.x2_pair_start = other.x2_pair_start;
         self.weights = other.weights;
         self.num_weights = other.num_weights;
         self.max_num_bits = other.max_num_bits;
@@ -161,6 +236,9 @@ impl HuffmanTable {
     pub fn reset(&mut self) {
         self.num_weights = 0;
         self.max_num_bits = 0;
+        self.x2_valid = false;
+        self.short_mass = 0;
+        self.x2_pair_start = 0;
     }
 
     /// Read from `source` and decode the input, populating the huffman decoding table.
@@ -190,16 +268,68 @@ impl HuffmanTable {
             .try_into()
             .expect("decode table must be TABLE_SIZE entries");
 
-        let (bytes_used, num_weights, max_bits) = build_huffman_decoder_fused(
-            source,
-            &mut self.weights,
-            decode,
-            weight_fse,
-            sorted_syms,
-        )?;
+        let (bytes_used, num_weights, max_bits, short_mass, pair_start) =
+            build_huffman_decoder_fused(
+                source,
+                &mut self.weights,
+                decode,
+                weight_fse,
+                sorted_syms,
+            )?;
         self.num_weights = num_weights;
         self.max_num_bits = max_bits;
+        self.short_mass = short_mass;
+        self.x2_pair_start = pair_start;
+        self.x2_valid = false;
         Ok(bytes_used)
+    }
+}
+
+/// Fast branchless 4096-entry 12-bit X2 table builder derived from the L1-hot
+/// 2048-entry 11-bit X1 table:
+/// - Entries `0..pair_start` (`nb1 + min_nb > 12`) cannot pair and widen contiguously.
+/// - Entries `pair_start..2048` process `(2*j, 2*j + 1)` together from one `x1[j]` load,
+///   halving loads/shifts and exposing 2x ILP on the second-symbol lookups.
+#[cfg_attr(
+    all(feature = "simd", target_arch = "x86_64"),
+    archmage::autoversion(v3)
+)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
+fn build_x2_from_x1(x1: &[u16; TABLE_SIZE], x2: &mut [u32; X2_TABLE_SIZE], pair_start: usize) {
+    let _ = X2_TABLE_MASK;
+    let ps = pair_start.min(TABLE_SIZE);
+    let (x2_pairs, _) = x2.as_chunks_mut::<2>();
+    for (pair, &e1) in x2_pairs[..ps].iter_mut().zip(&x1[..ps]) {
+        let v = (e1 as u32) | (1u32 << 24);
+        pair[0] = v;
+        pair[1] = v;
+    }
+    for j in ps..TABLE_SIZE {
+        let e1 = x1[j];
+        let nb1 = (e1 as u8) as u32;
+        let base1 = (e1 as u32) | (1u32 << 24);
+        let hi1 = (e1 as u32) & 0xFF00;
+        let i2_a = (j << nb1) & TABLE_MASK;
+        let i2_b = (i2_a + (1usize << (nb1 - 1))) & TABLE_MASK;
+
+        let e2_a = x1[i2_a];
+        let sum_a = nb1 + (e2_a as u8) as u32;
+        let v_a = if sum_a <= X2_TABLE_BITS as u32 {
+            sum_a | hi1 | (((e2_a as u32) & 0xFF00) << 8) | (2u32 << 24)
+        } else {
+            base1
+        };
+
+        let e2_b = x1[i2_b];
+        let sum_b = nb1 + (e2_b as u8) as u32;
+        let v_b = if sum_b <= X2_TABLE_BITS as u32 {
+            sum_b | hi1 | (((e2_b as u32) & 0xFF00) << 8) | (2u32 << 24)
+        } else {
+            base1
+        };
+
+        x2_pairs[j][0] = v_a;
+        x2_pairs[j][1] = v_b;
     }
 }
 
@@ -217,7 +347,7 @@ fn build_huffman_decoder_fused(
     decode: &mut [u16; TABLE_SIZE],
     weight_fse: &mut [u32; 64],
     sorted_syms: &mut [u8; 256],
-) -> Result<(u32, u16, u8), HuffmanTableError> {
+) -> Result<(u32, u16, u8, u16, u16), HuffmanTableError> {
     use HuffmanTableError as err;
 
     if source.is_empty() {
@@ -291,8 +421,15 @@ fn build_huffman_decoder_fused(
         }
     }
 
-    let max_bits = build_x1_from_weights(weights, num_weights, decode, sorted_syms)?;
-    Ok((bits_read.div_ceil(8) as u32, num_weights as u16, max_bits))
+    let (max_bits, short_mass, pair_start) =
+        build_x1_from_weights(weights, num_weights, decode, sorted_syms)?;
+    Ok((
+        bits_read.div_ceil(8) as u32,
+        num_weights as u16,
+        max_bits,
+        short_mass,
+        pair_start,
+    ))
 }
 
 /// Read `n` bits (`0..=6`) from MSB of left-aligned `u64` (branchless).
@@ -504,7 +641,7 @@ fn build_x1_from_weights(
     num_weights: usize,
     decode: &mut [u16; TABLE_SIZE],
     sorted_syms: &mut [u8; 256],
-) -> Result<u8, HuffmanTableError> {
+) -> Result<(u8, u16, u16), HuffmanTableError> {
     use HuffmanTableError as err;
 
     if num_weights >= 256 {
@@ -590,7 +727,19 @@ fn build_x1_from_weights(
     }
 
     // 4. Fill `decode[0..2048]` strictly sequentially with power-of-2 specialized stores.
+    let mut max_w = 1usize;
+    for w in (1..=max_bits as usize).rev() {
+        if weight_ranks[w & 15] != 0 {
+            max_w = w;
+            break;
+        }
+    }
+    let min_nb = (max_bits as usize) + 1 - max_w;
+    let max_pair_nb = (X2_TABLE_BITS as usize).saturating_sub(min_nb);
+
     let mut pos = 0usize;
+    let mut long_end = 0usize;
+    let mut pair_start = 0usize;
     for w in 1..=max_bits as usize {
         let count = weight_ranks[w & 15] as usize;
         if count == 0 {
@@ -642,9 +791,16 @@ fn build_x1_from_weights(
                 }
             }
         }
+        if b > 6 {
+            long_end = pos;
+        }
+        if b > max_pair_nb {
+            pair_start = pos;
+        }
     }
 
-    Ok(max_bits)
+    let short_mass = TABLE_SIZE.saturating_sub(long_end) as u16;
+    Ok((max_bits, short_mass, pair_start as u16))
 }
 
 impl Default for HuffmanTable {

@@ -1,6 +1,5 @@
 //! Utilities and representations for the first half of a block, the literals section.
 //! It contains data that is then copied from by the sequences section.
-use crate::bit_io::BitReader;
 use crate::decoding::errors::LiteralsSectionParseError;
 
 /// A compressed block consists of two sections, a literals section, and a sequences section.
@@ -62,175 +61,113 @@ impl LiteralsSection {
         }
     }
 
-    /// Given the first byte of a header, determine the size of the whole header, from 1 to 5 bytes.
-    pub fn header_bytes_needed(&self, first_byte: u8) -> Result<u8, LiteralsSectionParseError> {
-        let ls_type: LiteralsSectionType = Self::section_type(first_byte)?;
-        let size_format = (first_byte >> 2) & 0x3;
-        match ls_type {
-            LiteralsSectionType::RLE | LiteralsSectionType::Raw => {
-                match size_format {
-                    0 | 2 => {
-                        // size_format actually only uses one bit
-                        // regenerated_size uses 5 bits
-                        Ok(1)
-                    }
-                    1 => {
-                        // size_format uses 2 bit
-                        // regenerated_size uses 12 bits
-                        Ok(2)
-                    }
-                    3 => {
-                        // size_format uses 2 bit
-                        // regenerated_size uses 20 bits
-                        Ok(3)
-                    }
-                    _ => panic!(
-                        "This is a bug in the program. There should only be values between 0..3"
-                    ),
-                }
-            }
-            LiteralsSectionType::Compressed | LiteralsSectionType::Treeless => {
-                match size_format {
-                    0 | 1 => {
-                        // Only differ in num_streams
-                        // both regenerated and compressed sizes use 10 bit
-                        Ok(3)
-                    }
-                    2 => {
-                        // both regenerated and compressed sizes use 14 bit
-                        Ok(4)
-                    }
-                    3 => {
-                        // both regenerated and compressed sizes use 18 bit
-                        Ok(5)
-                    }
-
-                    _ => panic!(
-                        "This is a bug in the program. There should only be values between 0..3"
-                    ),
-                }
-            }
-        }
-    }
-
     /// Parse the header into `self`, and returns the number of bytes read.
+    #[inline]
     pub fn parse_from_header(&mut self, raw: &[u8]) -> Result<u8, LiteralsSectionParseError> {
-        let mut br: BitReader<'_> = BitReader::new(raw);
-        let block_type = br.get_bits(2)? as u8;
-        self.ls_type = Self::section_type(block_type)?;
-        let size_format = br.get_bits(2)? as u8;
-
-        let byte_needed = self.header_bytes_needed(raw[0])?;
-        if raw.len() < byte_needed as usize {
-            return Err(LiteralsSectionParseError::NotEnoughBytes {
-                have: raw.len(),
-                need: byte_needed,
-            });
-        }
+        let Some(&b0) = raw.first() else {
+            return Err(LiteralsSectionParseError::GetBitsError(
+                crate::bit_io::GetBitsError::NotEnoughRemainingBits {
+                    requested: 2,
+                    remaining: 0,
+                },
+            ));
+        };
+        let ls_type = match b0 & 0x3 {
+            0 => LiteralsSectionType::Raw,
+            1 => LiteralsSectionType::RLE,
+            2 => LiteralsSectionType::Compressed,
+            _ => LiteralsSectionType::Treeless,
+        };
+        self.ls_type = ls_type;
+        let size_format = (b0 >> 2) & 0x3;
 
         match self.ls_type {
             LiteralsSectionType::RLE | LiteralsSectionType::Raw => {
                 self.compressed_size = None;
                 match size_format {
                     0 | 2 => {
-                        // size_format actually only uses one bit
-                        // regenerated_size uses 5 bits
-                        self.regenerated_size = u32::from(raw[0]) >> 3;
+                        self.regenerated_size = u32::from(b0) >> 3;
                         Ok(1)
                     }
                     1 => {
-                        // size_format uses 2 bit
-                        // regenerated_size uses 12 bits
-                        self.regenerated_size = (u32::from(raw[0]) >> 4) + (u32::from(raw[1]) << 4);
+                        if raw.len() < 2 {
+                            return Err(LiteralsSectionParseError::NotEnoughBytes {
+                                have: raw.len(),
+                                need: 2,
+                            });
+                        }
+                        self.regenerated_size = (u32::from(b0) >> 4) | (u32::from(raw[1]) << 4);
                         Ok(2)
                     }
-                    3 => {
-                        // size_format uses 2 bit
-                        // regenerated_size uses 20 bits
-                        self.regenerated_size = (u32::from(raw[0]) >> 4)
-                            + (u32::from(raw[1]) << 4)
-                            + (u32::from(raw[2]) << 12);
+                    _ => {
+                        if raw.len() < 3 {
+                            return Err(LiteralsSectionParseError::NotEnoughBytes {
+                                have: raw.len(),
+                                need: 3,
+                            });
+                        }
+                        self.regenerated_size = (u32::from(b0) >> 4)
+                            | (u32::from(raw[1]) << 4)
+                            | (u32::from(raw[2]) << 12);
                         Ok(3)
                     }
-                    _ => panic!(
-                        "This is a bug in the program. There should only be values between 0..3"
-                    ),
                 }
             }
             LiteralsSectionType::Compressed | LiteralsSectionType::Treeless => {
-                match size_format {
-                    0 => {
-                        self.num_streams = Some(1);
-                    }
-                    1..=3 => {
-                        self.num_streams = Some(4);
-                    }
-                    _ => panic!(
-                        "This is a bug in the program. There should only be values between 0..3"
-                    ),
-                };
+                self.num_streams = Some(if size_format == 0 { 1 } else { 4 });
 
                 match size_format {
                     0 | 1 => {
-                        // Differ in num_streams see above
-                        // both regenerated and compressed sizes use 10 bit
-
-                        // 4 from the first, six from the second byte
+                        if raw.len() < 3 {
+                            return Err(LiteralsSectionParseError::NotEnoughBytes {
+                                have: raw.len(),
+                                need: 3,
+                            });
+                        }
+                        let b1 = raw[1];
+                        let b2 = raw[2];
                         self.regenerated_size =
-                            (u32::from(raw[0]) >> 4) + ((u32::from(raw[1]) & 0x3f) << 4);
-
-                        // 2 from the second, full last byte
-                        self.compressed_size =
-                            Some(u32::from(raw[1] >> 6) + (u32::from(raw[2]) << 2));
+                            (u32::from(b0) >> 4) | ((u32::from(b1) & 0x3f) << 4);
+                        self.compressed_size = Some(u32::from(b1 >> 6) | (u32::from(b2) << 2));
                         Ok(3)
                     }
                     2 => {
-                        // both regenerated and compressed sizes use 14 bit
-
-                        // 4 from first, full second, 2 from the third byte
-                        self.regenerated_size = (u32::from(raw[0]) >> 4)
-                            + (u32::from(raw[1]) << 4)
-                            + ((u32::from(raw[2]) & 0x3) << 12);
-
-                        // 6 from the third, full last byte
-                        self.compressed_size =
-                            Some((u32::from(raw[2]) >> 2) + (u32::from(raw[3]) << 6));
+                        if raw.len() < 4 {
+                            return Err(LiteralsSectionParseError::NotEnoughBytes {
+                                have: raw.len(),
+                                need: 4,
+                            });
+                        }
+                        let b1 = raw[1];
+                        let b2 = raw[2];
+                        let b3 = raw[3];
+                        self.regenerated_size = (u32::from(b0) >> 4)
+                            | (u32::from(b1) << 4)
+                            | ((u32::from(b2) & 0x3) << 12);
+                        self.compressed_size = Some((u32::from(b2) >> 2) | (u32::from(b3) << 6));
                         Ok(4)
                     }
-                    3 => {
-                        // both regenerated and compressed sizes use 18 bit
-
-                        // 4 from first, full second, six from third byte
-                        self.regenerated_size = (u32::from(raw[0]) >> 4)
-                            + (u32::from(raw[1]) << 4)
-                            + ((u32::from(raw[2]) & 0x3F) << 12);
-
-                        // 2 from third, full fourth, full fifth byte
+                    _ => {
+                        if raw.len() < 5 {
+                            return Err(LiteralsSectionParseError::NotEnoughBytes {
+                                have: raw.len(),
+                                need: 5,
+                            });
+                        }
+                        let b1 = raw[1];
+                        let b2 = raw[2];
+                        let b3 = raw[3];
+                        let b4 = raw[4];
+                        self.regenerated_size = (u32::from(b0) >> 4)
+                            | (u32::from(b1) << 4)
+                            | ((u32::from(b2) & 0x3F) << 12);
                         self.compressed_size = Some(
-                            (u32::from(raw[2]) >> 6)
-                                + (u32::from(raw[3]) << 2)
-                                + (u32::from(raw[4]) << 10),
+                            (u32::from(b2) >> 6) | (u32::from(b3) << 2) | (u32::from(b4) << 10),
                         );
                         Ok(5)
                     }
-
-                    _ => panic!(
-                        "This is a bug in the program. There should only be values between 0..3"
-                    ),
                 }
             }
-        }
-    }
-
-    /// Given the first two bits of a header, determine the type of a header.
-    fn section_type(raw: u8) -> Result<LiteralsSectionType, LiteralsSectionParseError> {
-        let t = raw & 0x3;
-        match t {
-            0 => Ok(LiteralsSectionType::Raw),
-            1 => Ok(LiteralsSectionType::RLE),
-            2 => Ok(LiteralsSectionType::Compressed),
-            3 => Ok(LiteralsSectionType::Treeless),
-            other => Err(LiteralsSectionParseError::IllegalLiteralSectionType { got: other }),
         }
     }
 }

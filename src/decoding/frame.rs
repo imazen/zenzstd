@@ -84,6 +84,164 @@ pub fn read_frame_header(mut r: impl Read) -> Result<(FrameHeader, u8), ReadFram
     Ok((frame_header, bytes_read as u8))
 }
 
+/// Zero-copy slice parser for a Zstandard frame header, advancing `*src` past the
+/// parsed header (or past the 8-byte skippable-frame header on `SkipFrame`).
+#[inline]
+pub(crate) fn read_frame_header_slice(
+    src: &mut &[u8],
+) -> Result<(FrameHeader, u8), ReadFrameHeaderError> {
+    use ReadFrameHeaderError as err;
+    let data = *src;
+    if data.len() < 4 {
+        return Err(err::MagicNumberReadError(crate::io::Error::from(
+            crate::io::ErrorKind::UnexpectedEof,
+        )));
+    }
+    let magic_num = u32::from_le_bytes(data[..4].try_into().unwrap());
+    if (0x184D2A50..=0x184D2A5F).contains(&magic_num) {
+        if data.len() < 8 {
+            return Err(err::FrameDescriptorReadError(crate::io::Error::from(
+                crate::io::ErrorKind::UnexpectedEof,
+            )));
+        }
+        let skip_size = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        *src = &data[8..];
+        return Err(ReadFrameHeaderError::SkipFrame {
+            magic_number: magic_num,
+            length: skip_size,
+        });
+    }
+    if magic_num != MAGIC_NUM {
+        *src = &data[4..];
+        return Err(ReadFrameHeaderError::BadMagicNumber(magic_num));
+    }
+    if data.len() < 5 {
+        *src = &data[4..];
+        return Err(err::FrameDescriptorReadError(crate::io::Error::from(
+            crate::io::ErrorKind::UnexpectedEof,
+        )));
+    }
+
+    let desc = FrameDescriptor(data[4]);
+    let mut pos = 5usize;
+
+    let window_descriptor = if !desc.single_segment_flag() {
+        if pos >= data.len() {
+            *src = &data[pos..];
+            return Err(err::WindowDescriptorReadError(crate::io::Error::from(
+                crate::io::ErrorKind::UnexpectedEof,
+            )));
+        }
+        let w = data[pos];
+        pos += 1;
+        w
+    } else {
+        0
+    };
+
+    let dict_id = match desc.dict_id_flag() {
+        0 => None,
+        1 => {
+            if pos + 1 > data.len() {
+                *src = &data[pos..];
+                return Err(err::DictionaryIdReadError(crate::io::Error::from(
+                    crate::io::ErrorKind::UnexpectedEof,
+                )));
+            }
+            let v = u32::from(data[pos]);
+            pos += 1;
+            (v != 0).then_some(v)
+        }
+        2 => {
+            if pos + 2 > data.len() {
+                *src = &data[pos..];
+                return Err(err::DictionaryIdReadError(crate::io::Error::from(
+                    crate::io::ErrorKind::UnexpectedEof,
+                )));
+            }
+            let v = u32::from(u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()));
+            pos += 2;
+            (v != 0).then_some(v)
+        }
+        _ => {
+            if pos + 4 > data.len() {
+                *src = &data[pos..];
+                return Err(err::DictionaryIdReadError(crate::io::Error::from(
+                    crate::io::ErrorKind::UnexpectedEof,
+                )));
+            }
+            let v = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            (v != 0).then_some(v)
+        }
+    };
+
+    let fcs_len = match desc.frame_content_size_flag() {
+        0 => usize::from(desc.single_segment_flag()),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let frame_content_size = match fcs_len {
+        0 => 0,
+        1 => {
+            if pos + 1 > data.len() {
+                *src = &data[pos..];
+                return Err(err::FrameContentSizeReadError(crate::io::Error::from(
+                    crate::io::ErrorKind::UnexpectedEof,
+                )));
+            }
+            let v = u64::from(data[pos]);
+            pos += 1;
+            v
+        }
+        2 => {
+            if pos + 2 > data.len() {
+                *src = &data[pos..];
+                return Err(err::FrameContentSizeReadError(crate::io::Error::from(
+                    crate::io::ErrorKind::UnexpectedEof,
+                )));
+            }
+            let v = u64::from(u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap())) + 256;
+            pos += 2;
+            v
+        }
+        4 => {
+            if pos + 4 > data.len() {
+                *src = &data[pos..];
+                return Err(err::FrameContentSizeReadError(crate::io::Error::from(
+                    crate::io::ErrorKind::UnexpectedEof,
+                )));
+            }
+            let v = u64::from(u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()));
+            pos += 4;
+            v
+        }
+        _ => {
+            if pos + 8 > data.len() {
+                *src = &data[pos..];
+                return Err(err::FrameContentSizeReadError(crate::io::Error::from(
+                    crate::io::ErrorKind::UnexpectedEof,
+                )));
+            }
+            let v = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            v
+        }
+    };
+
+    *src = &data[pos..];
+    Ok((
+        FrameHeader {
+            descriptor: desc,
+            dict_id,
+            frame_content_size,
+            window_descriptor,
+        },
+        pos as u8,
+    ))
+}
+
 /// A frame header has a variable size, with a minimum of 2 bytes, and a maximum of 14 bytes.
 pub struct FrameHeader {
     pub descriptor: FrameDescriptor,

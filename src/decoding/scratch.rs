@@ -50,6 +50,7 @@ pub(crate) struct PackedSeqTables {
     pub ml: [u64; 512],
     pub of: [u64; 256],
     pub tmp_sym_buf: [u8; 512],
+    pub tmp_flat_buf: [u8; 520],
     pub tmp_sym_next: [u16; 64],
 }
 
@@ -64,6 +65,7 @@ impl PackedSeqTables {
             ml: [zero; 512],
             of: [zero_of; 256],
             tmp_sym_buf: [0; 512],
+            tmp_flat_buf: [0; 520],
             tmp_sym_next: [0; 64],
         })
     }
@@ -126,6 +128,9 @@ impl DecoderScratch {
         self.fse.packed_ll_ready = false;
         self.fse.packed_ml_ready = false;
         self.fse.packed_of_ready = false;
+        self.fse.ll_is_predefined = false;
+        self.fse.ml_is_predefined = false;
+        self.fse.of_is_predefined = false;
 
         self.huf.table.reset();
     }
@@ -150,6 +155,9 @@ impl DecoderScratch {
         self.fse.packed_ll_ready = false;
         self.fse.packed_ml_ready = false;
         self.fse.packed_of_ready = false;
+        self.fse.ll_is_predefined = false;
+        self.fse.ml_is_predefined = false;
+        self.fse.of_is_predefined = false;
 
         self.huf.table.reset();
     }
@@ -393,6 +401,7 @@ impl FSEScratch {
                 &mut dst.ll,
                 sym_base,
                 &mut dst.tmp_sym_buf,
+                &mut dst.tmp_flat_buf,
                 &mut dst.tmp_sym_next,
             )?,
             None => self.literal_lengths.build_packed_decoder_scalar(
@@ -401,6 +410,7 @@ impl FSEScratch {
                 &mut dst.ll,
                 sym_base,
                 &mut dst.tmp_sym_buf,
+                &mut dst.tmp_flat_buf,
                 &mut dst.tmp_sym_next,
             )?,
         };
@@ -411,6 +421,7 @@ impl FSEScratch {
             &mut dst.ll,
             sym_base,
             &mut dst.tmp_sym_buf,
+            &mut dst.tmp_flat_buf,
             &mut dst.tmp_sym_next,
         )?;
         #[cfg(feature = "fuzz_exports")]
@@ -443,6 +454,7 @@ impl FSEScratch {
                 &mut dst.ml,
                 sym_base,
                 &mut dst.tmp_sym_buf,
+                &mut dst.tmp_flat_buf,
                 &mut dst.tmp_sym_next,
             )?,
             None => self.match_lengths.build_packed_decoder_scalar(
@@ -451,6 +463,7 @@ impl FSEScratch {
                 &mut dst.ml,
                 sym_base,
                 &mut dst.tmp_sym_buf,
+                &mut dst.tmp_flat_buf,
                 &mut dst.tmp_sym_next,
             )?,
         };
@@ -461,6 +474,7 @@ impl FSEScratch {
             &mut dst.ml,
             sym_base,
             &mut dst.tmp_sym_buf,
+            &mut dst.tmp_flat_buf,
             &mut dst.tmp_sym_next,
         )?;
         // Every symbol in 0..=MAX_MATCH_LENGTH_CODE has base_value >= 3 in ML_CODE_TABLE.
@@ -494,6 +508,7 @@ impl FSEScratch {
                 &mut dst.of,
                 sym_base,
                 &mut dst.tmp_sym_buf,
+                &mut dst.tmp_flat_buf,
                 &mut dst.tmp_sym_next,
             )?,
             None => self.offsets.build_packed_decoder_scalar(
@@ -502,6 +517,7 @@ impl FSEScratch {
                 &mut dst.of,
                 sym_base,
                 &mut dst.tmp_sym_buf,
+                &mut dst.tmp_flat_buf,
                 &mut dst.tmp_sym_next,
             )?,
         };
@@ -512,6 +528,7 @@ impl FSEScratch {
             &mut dst.of,
             sym_base,
             &mut dst.tmp_sym_buf,
+            &mut dst.tmp_flat_buf,
             &mut dst.tmp_sym_next,
         )?;
         // `offsets.max_symbol == MAX_OFFSET_CODE`, validated by `read_probabilities`.
@@ -722,6 +739,7 @@ impl FSEScratch {
         probs: &[i32],
     ) -> Result<(), crate::decoding::errors::FSETableError> {
         self.packed_ll_ready = false;
+        self.ll_is_predefined = false;
         if let Some(ref cache) = self.predefined_ll {
             self.literal_lengths
                 .restore_from_prebuilt(cache.accuracy_log, &cache.decode);
@@ -746,7 +764,9 @@ impl FSEScratch {
         probs: &[i32],
         code_table: &[(u32, u8)],
     ) -> Result<(), crate::decoding::errors::FSETableError> {
-        if self.ll_is_predefined && self.packed_ll_ready {
+        if self.ll_is_predefined {
+            self.literal_lengths.accuracy_log = acc_log;
+            self.packed_ll_ready = true;
             return Ok(());
         }
         if let Some(ref cache) = self.predefined_ll {
@@ -792,6 +812,7 @@ impl FSEScratch {
         probs: &[i32],
     ) -> Result<(), crate::decoding::errors::FSETableError> {
         self.packed_ml_ready = false;
+        self.ml_is_predefined = false;
         if let Some(ref cache) = self.predefined_ml {
             self.match_lengths
                 .restore_from_prebuilt(cache.accuracy_log, &cache.decode);
@@ -816,7 +837,10 @@ impl FSEScratch {
         probs: &[i32],
         code_table: &[(u32, u8)],
     ) -> Result<(), crate::decoding::errors::FSETableError> {
-        if self.ml_is_predefined && self.packed_ml_ready {
+        if self.ml_is_predefined {
+            self.match_lengths.accuracy_log = acc_log;
+            self.ml_all_nonzero = true;
+            self.packed_ml_ready = true;
             return Ok(());
         }
         if let Some(ref cache) = self.predefined_ml {
@@ -863,6 +887,7 @@ impl FSEScratch {
         probs: &[i32],
     ) -> Result<(), crate::decoding::errors::FSETableError> {
         self.packed_of_ready = false;
+        self.of_is_predefined = false;
         if let Some(ref cache) = self.predefined_of {
             self.offsets
                 .restore_from_prebuilt(cache.accuracy_log, &cache.decode);
@@ -885,7 +910,10 @@ impl FSEScratch {
         acc_log: u8,
         probs: &[i32],
     ) -> Result<(), crate::decoding::errors::FSETableError> {
-        if self.of_is_predefined && self.packed_of_ready {
+        if self.of_is_predefined {
+            self.offsets.accuracy_log = acc_log;
+            self.of_all_valid = true;
+            self.packed_of_ready = true;
             return Ok(());
         }
         if let Some(ref cache) = self.predefined_of {

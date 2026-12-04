@@ -1,10 +1,12 @@
 /// Wraps a slice and enables reading arbitrary amounts of bits
 /// from that slice.
+#[cfg(test)]
 pub struct BitReader<'s> {
     idx: usize, //index counts bits already read
     source: &'s [u8],
 }
 
+#[cfg(test)]
 impl<'s> BitReader<'s> {
     pub fn new(source: &'s [u8]) -> BitReader<'s> {
         BitReader { idx: 0, source }
@@ -96,6 +98,7 @@ impl<'s> BitReader<'s> {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum GetBitsError {
+    #[allow(dead_code)]
     TooManyBits {
         num_requested_bits: usize,
         limit: u8,

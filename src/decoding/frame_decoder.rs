@@ -133,6 +133,22 @@ fn read_header_within_window_limit(
     Ok((frame_header, header_size, window_size))
 }
 
+#[inline]
+fn read_header_within_window_limit_slice(
+    src: &mut &[u8],
+) -> Result<(frame::FrameHeader, u8, u64), FrameDecoderError> {
+    let (frame_header, header_size) = frame::read_frame_header_slice(src)?;
+    let window_size = frame_header.window_size()?;
+
+    if window_size > MAXIMUM_ALLOWED_WINDOW_SIZE {
+        return Err(FrameDecoderError::WindowSizeTooBig {
+            requested: window_size,
+        });
+    }
+
+    Ok((frame_header, header_size, window_size))
+}
+
 impl FrameDecoderState {
     pub fn new_for_direct(
         frame_header: frame::FrameHeader,
@@ -742,7 +758,7 @@ impl FrameDecoder {
         while !input.is_empty() {
             check_stop(stop)?;
             let (frame_header, header_size, window_size) =
-                match read_header_within_window_limit(&mut input) {
+                match read_header_within_window_limit_slice(&mut input) {
                     Ok(v) => v,
                     Err(FrameDecoderError::ReadFrameHeaderError(
                         crate::decoding::errors::ReadFrameHeaderError::SkipFrame { length, .. },
@@ -755,9 +771,18 @@ impl FrameDecoder {
                     Err(e) => return Err(e),
                 };
 
+            let dict_opt = if let Some(dict_id) = frame_header.dictionary_id() {
+                Some(
+                    find_dict(dicts, dict_id)
+                        .ok_or(FrameDecoderError::DictNotProvided { dict_id })?,
+                )
+            } else {
+                None
+            };
+
             let res = Self::decode_parsed_frame_direct(
                 state_slot,
-                dicts,
+                dict_opt,
                 frame_header,
                 header_size,
                 window_size,
@@ -786,7 +811,7 @@ impl FrameDecoder {
     #[allow(clippy::too_many_arguments)]
     fn decode_parsed_frame_direct<'a>(
         state_slot: &mut Option<FrameDecoderState>,
-        dicts: &[(u32, Dictionary)],
+        dict_opt: Option<&Dictionary>,
         frame_header: frame::FrameHeader,
         header_size: u8,
         window_size: u64,
@@ -813,11 +838,6 @@ impl FrameDecoder {
 
         let last_checksum;
         let window_size_usize = window_size as usize;
-        let dict_opt: Option<&Dictionary> = if let Some(dict_id) = frame_header.dictionary_id() {
-            Some(find_dict(dicts, dict_id).ok_or(err::DictNotProvided { dict_id })?)
-        } else {
-            None
-        };
         let state = match state_slot {
             Some(s) => {
                 s.reset_for_direct_with_dict(
@@ -1207,7 +1227,7 @@ impl FrameDecoder {
             }
 
             let (frame_header, header_size, window_size) =
-                match read_header_within_window_limit(&mut input) {
+                match read_header_within_window_limit_slice(&mut input) {
                     Ok(v) => v,
                     Err(FrameDecoderError::ReadFrameHeaderError(
                         ReadFrameHeaderError::SkipFrame { length, .. },
@@ -1220,11 +1240,14 @@ impl FrameDecoder {
                     Err(e) => return Err(DecompressError::from_header_error(e)),
                 };
 
-            if let Some(dict_id) = frame_header.dictionary_id()
-                && find_dict(&self.dicts, dict_id).is_none()
-            {
-                return Err(DecompressError::DictNotProvided { dict_id });
-            }
+            let dict_opt = if let Some(dict_id) = frame_header.dictionary_id() {
+                Some(
+                    find_dict(&self.dicts, dict_id)
+                        .ok_or(DecompressError::DictNotProvided { dict_id })?,
+                )
+            } else {
+                None
+            };
 
             let declared_fcs = frame_header.declared_content_size();
             let cap_limit = max_output_size.map(|m| m.saturating_sub(total_written));
@@ -1254,7 +1277,7 @@ impl FrameDecoder {
 
             let res = match Self::decode_parsed_frame_direct(
                 &mut self.state,
-                &self.dicts,
+                dict_opt,
                 frame_header,
                 header_size,
                 window_size,
@@ -1359,9 +1382,8 @@ impl FrameDecoder {
                 s.check()?;
             }
 
-            let frame_start = input;
             let (frame_header, header_size, window_size) =
-                match read_header_within_window_limit(&mut input) {
+                match read_header_within_window_limit_slice(&mut input) {
                     Ok(v) => v,
                     Err(FrameDecoderError::ReadFrameHeaderError(
                         ReadFrameHeaderError::SkipFrame { length, .. },
@@ -1374,11 +1396,14 @@ impl FrameDecoder {
                     Err(e) => return Err(DecompressError::from_header_error(e)),
                 };
 
-            if let Some(dict_id) = frame_header.dictionary_id()
-                && find_dict(&self.dicts, dict_id).is_none()
-            {
-                return Err(DecompressError::DictNotProvided { dict_id });
-            }
+            let dict_opt = if let Some(dict_id) = frame_header.dictionary_id() {
+                Some(
+                    find_dict(&self.dicts, dict_id)
+                        .ok_or(DecompressError::DictNotProvided { dict_id })?,
+                )
+            } else {
+                None
+            };
 
             let emitted_so_far = out.len() - start_out_len;
             let remaining_cap = max_output_size.map(|m| m.saturating_sub(emitted_so_far));
@@ -1406,13 +1431,15 @@ impl FrameDecoder {
                 let frame_out_start = out.len();
                 out.resize(frame_out_start + fcs_usize, 0);
 
-                let res = match Self::decode_frames_direct(
+                let res = match Self::decode_parsed_frame_direct(
                     &mut self.state,
-                    &self.dicts,
-                    frame_start,
+                    dict_opt,
+                    frame_header,
+                    header_size,
+                    window_size,
+                    input,
                     &mut out[frame_out_start..],
                     live_stop,
-                    true,
                     verify_checksum,
                 ) {
                     Ok(res) => res,

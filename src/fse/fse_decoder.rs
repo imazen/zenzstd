@@ -195,9 +195,18 @@ impl FSETable {
         dst: &mut [u64],
         sym_base: &[u64; 64],
         sym_buf: &mut [u8; 512],
+        flat_buf: &mut [u8; 520],
         symbol_next: &mut [u16; 64],
     ) -> Result<usize, FSETableError> {
-        self.build_packed_decoder_scalar(source, max_log, dst, sym_base, sym_buf, symbol_next)
+        self.build_packed_decoder_scalar(
+            source,
+            max_log,
+            dst,
+            sym_base,
+            sym_buf,
+            flat_buf,
+            symbol_next,
+        )
     }
 
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
@@ -211,6 +220,7 @@ impl FSETable {
         dst: &mut [u64],
         sym_base: &[u64; 64],
         sym_buf: &mut [u8; 512],
+        flat_buf: &mut [u8; 520],
         symbol_next: &mut [u16; 64],
     ) -> Result<usize, FSETableError> {
         build_packed_decoder_table_v3(
@@ -221,6 +231,7 @@ impl FSETable {
             dst,
             sym_base,
             sym_buf,
+            flat_buf,
             symbol_next,
         )
     }
@@ -234,9 +245,19 @@ impl FSETable {
         dst: &mut [u64],
         sym_base: &[u64; 64],
         sym_buf: &mut [u8; 512],
+        flat_buf: &mut [u8; 520],
         symbol_next: &mut [u16; 64],
     ) -> Result<usize, FSETableError> {
-        build_packed_decoder_table_body(self, source, max_log, dst, sym_base, sym_buf, symbol_next)
+        build_packed_decoder_table_body(
+            self,
+            source,
+            max_log,
+            dst,
+            sym_base,
+            sym_buf,
+            flat_buf,
+            symbol_next,
+        )
     }
 
     /// Lazily materialize `self.decode` from `self.packed_probs` or
@@ -567,9 +588,19 @@ fn build_packed_decoder_table_v3(
     dst: &mut [u64],
     sym_base: &[u64; 64],
     sym_buf: &mut [u8; 512],
+    flat: &mut [u8; 520],
     symbol_next: &mut [u16; 64],
 ) -> Result<usize, FSETableError> {
-    build_packed_decoder_table_body(table, source, max_log, dst, sym_base, sym_buf, symbol_next)
+    build_packed_decoder_table_body(
+        table,
+        source,
+        max_log,
+        dst,
+        sym_base,
+        sym_buf,
+        flat,
+        symbol_next,
+    )
 }
 
 /// Fused single-dispatch probability parse + packed `u64` sequence FSE table build.
@@ -584,6 +615,7 @@ fn build_packed_decoder_table_body(
     dst: &mut [u64],
     sym_base: &[u64; 64],
     sym_buf: &mut [u8; 512],
+    flat: &mut [u8; 520],
     symbol_next: &mut [u16; 64],
 ) -> Result<usize, FSETableError> {
     table.accuracy_log = 0;
@@ -608,7 +640,6 @@ fn build_packed_decoder_table_body(
     //    and linearly splat positive-probability symbols into `flat[..negative_idx]`
     //    using 8-byte wild stores (1 store, zero inner loop for `prob <= 8`).
     //    Eliminates per-symbol nested loop branch mispredictions during spreading.
-    let mut flat = [0u8; 520];
     let mut cursor = 0usize;
     for (symbol, &prob) in probs.iter().enumerate() {
         if prob == -1 {
