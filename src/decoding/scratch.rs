@@ -88,9 +88,6 @@ pub struct DecoderScratch {
     pub literals_buffer: Vec<u8>,
     pub sequences: Vec<Sequence>,
     pub block_content_buffer: Vec<u8>,
-    /// `Dictionary::uid` whose entropy tables are currently loaded in `huf`/`fse`
-    /// (`0` when no dictionary tables are cached).
-    pub(crate) loaded_dict_uid: u64,
 }
 
 impl DecoderScratch {
@@ -104,12 +101,11 @@ impl DecoderScratch {
             block_content_buffer: Vec::new(),
             literals_buffer: Vec::new(),
             sequences: Vec::new(),
-            loaded_dict_uid: 0,
         }
     }
 
     pub fn reset(&mut self, window_size: usize) {
-        self.loaded_dict_uid = 0;
+        self.fse.loaded_dict_uid = 0;
         self.offset_hist = [1, 4, 8];
         self.literals_buffer.clear();
         self.sequences.clear();
@@ -139,7 +135,7 @@ impl DecoderScratch {
     /// in `FlatBuffer` (so a 128 MiB window header under a small `max_output_size`
     /// cap does not trigger a 128 MiB allocation).
     pub(crate) fn reset_lazy(&mut self, window_size: usize) {
-        self.loaded_dict_uid = 0;
+        self.fse.loaded_dict_uid = 0;
         self.offset_hist = [1, 4, 8];
         self.literals_buffer.clear();
         self.sequences.clear();
@@ -166,7 +162,7 @@ impl DecoderScratch {
     /// `window_size` bytes in `FlatBuffer` (since output goes straight to the
     /// caller's slice) and preserves warm `literals_buffer` / table allocations.
     pub(crate) fn reset_for_direct(&mut self, window_size: usize) {
-        self.loaded_dict_uid = 0;
+        self.fse.loaded_dict_uid = 0;
         self.offset_hist = [1, 4, 8];
         self.sequences.clear();
         self.buffer.reset_without_reserve(window_size);
@@ -189,7 +185,7 @@ impl DecoderScratch {
     }
 
     pub fn init_from_dict(&mut self, dict: &Dictionary) {
-        self.loaded_dict_uid = 0;
+        self.fse.loaded_dict_uid = 0;
         self.fse.reinit_from(&dict.fse);
         self.huf.table.reinit_from(&dict.huf.table);
         self.offset_hist = dict.offset_hist;
@@ -209,7 +205,7 @@ impl DecoderScratch {
         };
         self.offset_hist = dict.offset_hist;
         self.buffer.window_size = window_size;
-        if self.loaded_dict_uid == dict.fse.dict_uid {
+        if self.fse.loaded_dict_uid == dict.fse.dict_uid {
             if self.huf.dirty {
                 self.huf.table.reinit_from(&dict.huf.table);
                 self.huf.dirty = false;
@@ -217,7 +213,7 @@ impl DecoderScratch {
         } else {
             self.fse.reinit_from(&dict.fse);
             self.huf.table.reinit_from(&dict.huf.table);
-            self.loaded_dict_uid = dict.fse.dict_uid;
+            self.fse.loaded_dict_uid = dict.fse.dict_uid;
             self.huf.dirty = false;
             self.fse.ll_dirty = false;
             self.fse.ml_dirty = false;
@@ -279,6 +275,9 @@ pub struct FSEScratch {
     /// Monotonic identity token assigned on creation so `DecoderScratch` can
     /// detect when a dictionary's tables are already loaded without re-copying.
     pub(crate) dict_uid: u64,
+    /// `Dictionary::fse.dict_uid` whose entropy tables are currently loaded in
+    /// `DecoderScratch`'s `huf`/`fse` (`0` when no dictionary tables are cached).
+    pub(crate) loaded_dict_uid: u64,
     /// Per-table dirty flags tracking whether a block modified each table
     /// since the last dictionary load (reset lazily only if a subsequent
     /// block actually selects `ModeType::Repeat` on the first block of a frame).
@@ -345,6 +344,7 @@ impl FSEScratch {
             packed_ml_ready: false,
             packed_of_ready: false,
             dict_uid: next_fse_uid(),
+            loaded_dict_uid: 0,
             ll_dirty: true,
             ml_dirty: true,
             of_dirty: true,
