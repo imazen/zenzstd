@@ -987,9 +987,9 @@ pub fn encode_compressed_block<M: crate::encoding::Matcher>(
 /// Compressed block, keeping encoder/decoder repeat-table state in sync even
 /// across Raw fallbacks).
 ///
-/// When `fast_huff` is `true` (negative fast levels), reuses the previous
-/// block's Huffman table (Treeless) immediately if it achieves solid savings,
-/// avoiding per-block Huffman tree construction while keeping ratio parity.
+/// When `disable_huff` is `true` (negative fast levels, matching C libzstd's
+/// `--fast=N` literal mode), emits raw literals directly without running the
+/// 256-bin histogram or Huffman encoder.
 #[inline(never)]
 pub(crate) fn encode_compressed_block_checked(
     literals_vec: &[u8],
@@ -997,7 +997,7 @@ pub(crate) fn encode_compressed_block_checked(
     state: &mut EntropyScratch,
     output: &mut Vec<u8>,
     raw_limit: usize,
-    fast_huff: bool,
+    disable_huff: bool,
 ) -> bool {
     let payload_start = output.len();
     let mut scratch = core::mem::take(&mut state.block_scratch);
@@ -1006,13 +1006,17 @@ pub(crate) fn encode_compressed_block_checked(
     let mut writer = BitWriter::from(&mut *output);
 
     // Literals section:
+    // - Negative fast levels (`disable_huff`): raw literals (matching C `--fast`).
     // - < 128 B with an active previous/dictionary Huffman table: zero-histogram
     //   fast path checking RLE and 1-stream Treeless directly (avoids building and
     //   discarding a fresh Huffman tree on tiny dictionary literal runs).
     // - >= 32 B (or when fast Treeless didn't win on 32..128 B): full histogram +
     //   new-vs-Treeless Huffman selection.
     // - < 32 B without a previous table: RLE if uniform (>= 2 B), else raw.
-    let new_huff_table = if literals_vec.len() < 128
+    let new_huff_table = if disable_huff {
+        raw_literals(literals_vec, &mut writer);
+        None
+    } else if literals_vec.len() < 128
         && let Some(last) = state.last_huff_table.as_ref()
         && try_treeless_short_literals_with_scratch(
             literals_vec,
@@ -1020,7 +1024,8 @@ pub(crate) fn encode_compressed_block_checked(
             &mut writer,
             &mut scratch,
             literals_vec.len() < 32,
-        ) {
+        )
+    {
         None
     } else if literals_vec.len() >= 32 {
         compress_literals_with_scratch(
@@ -1028,7 +1033,6 @@ pub(crate) fn encode_compressed_block_checked(
             state.last_huff_table.as_ref(),
             &mut writer,
             &mut scratch,
-            fast_huff,
         )
     } else if literals_vec.len() >= 2 && literals_vec.iter().all(|&b| b == literals_vec[0]) {
         rle_literals(literals_vec[0], literals_vec.len(), &mut writer);
@@ -1136,7 +1140,7 @@ pub fn encode_compressed_block_standalone(
     // Literals section
     if literals_vec.len() >= 32 {
         if let Some(_table) =
-            compress_literals_with_scratch(literals_vec, None, &mut writer, &mut scratch, false)
+            compress_literals_with_scratch(literals_vec, None, &mut writer, &mut scratch)
         {
             // Don't save table — this is standalone
         }
@@ -1280,7 +1284,7 @@ fn compress_literals(
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) -> Option<huff0_encoder::HuffmanTable> {
     let mut scratch = Vec::new();
-    compress_literals_with_scratch(literals, last_table, writer, &mut scratch, false)
+    compress_literals_with_scratch(literals, last_table, writer, &mut scratch)
 }
 
 #[inline(never)]
@@ -1289,7 +1293,6 @@ fn compress_literals_with_scratch(
     last_table: Option<&huff0_encoder::HuffmanTable>,
     writer: &mut BitWriter<&mut Vec<u8>>,
     scratch: &mut Vec<u8>,
-    fast_huff: bool,
 ) -> Option<huff0_encoder::HuffmanTable> {
     if literals.is_empty() {
         raw_literals(literals, writer);
@@ -1322,25 +1325,14 @@ fn compress_literals_with_scratch(
     // Exact cost comparison for reusing the previous block's Huffman table (Treeless).
     let repeat_bits = last_table.and_then(|t| t.estimate_bits(&counts, max_sym));
 
-    // Fast path for negative fast levels: if the previous table already encodes
-    // literals with >= 12.5% savings, reuse it directly and skip tree construction.
-    let new_encoder_table: Option<huff0_encoder::HuffmanTable>;
-    let (use_new_table, best_est_bits) = if fast_huff
-        && repeat_bits.is_some_and(|rb| rb + overhead_bits + literals.len() < raw_budget_bits)
-    {
-        new_encoder_table = None;
-        (false, repeat_bits.unwrap())
-    } else {
-        let built = huff0_encoder::HuffmanTable::build_from_counts_u32(&counts[..=max_sym]);
-        let new_payload_bits = built.estimate_bits(&counts, max_sym).unwrap_or(usize::MAX);
-        let new_total_bits = new_payload_bits.saturating_add(built.estimated_header_bits());
-        let choice = match repeat_bits {
-            Some(rb) if rb <= new_total_bits => (false, rb),
-            _ => (true, new_total_bits),
-        };
-        new_encoder_table = Some(built);
-        choice
+    let built = huff0_encoder::HuffmanTable::build_from_counts_u32(&counts[..=max_sym]);
+    let new_payload_bits = built.estimate_bits(&counts, max_sym).unwrap_or(usize::MAX);
+    let new_total_bits = new_payload_bits.saturating_add(built.estimated_header_bits());
+    let (use_new_table, best_est_bits) = match repeat_bits {
+        Some(rb) if rb <= new_total_bits => (false, rb),
+        _ => (true, new_total_bits),
     };
+    let new_encoder_table = Some(built);
 
     // Fast bailout: if Huffman won't beat raw literals (accounting for 1-stream
     // vs 4-stream jump-table and header overhead), skip encoding!

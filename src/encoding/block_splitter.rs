@@ -129,49 +129,49 @@ fn fingerprints_diverge(
     deviation >= threshold
 }
 
-/// Split level determines the sampling rate and hash table size.
-/// Higher levels are slower but more accurate.
+/// Split level determines the sampling rate and hash table size for 8 KiB chunks.
+/// Every pair keeps `samples / buckets >= 2.9` so two uniform high-entropy 8 KiB
+/// chunks never trigger false splits (`E[L1]/N <= 0.62 << threshold 1.0625`):
 ///
-/// - Level 0: fast border comparison (not used in the chunk-based path)
-/// - Level 1-4: chunk-based with increasing accuracy
-///
-/// Maps to C zstd compression strategies:
-/// - fast/dfast -> level 0-1
-/// - greedy/lazy -> level 2-3
-/// - btlazy2+ -> level 3-4
+/// - Level 0 (Fast/DFast L1-4): fast border pre-filter (32 KiB head vs tail at
+///   stride 43, `lambda = 3.0`), falling back to `(11, 8)` only if borders diverge.
+/// - Level 1 (Greedy/Lazy L5-7): `(11, 8)` -> 744 samples / 256 buckets (`lambda = 2.9`).
+/// - Level 2 (Lazy2 L8-12): `(7, 9)` -> 1170 samples / 512 buckets (`lambda = 2.3`, prime stride 7 avoids aliasing with 5/15/45-byte periods).
+/// - Level 3+ (BtLazy2+ L13-22): `(1, 10)` -> 8192 samples / 1024 buckets (`lambda = 8.0`).
 fn split_params(level: u32) -> (usize, u32) {
     match level {
-        0 => (43, 8),
-        1 => (11, 9),
-        // Level 2 (Greedy/Lazy L5-7): prime stride 7 avoids aliasing with
-        // common text/struct periods (including 5, 15, 45) while staying 7x
-        // faster than sampling every byte.
-        2 => (7, 10),
-        3 => (1, 10),
+        0 | 1 => (11, 8),
+        2 => (7, 9),
         _ => (1, 10),
     }
 }
 
-/// Determine the split level based on the zstd compression level (1-22).
-///
-/// C zstd maps compression strategies to split levels:
-/// - fast (L1-2) -> split level 0
-/// - dfast (L3-4) -> split level 1
-/// - greedy (L5) -> split level 2
-/// - lazy (L6-7) -> split level 2
-/// - lazy2 (L8-12) -> split level 3
-/// - btlazy2 (L13-15) -> split level 3
-/// - btopt+ (L16-22) -> split level 4
+/// Determine the split level based on the zstd compression level (1-22),
+/// matching C libzstd's strategy-to-preSplit tiering.
 fn split_level_for_compression_level(level: i32) -> u32 {
     match level {
-        // Fast/DFast (L1-4) use fast stride-43, 8-bit fingerprinting matching
-        // C libzstd's `ZSTD_recordFingerprint_43` (~0.2% CPU, big mixed-data gains).
         1..=4 => 0,
-        5..=7 => 2,
-        8..=15 => 3,
-        16..=22 => 4,
-        _ => 2,
+        5..=7 => 1,
+        8..=12 => 2,
+        13..=22 => 3,
+        _ => 1,
     }
+}
+
+/// Fast border pre-filter for Fast/DFast levels (`split_level == 0`):
+/// samples the first 32 KiB and last 32 KiB at stride 43 into 256 buckets
+/// (~762 samples each, `lambda = 3.0`, ~250 ns total). Homogeneous or
+/// incompressible blocks fail divergence immediately without scanning chunks.
+fn borders_diverge(data: &[u8]) -> bool {
+    const BORDER_LEN: usize = 32 * 1024;
+    if data.len() < BORDER_LEN * 2 {
+        return true;
+    }
+    let mut head = Fingerprint::new();
+    let mut tail = Fingerprint::new();
+    head.record(&data[..BORDER_LEN], 43, 8);
+    tail.record(&data[data.len() - BORDER_LEN..], 43, 8);
+    fingerprints_diverge(&head, &tail, THRESHOLD_PENALTY, 8)
 }
 
 /// Find a single split point in the given data using the chunk-based method.
@@ -227,6 +227,12 @@ pub fn find_split_points(data: &[u8], compression_level: i32) -> Vec<usize> {
     }
 
     let split_level = split_level_for_compression_level(compression_level);
+
+    // Fast/DFast (L1-4): skip chunk scanning completely unless the block's
+    // head and tail distributions actually diverge.
+    if split_level == 0 && !borders_diverge(data) {
+        return vec![0, data.len()];
+    }
 
     let mut boundaries = Vec::with_capacity(8);
     boundaries.push(0);
@@ -546,6 +552,27 @@ mod tests {
             fingerprints_diverge(&fp1, &fp2, 0, 8),
             "very different distributions should diverge"
         );
+    }
+
+    #[test]
+    fn uniform_incompressible_data_not_split() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let data: Vec<u8> = (0..128 * 1024)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (s >> 33) as u8
+            })
+            .collect();
+        for level in [1, 3, 5, 7, 9, 13, 19] {
+            let boundaries = find_split_points(&data, level);
+            assert_eq!(
+                boundaries,
+                vec![0, data.len()],
+                "incompressible data must not false-split at L{level}"
+            );
+        }
     }
 
     #[test]

@@ -239,14 +239,14 @@ pub(crate) fn compress_fast_dict_ext_into(
             });
 
             let match_end = m_pos + ml;
-            // Fast post-match hash updates (skipped on aggressive `--fast` steps).
+            // Fast post-match hash updates.
             if !is_rep && step_size == 1 && m_pos + 2 < end {
                 let p1 = m_pos + 2;
                 let h_a =
                     fast_hash_val(read_u64_le(src, p1), mml_shift, mml_prime, h_shift) & ht_mask;
                 htable[h_a] = buf_base + p1 as u32;
             }
-            if step_size < 4 && match_end >= 2 && match_end - 2 < end {
+            if match_end >= 2 && match_end - 2 < end {
                 let p2 = match_end - 2;
                 let h_b =
                     fast_hash_val(read_u64_le(src, p2), mml_shift, mml_prime, h_shift) & ht_mask;
@@ -902,7 +902,7 @@ pub(crate) fn compress_fast_attached_dict_into(
                     fast_hash_val(read_u64_le(input, p1), mml_shift, mml_prime, h_shift) & ht_mask;
                 htable[h_a] = buf_base + p1 as u32;
             }
-            if step_size < 4 && match_end >= 2 && match_end - 2 < end {
+            if match_end >= 2 && match_end - 2 < end {
                 let p2 = match_end - 2;
                 let h_b =
                     fast_hash_val(read_u64_le(input, p2), mml_shift, mml_prime, h_shift) & ht_mask;

@@ -254,8 +254,8 @@ pub(crate) const MAX_ENCODER_WINDOW_LOG: u32 = 23;
 ///
 /// For negative levels (`level < 0`, corresponding to `libzstd`'s `--fast=N`),
 /// uses the size-appropriate row `0` fast base table (`Strategy::Fast`, compact
-/// L1-friendly `hash_log`) with `target_length = (-level).min(131_072) + 1` to
-/// control miss-step acceleration (`-1` -> step 2, `-3` -> step 4, `-7` -> step 8).
+/// L1-friendly `hash_log`) with `target_length = (-level).min(131_072)` to
+/// control miss-step acceleration (`-1` -> step 1, `-3` -> step 3, `-5` -> step 5).
 ///
 /// **Every** part of the encoder that needs to know how far back a match may
 /// reach must go through this function: the match finders that bound
@@ -267,7 +267,7 @@ pub(crate) fn encoder_params_for_level(level: i32, src_size: Option<u64>) -> Com
     let mut params = params_for_level(level, src_size);
     if level < 0 {
         let accel = level.unsigned_abs().min(131_072);
-        params.target_length = accel.saturating_add(1);
+        params.target_length = accel;
     }
     if params.window_log > MAX_ENCODER_WINDOW_LOG {
         params.window_log = MAX_ENCODER_WINDOW_LOG;
