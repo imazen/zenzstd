@@ -1324,6 +1324,7 @@ struct FusedExecState<'a> {
     of_st: usize,
     pos: usize,
     lit_pos: usize,
+    window_size: usize,
     off1: u32,
     off2: u32,
     off3: u32,
@@ -1365,6 +1366,7 @@ macro_rules! fused_direct_in_window_body {
         let mut of_st = $st.of_st;
         let mut p = $st.pos;
         let mut lp = $st.lit_pos;
+        let window_size = $st.window_size;
         let mut o1 = $st.off1;
         let mut o23: u64 = ($st.off2 as u64) | (($st.off3 as u64) << 32);
 
@@ -1471,7 +1473,7 @@ macro_rules! fused_direct_in_window_body {
             if raw_of > 3 {
                 let actual_u32 = raw_of - 3;
                 actual_off = actual_u32 as usize;
-                if actual_off > lit_end {
+                if actual_off > lit_end || actual_off > window_size {
                     *$exit_out = FusedExit::Pending(DecodedSeq {
                         ll: ll_u32,
                         ml: ml_u32,
@@ -2039,8 +2041,8 @@ fn read_rev_bits_u64(bit_stream: &[u8], bits_rem: &mut isize, n: usize) -> Optio
     Some(val)
 }
 
-/// Execute a single exact sequence inside a direct-in-window, no-dictionary block
-/// (`window_base == 0`, `total_out <= window_size`, `dict_content.is_empty()`).
+/// Execute a single exact sequence inside a direct-linear, no-dictionary block
+/// (`window_base == 0`, `base_total_out == 0`, `dict_content.is_empty()`).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn exec_direct_in_window_exact_one(
@@ -2051,6 +2053,7 @@ fn exec_direct_in_window_exact_one(
     lp: &mut usize,
     out: &mut [u8],
     p: &mut usize,
+    window_size: usize,
     block_limit: usize,
     overflow_is_target_too_small: bool,
     o1: &mut u32,
@@ -2085,7 +2088,17 @@ fn exec_direct_in_window_exact_one(
 
     if ml > 0 {
         check_out_space(*p, ml, block_limit, out.len(), overflow_is_target_too_small)?;
-        if actual_off > *p {
+        if *p > window_size {
+            if actual_off > window_size {
+                return Err(ExecuteSequencesError::DecodebufferError(
+                    crate::decoding::errors::DecodeBufferError::OffsetTooBig {
+                        offset: actual_off,
+                        buf_len: *p,
+                    },
+                )
+                .into());
+            }
+        } else if actual_off > *p {
             return Err(ExecuteSequencesError::DecodebufferError(
                 crate::decoding::errors::DecodeBufferError::NotEnoughBytesInDictionary {
                     got: 0,
@@ -2295,6 +2308,7 @@ fn finish_direct_in_window_tail(
             &mut lp,
             out,
             &mut p,
+            st.window_size,
             block_limit,
             overflow_is_target_too_small,
             &mut o1,
@@ -2397,13 +2411,14 @@ fn batched_decode_execute_to_slice(
 
     let mut seq_idx = 0usize;
 
-    // Fast direct-in-window path (zero `seq_batch` allocation, zero `BitReaderReversed`,
-    // zero libc `memcpy`/`memmove` calls on small tail copies).
+    // Fast direct-linear path (zero `seq_batch` allocation, zero `BitReaderReversed`,
+    // zero libc `memcpy`/`memmove` calls on small tail copies). Works for every
+    // direct-to-slice frame up to 4 GiB, including blocks beyond `window_size`.
     let eff_out_limit = block_limit.min(out.len());
-    let whole_block_in_window =
-        window_base == 0 && (base_total_out + eff_out_limit as u64) <= window_size as u64;
+    let direct_linear =
+        window_base == 0 && base_total_out == 0 && eff_out_limit <= (u32::MAX as usize) - 64;
 
-    if whole_block_in_window
+    if direct_linear
         && dict_content.is_empty()
         && bit_stream.len() >= 12
         && of_all_valid
@@ -2436,6 +2451,7 @@ fn batched_decode_execute_to_slice(
             of_st,
             pos,
             lit_pos,
+            window_size,
             off1,
             off2,
             off3,
@@ -2446,6 +2462,9 @@ fn batched_decode_execute_to_slice(
                 && fst.src_rem.len() >= ((fst.bits_consumed >> 3) as usize) + 8
                 && fst.pos + 32 <= eff_out_limit
                 && fst.lit_pos <= lit_limit
+                && (fst.off1 as usize) <= window_size
+                && (fst.off2 as usize) <= window_size
+                && (fst.off3 as usize) <= window_size
             {
                 let mut exit = FusedExit::Done;
                 let done = fused_decode_execute_direct_in_window(
@@ -2487,6 +2506,7 @@ fn batched_decode_execute_to_slice(
                     &mut fst.lit_pos,
                     out,
                     &mut fst.pos,
+                    window_size,
                     block_limit,
                     overflow_is_target_too_small,
                     &mut fst.off1,
@@ -2549,7 +2569,7 @@ fn batched_decode_execute_to_slice(
             let mut ll_st = low_bits(iw, ll_al) as usize;
             bits_consumed += init_total;
 
-            if whole_block_in_window && eff_out_limit >= 48 && literals_buf.len() >= 32 {
+            if direct_linear && eff_out_limit >= 48 && literals_buf.len() >= 32 {
                 let lit_limit = literals_len.min(literals_buf.len() - 32);
                 let mut fst = FusedExecState {
                     src_rem,
@@ -2559,6 +2579,7 @@ fn batched_decode_execute_to_slice(
                     of_st,
                     pos,
                     lit_pos,
+                    window_size,
                     off1,
                     off2,
                     off3,
@@ -2567,6 +2588,9 @@ fn batched_decode_execute_to_slice(
                     && fst.src_rem.len() >= ((fst.bits_consumed >> 3) as usize) + 8
                     && fst.pos + 48 <= eff_out_limit
                     && fst.lit_pos <= lit_limit
+                    && (fst.off1 as usize) <= window_size
+                    && (fst.off2 as usize) <= window_size
+                    && (fst.off3 as usize) <= window_size
                 {
                     let mut exit = FusedExit::Done;
                     let done = fused_decode_execute_direct_in_window(
@@ -3149,4 +3173,96 @@ fn test_ll_default() {
     assert!(table.decode[59].symbol == 24);
     assert!(table.decode[59].num_bits == 5);
     assert!(table.decode[59].base_line == 32);
+}
+
+#[test]
+fn direct_linear_window_boundary_enforced() {
+    use crate::decoding::errors::DecodeBufferError;
+
+    let mut out = alloc::vec![0u8; 4096];
+    let out_len = out.len();
+    for (i, b) in out.iter_mut().enumerate().take(2048) {
+        *b = (i as u8).wrapping_mul(31);
+    }
+    let window_size = 1024usize;
+    let lits = [0xAAu8; 16];
+
+    // 1. Below window_size: offset > pos => NotEnoughBytesInDictionary.
+    let (mut p, mut lp, mut o1, mut o2, mut o3) = (512usize, 0usize, 1u32, 4u32, 8u32);
+    let err = exec_direct_in_window_exact_one(
+        0,
+        4,
+        513 + 3,
+        &lits,
+        &mut lp,
+        &mut out,
+        &mut p,
+        window_size,
+        out_len,
+        false,
+        &mut o1,
+        &mut o2,
+        &mut o3,
+    )
+    .err()
+    .expect("must reject offset > pos");
+    assert!(matches!(
+        err,
+        DirectSeqError::Block(DecompressBlockError::ExecuteSequencesError(
+            ExecuteSequencesError::DecodebufferError(
+                DecodeBufferError::NotEnoughBytesInDictionary { got: 0, need: 1 }
+            )
+        ))
+    ));
+
+    // 2. Above window_size: offset == window_size succeeds, offset == window_size + 1 => OffsetTooBig.
+    let (mut p, mut lp, mut o1, mut o2, mut o3) = (2048usize, 0usize, 1u32, 4u32, 8u32);
+    assert!(
+        exec_direct_in_window_exact_one(
+            0,
+            8,
+            (window_size as u32) + 3,
+            &lits,
+            &mut lp,
+            &mut out,
+            &mut p,
+            window_size,
+            out_len,
+            false,
+            &mut o1,
+            &mut o2,
+            &mut o3,
+        )
+        .is_ok(),
+        "offset == window_size must succeed"
+    );
+    assert_eq!(p, 2056);
+    assert_eq!(&out[2048..2056], &out[1024..1032]);
+
+    let err = exec_direct_in_window_exact_one(
+        0,
+        8,
+        (window_size as u32 + 1) + 3,
+        &lits,
+        &mut lp,
+        &mut out,
+        &mut p,
+        window_size,
+        out_len,
+        false,
+        &mut o1,
+        &mut o2,
+        &mut o3,
+    )
+    .err()
+    .expect("must reject offset > window_size when pos > window_size");
+    assert!(matches!(
+        err,
+        DirectSeqError::Block(DecompressBlockError::ExecuteSequencesError(
+            ExecuteSequencesError::DecodebufferError(DecodeBufferError::OffsetTooBig {
+                offset: 1025,
+                buf_len: 2056
+            })
+        ))
+    ));
 }
