@@ -160,18 +160,34 @@ fn split_level_for_compression_level(level: i32) -> u32 {
 
 /// Fast border pre-filter for Fast/DFast levels (`split_level == 0`):
 /// samples the first 32 KiB and last 32 KiB at stride 43 into 256 buckets
-/// (~762 samples each, `lambda = 3.0`, ~250 ns total). Homogeneous or
-/// incompressible blocks fail divergence immediately without scanning chunks.
+/// (~762 samples each, `lambda = 3.0`, compact 2 KiB stack arrays). Homogeneous
+/// or incompressible blocks fail divergence immediately without scanning chunks.
 fn borders_diverge(data: &[u8]) -> bool {
     const BORDER_LEN: usize = 32 * 1024;
+    const STRIDE: usize = 43;
     if data.len() < BORDER_LEN * 2 {
         return true;
     }
-    let mut head = Fingerprint::new();
-    let mut tail = Fingerprint::new();
-    head.record(&data[..BORDER_LEN], 43, 8);
-    tail.record(&data[data.len() - BORDER_LEN..], 43, 8);
-    fingerprints_diverge(&head, &tail, THRESHOLD_PENALTY, 8)
+    let mut head = [0u32; 256];
+    let mut tail = [0u32; 256];
+    let head_slice = &data[..BORDER_LEN];
+    let tail_slice = &data[data.len() - BORDER_LEN..];
+    let limit = BORDER_LEN - 1;
+    let mut n = 0usize;
+    let mut nb_events = 0u64;
+    while n < limit {
+        head[head_slice[n] as usize] += 1;
+        tail[tail_slice[n] as usize] += 1;
+        n += STRIDE;
+        nb_events += 1;
+    }
+    // Both sides have identical sample count `nb_events`, so L1 distance simplifies
+    // to `sum(|head[i] - tail[i]|)` compared against `nb_events * (BASE + PENALTY) / RATE`.
+    let mut l1: u64 = 0;
+    for i in 0..256 {
+        l1 += head[i].abs_diff(tail[i]) as u64;
+    }
+    l1 * THRESHOLD_PENALTY_RATE >= nb_events * (THRESHOLD_BASE + THRESHOLD_PENALTY as u64)
 }
 
 /// Find a single split point in the given data using the chunk-based method.

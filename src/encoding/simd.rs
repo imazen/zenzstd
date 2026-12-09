@@ -288,6 +288,15 @@ pub fn histogram(data: &[u8], counts: &mut [u32; 256]) {
 /// zero per-position dispatch or function-call overhead.
 pub(crate) trait TagMatcher: Copy {
     fn match16(self, tags: &[u8; 16], tag: u8) -> u16;
+
+    /// Compare 32 tag bytes at once, returning a 32-bit match mask.
+    /// Defaults to two 16-byte compares; AVX2 overrides with a single `u8x32` op.
+    #[inline(always)]
+    fn match32(self, tags: &[u8; 32], tag: u8) -> u32 {
+        let lo: &[u8; 16] = tags[..16].try_into().unwrap();
+        let hi: &[u8; 16] = tags[16..].try_into().unwrap();
+        (self.match16(lo, tag) as u32) | ((self.match16(hi, tag) as u32) << 16)
+    }
 }
 
 /// Portable scalar / baseline-SSE2 fallback (auto-vectorizes to pcmpeqb+pmovmskb on x86_64).
@@ -315,6 +324,14 @@ impl TagMatcher for archmage::X64V3Token {
         let v = u8x16::load_t(self, tags);
         let t = u8x16::splat_t(self, tag);
         v.simd_eq(t).bitmask() as u16
+    }
+
+    #[inline(always)]
+    fn match32(self, tags: &[u8; 32], tag: u8) -> u32 {
+        use magetypes::simd::generic::u8x32;
+        let v = u8x32::load_t(self, tags);
+        let t = u8x32::splat_t(self, tag);
+        v.simd_eq(t).bitmask()
     }
 }
 

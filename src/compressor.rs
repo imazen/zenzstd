@@ -504,6 +504,7 @@ impl Compressor {
 
         let mut offset = 0usize;
         let mut is_first_block = true;
+        let mut prev_block_savings: i64 = 0;
         let mut hasher = if self.content_checksum {
             Some(XxHash64::with_seed(0))
         } else {
@@ -525,8 +526,14 @@ impl Compressor {
                 h.write(chunk);
             }
 
-            if level_num <= 0 || chunk.len() < max_block {
-                // Skip fingerprint pre-splitting on negative fast levels and partial blocks.
+            let out_before = output.len();
+
+            if level_num <= 0
+                || chunk.len() < max_block
+                || (!is_first_block && prev_block_savings < 3)
+            {
+                // Skip fingerprint pre-splitting on negative fast levels, partial blocks,
+                // and after incompressible blocks.
                 if let Some(ls) = ldm_state_opt.as_deref_mut() {
                     compress_level_slice_ldm(
                         &mut self.state,
@@ -619,6 +626,8 @@ impl Compressor {
                 }
             }
 
+            let comp_bytes = output.len() - out_before;
+            prev_block_savings = (chunk.len() as i64) - (comp_bytes as i64);
             offset = end;
         }
 
