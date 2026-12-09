@@ -11,9 +11,14 @@
   </picture>
 </a>
 
-A pure-Rust [Zstandard](https://www.rfc-editor.org/rfc/rfc8878) (RFC 8878, Yann Collet) compressor and decompressor. Unconditionally `#![forbid(unsafe_code)]`, `#![no_std] + alloc`, MSRV 1.89, running on x86_64, aarch64, i686, and WebAssembly (`wasm32` / `simd128`).
+A fast, full-featured pure-Rust [Zstandard](https://www.rfc-editor.org/rfc/rfc8878) (RFC 8878, Yann Collet) compressor and decompressor — built as a zero-C alternative to `libzstd` when you want C-class compression ratios and throughput without a C toolchain, FFI, or `unsafe`.
 
-Originally forked from Moritz Borcherding's well-maintained [`ruzstd`](https://crates.io/crates/ruzstd) for RFC 8878 frame, block, and bitstream parsing (~25% of `src/` still traces to that foundation), `zenzstd` has rewritten the decode hot paths (4-stream X1 & adaptive 12-bit X2 Huffman literals, fused 32-byte packed-FSE sequence execution, zero-copy dictionary table reuse) and added a full compressor (fast negative levels through optimal-parse level 22, pre-hashed dictionary match caching), Long-Distance Matching (LDM), `#![no_std]` RFC 8878 dictionary training, decompression-bomb caps, cooperative cancellation, and optional runtime-dispatched SIMD via [archmage](https://crates.io/crates/archmage) (~75% new/rewritten code).
+- **C-class speed & ratios:** Full encoder across all 9 `libzstd` strategies (negative fast levels `-131_072..=-1` through optimal-parse level `22`), matching C `libzstd 1.6.0` compression ratios (`0.96×–1.01×` C size) while running within ~3–10% of C `libzstd` on steady-state encode and matching or beating C `libzstd` on small payloads and Apple Silicon ARM64.
+- **Complete codec feature set:** Long-Distance Matching (LDM, up to 128 MiB window), deterministic RFC 8878 dictionary training ([`dict::train_from_samples`](https://docs.rs/zenzstd/latest/zenzstd/dict/fn.train_from_samples.html), bidirectionally interoperable with C `libzstd`) with pre-hashed dictionary match caching, reusable zero-allocation steady-state `Compressor`/`Decompressor`, and `zstd::stream`-style `std::io` streaming.
+- **Safe defaults for untrusted input:** 1 GiB decompression-bomb cap and RFC 8878 XXH64 content checksum verification enabled by default, plus per-block cooperative cancellation (`enough::Stop`).
+- **Compact & portable:** Runtime-dispatched SIMD (AVX2/BMI2, NEON, WASM128) with compact native and WebAssembly codegen; unconditionally `#![forbid(unsafe_code)]`, `#![no_std] + alloc`, MSRV 1.89, running on x86_64, aarch64, i686, and `wasm32`.
+
+Originally forked from Moritz Borcherding's well-maintained [`ruzstd`](https://crates.io/crates/ruzstd) for RFC 8878 frame, block, and bitstream parsing (~25% of `src/` still traces to that foundation; ~75% new/rewritten decode hot paths, full compressor, LDM, and dictionary trainer).
 
 ## Status
 
@@ -115,9 +120,9 @@ let _compressed = compressor.compress_to_vec(b"large repetitive payload", Unstop
 - `stream::decode_all_with_max` / `copy_decode_with_max`, or `*_unbounded` for trusted input; `stream::Decoder::with_max_output_size`.
 - Cooperative cancellation via [`enough::Stop`](https://crates.io/crates/enough): passed directly to every `Compressor` and `Decompressor` call (pass `Unstoppable` when unused), or installed on `stream::Decoder::with_stop` / `set_stop` (polled once per Zstandard block).
 
-## Dictionaries (`no_std + alloc`)
+## Dictionaries
 
-[`zenzstd::dict::train_from_samples`](https://docs.rs/zenzstd/latest/zenzstd/dict/fn.train_from_samples.html) trains standard RFC 8878 formatted Zstandard dictionaries in pure `#![forbid(unsafe_code)]`, `#![no_std] + alloc` Rust (interoperable both directions with C `libzstd`). Attach them via `Compressor::with_formatted_dictionary` / `dict::EncoderDictionary` and `Decompressor::with_dictionary_bytes` / `dict::DecoderDictionary` (or `stream::Encoder::with_dictionary` / `stream::Decoder::with_dictionary_bytes`).
+[`zenzstd::dict::train_from_samples`](https://docs.rs/zenzstd/latest/zenzstd/dict/fn.train_from_samples.html) trains deterministic RFC 8878 formatted Zstandard dictionaries in pure Rust (interoperable both directions with C `libzstd`, zero extra dependencies, works in `no_std + alloc`). Attach them via `Compressor::with_formatted_dictionary` / `dict::EncoderDictionary` and `Decompressor::with_dictionary_bytes` / `dict::DecoderDictionary` (or `stream::Encoder::with_dictionary` / `stream::Decoder::with_dictionary_bytes`).
 
 ## Features
 

@@ -1,14 +1,17 @@
-//! A pure-Rust implementation of the [Zstandard compression format](https://www.rfc-editor.org/rfc/rfc8878.pdf) (RFC 8878).
+//! A fast, full-featured pure-Rust [Zstandard](https://www.rfc-editor.org/rfc/rfc8878) (RFC 8878)
+//! compressor and decompressor.
 //!
-//! `zenzstd` is unconditionally `#![forbid(unsafe_code)]` and `#![no_std] + alloc`,
-//! with optional runtime-dispatched SIMD acceleration (`simd` feature).
+//! Supports all 9 `libzstd` compression strategies (fast negative levels `-131_072..=-1` through
+//! optimal-parse level `22`) with C `libzstd` ratio parity, Long-Distance Matching (LDM, up to
+//! 128 MiB window), deterministic RFC 8878 dictionary training ([`dict`]) and pre-hashed
+//! dictionary caching, default 1 GiB decompression-bomb limits, XXH64 checksum verification,
+//! and per-block cooperative cancellation ([`enough::Stop`]).
 //!
-//! Originally forked from [`ruzstd`](https://crates.io/crates/ruzstd) for RFC 8878
-//! frame and block parsing, `zenzstd` has rewritten the decode hot paths (zero-`tzcnt`
-//! 4-stream Huffman literals, pure-leaf fused packed-FSE sequence execution) and added a full
-//! compressor (fast negative levels `-131_072..=-1` through optimal-parse level 22),
-//! Long-Distance Matching (LDM), `#![no_std]` dictionary training ([`dict`]),
-//! decompression-bomb limits, and cooperative cancellation ([`enough::Stop`]).
+//! Unconditionally `#![forbid(unsafe_code)]` and `#![no_std] + alloc`, with optional
+//! runtime-dispatched SIMD acceleration (`simd` feature: AVX2/BMI2, NEON, WASM128).
+//! Originally forked from [`ruzstd`](https://crates.io/crates/ruzstd) for RFC 8878 frame
+//! and block parsing, with rewritten decode hot paths (4-stream X1/X2 Huffman literals,
+//! fused packed-FSE sequence execution) and a full compressor.
 //!
 //! ## Quick start
 //!
