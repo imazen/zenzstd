@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.12"
-zenzstd = { path = "..", features = ["hash", "std", "dict_builder", "fuzz_exports"] }
+zenzstd = { path = ".." }
 arbitrary = { version = "1.4.2", features = ["derive"] }
 
 # Prevent this from interfering with workspaces

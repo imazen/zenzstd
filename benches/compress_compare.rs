@@ -64,9 +64,9 @@ fn compress_benchmarks(suite: &mut Suite) {
             g.bench(format!("zenzstd_L{level}"), move |b| {
                 let data = data.clone();
                 b.iter(|| {
-                    black_box(zenzstd::encoding::compress_to_vec(
-                        Cursor::new(&data),
-                        zenzstd::encoding::CompressionLevel::Level(level),
+                    black_box(zenzstd::compress(
+                        &data,
+                        zenzstd::CompressionLevel::Level(level),
                     ))
                 })
             });
@@ -88,9 +88,9 @@ fn compress_benchmarks(suite: &mut Suite) {
             g.bench(format!("zenzstd_L{level}"), move |b| {
                 let data = data.clone();
                 b.iter(|| {
-                    black_box(zenzstd::encoding::compress_to_vec(
-                        Cursor::new(&data),
-                        zenzstd::encoding::CompressionLevel::Level(level),
+                    black_box(zenzstd::compress(
+                        &data,
+                        zenzstd::CompressionLevel::Level(level),
                     ))
                 })
             });
@@ -120,9 +120,10 @@ fn decompress_benchmarks(suite: &mut Suite) {
         g.bench("zenzstd_decode", move |b| {
             let cc = cc.clone();
             b.iter(move || {
-                let mut dec = zenzstd::decoding::FrameDecoder::new();
+                let mut dec = zenzstd::Decompressor::new();
                 let mut target = vec![0u8; 100_000 + 4096];
-                dec.decode_all(&cc, &mut target).unwrap();
+                dec.decompress(&cc, &mut target, zenzstd::Unstoppable)
+                    .unwrap();
                 black_box(target)
             })
         });
@@ -146,9 +147,10 @@ fn decompress_benchmarks(suite: &mut Suite) {
         g.bench("zenzstd_decode", move |b| {
             let cc = cc.clone();
             b.iter(move || {
-                let mut dec = zenzstd::decoding::FrameDecoder::new();
+                let mut dec = zenzstd::Decompressor::new();
                 let mut target = vec![0u8; 100_000 + 4096];
-                dec.decode_all(&cc, &mut target).unwrap();
+                dec.decompress(&cc, &mut target, zenzstd::Unstoppable)
+                    .unwrap();
                 black_box(target)
             })
         });
@@ -179,10 +181,7 @@ fn ratio_report(suite: &mut Suite) {
 
         for (name, data) in &datasets {
             for level in [1, 3, 7, 11, 19, 22] {
-                let zen = zenzstd::encoding::compress_to_vec(
-                    Cursor::new(data),
-                    zenzstd::encoding::CompressionLevel::Level(level),
-                );
+                let zen = zenzstd::compress(data, zenzstd::CompressionLevel::Level(level));
                 let c = zstd::stream::encode_all(Cursor::new(data), level).unwrap();
 
                 eprintln!(

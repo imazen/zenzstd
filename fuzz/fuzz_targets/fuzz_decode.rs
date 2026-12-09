@@ -2,51 +2,47 @@
 
 use libfuzzer_sys::fuzz_target;
 use std::io::Read;
-use zenzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+use zenzstd::{ChecksumPolicy, Decompressor, Unstoppable, stream};
 
 // Feed arbitrary bytes to the decoder. It MUST NOT panic on any input.
 // Errors are fine, panics are bugs.
 fuzz_target!(|data: &[u8]| {
-    // Path 1: FrameDecoder with decode_all
+    const CAP: usize = 1024 * 1024; // 1 MiB cap
+
+    // Path 1: Decompressor direct slice-to-slice (checksum verified)
     {
-        let mut decoder = FrameDecoder::new();
-        let mut output = vec![0u8; 1024 * 1024]; // 1 MiB cap
-        let _ = decoder.decode_all(data, &mut output);
+        let mut decoder = Decompressor::new().with_max_output_size(Some(CAP));
+        let mut output = vec![0u8; CAP];
+        let _ = decoder.decompress(data, &mut output, Unstoppable);
     }
 
-    // Path 2: FrameDecoder with decode_all_to_vec
+    // Path 2: Decompressor to Vec (checksum ignored, explores deeper block paths)
     {
-        let mut decoder = FrameDecoder::new();
-        let mut output = Vec::with_capacity(64 * 1024);
-        let _ = decoder.decode_all_to_vec(data, &mut output);
+        let mut decoder = Decompressor::new()
+            .with_max_output_size(Some(CAP))
+            .with_checksum_policy(ChecksumPolicy::Ignore);
+        let _ = decoder.decompress_to_vec(data, Unstoppable);
     }
 
-    // Path 3: FrameDecoder with block-at-a-time decoding
+    // Path 3: Streaming std::io::Read decoder (read_to_end)
     {
-        let mut decoder = FrameDecoder::new();
-        let mut cursor = data;
-        if decoder.reset(&mut cursor).is_ok() {
-            let _ = decoder.decode_blocks(&mut cursor, BlockDecodingStrategy::All);
-        }
-    }
-
-    // Path 4: StreamingDecoder
-    {
-        let mut cursor = data;
-        if let Ok(mut stream) = zenzstd::decoding::StreamingDecoder::new(&mut cursor) {
+        if let Ok(mut sdec) = stream::Decoder::new(data) {
+            sdec.set_max_output_size(Some(CAP));
             let mut output = Vec::new();
-            let _ = stream.read_to_end(&mut output);
+            let _ = sdec.read_to_end(&mut output);
         }
     }
 
-    // Path 5: decode_from_to (incremental)
+    // Path 4: Streaming std::io::Read decoder (small incremental chunks)
     {
-        let mut decoder = FrameDecoder::new();
-        let mut cursor = data;
-        if decoder.reset(&mut cursor).is_ok() {
-            let mut output = vec![0u8; 256 * 1024];
-            let remaining = &data[..]; // feed all remaining bytes
-            let _ = decoder.decode_from_to(remaining, &mut output);
+        if let Ok(mut sdec) = stream::Decoder::new(data) {
+            sdec.set_max_output_size(Some(CAP));
+            let mut chunk = [0u8; 256];
+            while let Ok(n) = sdec.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+            }
         }
     }
 });

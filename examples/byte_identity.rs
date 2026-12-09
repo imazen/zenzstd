@@ -56,7 +56,8 @@
 //! breaking the loop on purpose and confirming the case count moves.
 
 use std::io::Write;
-use zenzstd::encoding::{CompressionLevel, EncoderDictionary};
+use zenzstd::dict::EncoderDictionary;
+use zenzstd::{CompressionLevel, Compressor, Decompressor, Unstoppable, stream};
 
 /// FNV-1a. Not cryptographic — it only has to localize which case moved. The
 /// authoritative check is sha256 over `all.bin`, taken outside this program.
@@ -178,7 +179,7 @@ const KNOWN_GOOD_MAX_LEVEL: i32 = 15;
 struct Harness {
     tsv: String,
     blob: Vec<u8>,
-    dec: zenzstd::decoding::FrameDecoder,
+    dec: Decompressor,
     cases: usize,
     rt_fail: usize,
     c_fail: usize,
@@ -196,9 +197,9 @@ impl Harness {
         self.blob.extend_from_slice(out);
 
         let mut back = Vec::with_capacity(original.len() + 64);
-        let ours = match self.dec.decode_all_to_vec(out, &mut back) {
-            Ok(()) if back == original => None,
-            Ok(()) => Some("output differs from input".to_string()),
+        let ours = match self.dec.decompress_into(out, &mut back, Unstoppable) {
+            Ok(_) if back == original => None,
+            Ok(_) => Some("output differs from input".to_string()),
             Err(e) => Some(format!("{e:?}")),
         };
         let we_decoded_it = ours.is_none();
@@ -275,7 +276,7 @@ fn main() {
     let mut h = Harness {
         tsv: String::new(),
         blob: Vec::new(),
-        dec: zenzstd::decoding::FrameDecoder::new(),
+        dec: Decompressor::new(),
         cases: 0,
         rt_fail: 0,
         c_fail: 0,
@@ -287,7 +288,7 @@ fn main() {
         for &n in sizes {
             let data = make(kind, n);
             for (lname, lvl) in &levels {
-                let out = zenzstd::encoding::compress_to_vec(data.as_slice(), *lvl);
+                let out = zenzstd::compress(&data, *lvl);
                 h.record(
                     format!("oneshot/{kind}/{n}/{lname}"),
                     lvl.to_level(),
@@ -298,8 +299,8 @@ fn main() {
         }
     }
 
-    // The streaming encoder drives the same MatchGeneratorDriver but buffers
-    // differently, so vary the write chunking to move its internal boundaries.
+    // The streaming encoder buffers differently, so vary the write chunking
+    // to move its internal boundaries.
     for kind in ["text", "zeros", "random", "binary2", "low15", "low16"] {
         for &n in &[0usize, 33, 1000, 131_073, 200_000] {
             let data = make(kind, n);
@@ -311,7 +312,7 @@ fn main() {
                 ] {
                     let mut sink = Vec::new();
                     {
-                        let mut enc = zenzstd::encoding::StreamingEncoder::new(&mut sink, lvl);
+                        let mut enc = stream::Encoder::new(&mut sink, lvl);
                         let mut off = 0;
                         while off < data.len() {
                             let take = wchunk.min(data.len() - off);
@@ -347,7 +348,10 @@ fn main() {
                 ("L11", CompressionLevel::Level(11)),
                 ("L15", CompressionLevel::Level(15)),
             ] {
-                let out = zenzstd::encoding::compress_to_vec_with_dict(data.as_slice(), lvl, &dict);
+                let out = Compressor::new(lvl)
+                    .with_dictionary(dict.clone())
+                    .compress_to_vec(&data, Unstoppable)
+                    .unwrap();
                 h.record_no_roundtrip(format!("dict/{kind}/{n}/{lname}"), &out);
             }
         }

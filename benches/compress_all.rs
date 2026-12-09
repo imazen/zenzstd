@@ -38,12 +38,7 @@ fn bench_compress(c: &mut Criterion) {
 
     for level in [1, 3, 5, 7, 9, 11, 15, 19] {
         group.bench_with_input(BenchmarkId::new("zenzstd", level), &level, |b, &level| {
-            b.iter(|| {
-                zenzstd::encoding::compress_to_vec(
-                    Cursor::new(&text_100k),
-                    zenzstd::encoding::CompressionLevel::Level(level),
-                )
-            });
+            b.iter(|| zenzstd::compress(&text_100k, zenzstd::CompressionLevel::Level(level)));
         });
 
         group.bench_with_input(BenchmarkId::new("c_zstd", level), &level, |b, &level| {
@@ -57,12 +52,7 @@ fn bench_compress(c: &mut Criterion) {
 
     for level in [1, 3, 7, 11, 19] {
         group.bench_with_input(BenchmarkId::new("zenzstd", level), &level, |b, &level| {
-            b.iter(|| {
-                zenzstd::encoding::compress_to_vec(
-                    Cursor::new(&mixed_100k),
-                    zenzstd::encoding::CompressionLevel::Level(level),
-                )
-            });
+            b.iter(|| zenzstd::compress(&mixed_100k, zenzstd::CompressionLevel::Level(level)));
         });
 
         group.bench_with_input(BenchmarkId::new("c_zstd", level), &level, |b, &level| {
@@ -78,27 +68,28 @@ fn bench_decompress(c: &mut Criterion) {
     // Pre-compress with C zstd at level 3
     let compressed_c = zstd::stream::encode_all(Cursor::new(&text_100k), 3).unwrap();
     // Pre-compress with zenzstd at level 3
-    let compressed_zen = zenzstd::encoding::compress_to_vec(
-        Cursor::new(&text_100k),
-        zenzstd::encoding::CompressionLevel::Level(3),
-    );
+    let compressed_zen = zenzstd::compress(&text_100k, zenzstd::CompressionLevel::Level(3));
 
     let mut group = c.benchmark_group("decompress_text_100k");
     group.throughput(criterion::Throughput::Bytes(text_100k.len() as u64));
 
     group.bench_function("zenzstd_decode_c_compressed", |b| {
-        let mut decoder = zenzstd::decoding::FrameDecoder::new();
+        let mut decoder = zenzstd::Decompressor::new();
         let mut target = vec![0u8; text_100k.len() + 4096];
         b.iter(|| {
-            decoder.decode_all(&compressed_c, &mut target).unwrap();
+            decoder
+                .decompress(&compressed_c, &mut target, zenzstd::Unstoppable)
+                .unwrap();
         });
     });
 
     group.bench_function("zenzstd_decode_zen_compressed", |b| {
-        let mut decoder = zenzstd::decoding::FrameDecoder::new();
+        let mut decoder = zenzstd::Decompressor::new();
         let mut target = vec![0u8; text_100k.len() + 4096];
         b.iter(|| {
-            decoder.decode_all(&compressed_zen, &mut target).unwrap();
+            decoder
+                .decompress(&compressed_zen, &mut target, zenzstd::Unstoppable)
+                .unwrap();
         });
     });
 
@@ -122,10 +113,7 @@ fn bench_ratio(c: &mut Criterion) {
 
     for (name, data) in [("text", &text_100k), ("mixed", &mixed_100k)] {
         for level in [1, 3, 7, 11, 19, 22] {
-            let zen_compressed = zenzstd::encoding::compress_to_vec(
-                Cursor::new(data),
-                zenzstd::encoding::CompressionLevel::Level(level),
-            );
+            let zen_compressed = zenzstd::compress(data, zenzstd::CompressionLevel::Level(level));
             let c_compressed = zstd::stream::encode_all(Cursor::new(data), level).unwrap();
 
             println!(

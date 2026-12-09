@@ -1,13 +1,13 @@
 use crate::bit_io::BitWriter;
 use alloc::vec::Vec;
 
-#[cfg(any(test, feature = "fuzz_exports"))]
+#[cfg(any(test, fuzzing))]
 pub(crate) struct FSEEncoder<'output, V: AsMut<Vec<u8>>> {
     pub(super) table: FSETable,
     writer: &'output mut BitWriter<V>,
 }
 
-#[cfg(any(test, feature = "fuzz_exports"))]
+#[cfg(any(test, fuzzing))]
 impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
     pub fn new(table: FSETable, writer: &mut BitWriter<V>) -> FSEEncoder<'_, V> {
         FSEEncoder { table, writer }
@@ -348,7 +348,7 @@ impl FSETable {
     }
 }
 
-#[cfg(any(test, feature = "fuzz_exports"))]
+#[cfg(any(test, fuzzing))]
 pub fn build_table_from_data(
     data: impl Iterator<Item = u8>,
     max_log: u8,
@@ -510,7 +510,7 @@ pub(crate) fn normalize_counts_into(
     acc_log
 }
 
-#[cfg(any(test, feature = "fuzz_exports"))]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn build_table_from_counts(
     counts: &[usize],
     max_log: u8,

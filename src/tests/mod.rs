@@ -179,20 +179,10 @@ fn test_decode_from_to() {
 
     match frame_dec.get_checksum_from_data() {
         Some(chksum) => {
-            #[cfg(feature = "hash")]
-            if frame_dec.get_calculated_checksum().unwrap() != chksum {
-                std::println!(
-                    "Checksum did not match! From data: {}, calculated while decoding: {}\n",
-                    chksum,
-                    frame_dec.get_calculated_checksum().unwrap()
-                );
-            } else {
-                std::println!("Checksums are ok!\n");
-            }
-            #[cfg(not(feature = "hash"))]
-            std::println!(
-                "Checksum feature not enabled, skipping. From data: {}\n",
-                chksum
+            assert_eq!(
+                frame_dec.get_calculated_checksum().unwrap(),
+                chksum,
+                "Checksum did not match!"
             );
         }
         None => std::println!("No checksums to test\n"),

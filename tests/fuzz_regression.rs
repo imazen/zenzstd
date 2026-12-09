@@ -19,23 +19,15 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use arbitrary::{Arbitrary, Unstructured};
-use zenzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
-use zenzstd::encoding::{CompressionLevel, compress_to_vec};
+use zenzstd::dict::{DecoderDictionary, EncoderDictionary};
+use zenzstd::{ChecksumPolicy, CompressionLevel, Compressor, Decompressor, Unstoppable, stream};
 
 fn regression_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fuzz/regression")
 }
 
 // --- Mirror of fuzz_targets/fuzz_dict_roundtrip.rs ---------------------------
-//
-// The decoder-side `Dictionary` and entropy scratch types are only public under
-// the `fuzz_exports` feature (the same feature the fuzz crate enables), so the
-// dict roundtrip — the gate for issue #5 — is compiled only when that feature is
-// on. Run with `cargo test --features fuzz_exports --test fuzz_regression` to
-// exercise it; CI does this. Without the feature, the seed still flows through
-// the raw decode path below (which must never panic).
 
-#[cfg(feature = "fuzz_exports")]
 #[derive(Debug, Arbitrary)]
 struct DictInput {
     dict_content: Vec<u8>,
@@ -44,7 +36,6 @@ struct DictInput {
     data: Vec<u8>,
 }
 
-#[cfg(feature = "fuzz_exports")]
 impl DictInput {
     fn compression_level(&self) -> CompressionLevel {
         match self.level % 16 {
@@ -58,12 +49,7 @@ impl DictInput {
     }
 }
 
-#[cfg(feature = "fuzz_exports")]
 fn run_dict_roundtrip(seed: &[u8]) {
-    use zenzstd::decoding::dictionary::Dictionary;
-    use zenzstd::decoding::scratch::{FSEScratch, HuffmanScratch};
-    use zenzstd::encoding::{EncoderDictionary, compress_to_vec_with_dict};
-
     let Ok(input) = DictInput::arbitrary(&mut Unstructured::new(seed)) else {
         return;
     };
@@ -77,21 +63,15 @@ fn run_dict_roundtrip(seed: &[u8]) {
 
     let enc_dict = EncoderDictionary::new_raw(dict_id, input.dict_content.clone());
     let level = input.compression_level();
-    let compressed = compress_to_vec_with_dict(input.data.as_slice(), level, &enc_dict);
+    let compressed = Compressor::new(level)
+        .with_dictionary(enc_dict)
+        .compress_to_vec(&input.data, Unstoppable)
+        .expect("dict compression must succeed");
 
-    let dec_dict = Dictionary {
-        id: dict_id,
-        fse: FSEScratch::new(),
-        huf: HuffmanScratch::new(),
-        dict_content: input.dict_content.clone(),
-        offset_hist: [1, 4, 8],
-    };
-    let mut decoder = FrameDecoder::new();
-    decoder.add_dict(dec_dict).expect("add_dict must succeed");
-
-    let mut decompressed = Vec::with_capacity(input.data.len());
-    decoder
-        .decode_all_to_vec(&compressed, &mut decompressed)
+    let dec_dict = DecoderDictionary::new_raw(dict_id, input.dict_content.clone());
+    let mut decoder = Decompressor::new().with_dictionary(dec_dict);
+    let decompressed = decoder
+        .decompress_to_vec(&compressed, Unstoppable)
         .expect("dict decompression must succeed");
 
     assert_eq!(
@@ -99,9 +79,6 @@ fn run_dict_roundtrip(seed: &[u8]) {
         "dict roundtrip mismatch at level {level:?} with dict_id {dict_id}"
     );
 }
-
-#[cfg(not(feature = "fuzz_exports"))]
-fn run_dict_roundtrip(_seed: &[u8]) {}
 
 // --- Mirror of fuzz_targets/fuzz_roundtrip.rs --------------------------------
 
@@ -132,12 +109,11 @@ fn run_roundtrip(seed: &[u8]) {
         return;
     }
     let level = input.compression_level();
-    let compressed = compress_to_vec(input.data.as_slice(), level);
+    let compressed = zenzstd::compress(&input.data, level);
 
-    let mut decoder = FrameDecoder::new();
-    let mut decompressed = Vec::with_capacity(input.data.len());
-    decoder
-        .decode_all_to_vec(&compressed, &mut decompressed)
+    let mut decoder = Decompressor::new();
+    let decompressed = decoder
+        .decompress_to_vec(&compressed, Unstoppable)
         .expect("roundtrip decompression must succeed");
 
     assert_eq!(
@@ -149,23 +125,34 @@ fn run_roundtrip(seed: &[u8]) {
 // --- Mirror of fuzz_targets/fuzz_decode.rs (must never panic) ----------------
 
 fn run_decode(seed: &[u8]) {
+    const CAP: usize = 1024 * 1024;
     {
-        let mut decoder = FrameDecoder::new();
-        let mut output = vec![0u8; 1024 * 1024];
-        let _ = decoder.decode_all(seed, &mut output);
+        let mut decoder = Decompressor::new().with_max_output_size(Some(CAP));
+        let mut output = vec![0u8; CAP];
+        let _ = decoder.decompress(seed, &mut output, Unstoppable);
     }
     {
-        let mut decoder = FrameDecoder::new();
-        let mut cursor = seed;
-        if decoder.reset(&mut cursor).is_ok() {
-            let _ = decoder.decode_blocks(&mut cursor, BlockDecodingStrategy::All);
+        let mut decoder = Decompressor::new()
+            .with_max_output_size(Some(CAP))
+            .with_checksum_policy(ChecksumPolicy::Ignore);
+        let _ = decoder.decompress_to_vec(seed, Unstoppable);
+    }
+    {
+        if let Ok(mut sdec) = stream::Decoder::new(seed) {
+            sdec.set_max_output_size(Some(CAP));
+            let mut output = Vec::new();
+            let _ = sdec.read_to_end(&mut output);
         }
     }
     {
-        let mut cursor = seed;
-        if let Ok(mut stream) = zenzstd::decoding::StreamingDecoder::new(&mut cursor) {
-            let mut output = Vec::new();
-            let _ = stream.read_to_end(&mut output);
+        if let Ok(mut sdec) = stream::Decoder::new(seed) {
+            sdec.set_max_output_size(Some(CAP));
+            let mut chunk = [0u8; 256];
+            while let Ok(n) = sdec.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+            }
         }
     }
 }

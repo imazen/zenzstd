@@ -33,11 +33,13 @@ fn main() {
     // Decode 1000 times, reusing decoder and target buffer
     let iterations = 1000;
     let mut total_bytes = 0usize;
-    let mut dec = zenzstd::decoding::FrameDecoder::new();
+    let mut dec = zenzstd::Decompressor::new();
     let mut target = vec![0u8; 100_000 + 4096];
     for _ in 0..iterations {
-        let n = dec.decode_all(&compressed, &mut target).unwrap();
-        total_bytes += n;
+        let outcome = dec
+            .decompress(&compressed, &mut target, zenzstd::Unstoppable)
+            .unwrap();
+        total_bytes += outcome.output_written();
     }
     eprintln!(
         "Decoded {} iterations, {} total bytes",

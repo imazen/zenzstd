@@ -3,17 +3,39 @@
 
 use std::io::{Read, Write};
 
-use zenzstd::decoding::{
-    Dictionary, FrameDecoder, StreamingDecoder, decode_all_with_dict, decode_with_dict,
-};
 use zenzstd::dict::{
-    DictTrainConfig, DictTrainError, MIN_DICT_SIZE, train_from_samples,
-    train_from_samples_with_config,
+    DecoderDictionary, DictTrainConfig, DictTrainError, EncoderDictionary, MIN_DICT_SIZE,
+    train_from_samples, train_from_samples_with_config,
 };
-use zenzstd::encoding::{
-    CompressionLevel, EncoderDictionary, FrameCompressor, StreamingEncoder, compress_to_vec,
-    compress_to_vec_with_dict, compress_with_dict,
-};
+use zenzstd::{CompressionLevel, Compressor, Decompressor, Unstoppable, stream};
+
+fn compress_to_vec_with_dict(
+    data: &[u8],
+    level: CompressionLevel,
+    dict: &EncoderDictionary,
+) -> Vec<u8> {
+    Compressor::new(level)
+        .with_dictionary(dict.clone())
+        .compress_to_vec(data, Unstoppable)
+        .expect("dictionary compression must succeed")
+}
+
+fn decode_with_dict(frame: &[u8], dict_bytes: &[u8]) -> Result<Vec<u8>, zenzstd::DecompressError> {
+    Decompressor::new()
+        .with_dictionary_bytes(dict_bytes)?
+        .decompress_to_vec(frame, Unstoppable)
+}
+
+fn decode_all_with_dict(
+    frame: &[u8],
+    dict_bytes: &[u8],
+    out: &mut [u8],
+) -> Result<usize, zenzstd::DecompressError> {
+    let outcome = Decompressor::new()
+        .with_dictionary_bytes(dict_bytes)?
+        .decompress(frame, out, Unstoppable)?;
+    Ok(outcome.output_written())
+}
 
 struct XorShift64(u64);
 
@@ -301,7 +323,6 @@ fn bidirectional_c_libzstd_interop_all_levels() {
     let zen_dict = train_from_samples(&train_refs, 16 * 1024).unwrap();
     assert!(zen_dict.len() <= 16 * 1024);
     let zen_enc_dict = EncoderDictionary::from_formatted(&zen_dict).unwrap();
-    assert!(EncoderDictionary::parse(&zen_dict).is_some());
 
     // 2. Train reference dict with C `zdict_builder`.
     let c_dict = zstd::dict::from_samples(&train_refs, 16 * 1024).unwrap();
@@ -379,9 +400,9 @@ fn streaming_and_frame_apis_interop_with_c_libzstd() {
     let dict_bytes = train_from_samples(&train_refs, 8192).unwrap();
     let enc_dict = EncoderDictionary::from_formatted(&dict_bytes).unwrap();
 
-    // StreamingEncoder::with_dictionary -> C libzstd & zenzstd StreamingDecoder::new_with_dict
+    // stream::Encoder::with_dictionary -> C libzstd & zenzstd stream::Decoder::with_dictionary
     let mut streamed = Vec::new();
-    let mut enc = StreamingEncoder::with_dictionary(
+    let mut enc = stream::Encoder::with_dictionary(
         &mut streamed,
         CompressionLevel::Default,
         enc_dict.clone(),
@@ -396,37 +417,37 @@ fn streaming_and_frame_apis_interop_with_c_libzstd() {
         payload
     );
 
-    let dec_dict = Dictionary::decode_dict(&dict_bytes).unwrap();
-    let mut sdec = StreamingDecoder::new_with_dict(streamed.as_slice(), dec_dict).unwrap();
+    let dec_dict = DecoderDictionary::from_formatted(&dict_bytes).unwrap();
+    let mut sdec = stream::Decoder::with_dictionary(streamed.as_slice(), dec_dict).unwrap();
     let mut restored = Vec::new();
     sdec.read_to_end(&mut restored).unwrap();
     assert_eq!(restored, payload);
 
-    // FrameCompressor::set_dictionary + compress_with_dict + FrameDecoder::add_dict_bytes
-    let mut via_fc = Vec::new();
-    let mut fc = FrameCompressor::new(CompressionLevel::Level(6));
-    fc.set_dictionary(enc_dict.clone());
-    fc.set_source(payload.as_slice());
-    fc.set_drain(&mut via_fc);
-    fc.compress();
+    // Also verify stream::Decoder::with_dictionary_bytes.
+    let mut sdec2 =
+        stream::Decoder::with_dictionary_bytes(streamed.as_slice(), &dict_bytes).unwrap();
+    let mut restored2 = Vec::new();
+    sdec2.read_to_end(&mut restored2).unwrap();
+    assert_eq!(restored2, payload);
 
-    let mut via_fn = Vec::new();
-    compress_with_dict(
-        payload.as_slice(),
-        &mut via_fn,
-        CompressionLevel::Level(6),
-        &enc_dict,
-    );
-    assert_eq!(via_fc, via_fn);
+    // Compressor::with_dictionary + Decompressor::add_dictionary_bytes
+    let mut comp = Compressor::new(CompressionLevel::Level(6)).with_dictionary(enc_dict.clone());
+    let via_comp = comp.compress_to_vec(&payload, Unstoppable).unwrap();
+    let mut via_into = Vec::new();
+    comp.compress_into(&payload, &mut via_into, Unstoppable)
+        .unwrap();
+    assert_eq!(via_comp, via_into);
 
-    let mut fdec = FrameDecoder::new();
-    let added_id = fdec.add_dict_bytes(&dict_bytes).unwrap();
-    assert_eq!(added_id, enc_dict.id);
+    let mut fdec = Decompressor::new();
+    let added_id = fdec.add_dictionary_bytes(&dict_bytes).unwrap();
+    assert_eq!(added_id, enc_dict.id());
     let mut direct_out = vec![0u8; payload.len()];
-    let n = fdec.decode_all(&via_fc, &mut direct_out).unwrap();
-    assert_eq!(&direct_out[..n], payload.as_slice());
+    let outcome = fdec
+        .decompress(&via_comp, &mut direct_out, Unstoppable)
+        .unwrap();
+    assert_eq!(&direct_out[..outcome.output_written()], payload.as_slice());
     assert_eq!(
-        c_decompress_with_dict(&via_fc, &dict_bytes, payload.len() + 64),
+        c_decompress_with_dict(&via_comp, &dict_bytes, payload.len() + 64),
         payload
     );
 }
@@ -461,7 +482,7 @@ fn edge_case_dicts_accepted_by_c_libzstd() {
         .with_steps(1);
     let d_custom = train_from_samples_with_config(&refs, &cfg).unwrap();
     assert_eq!(
-        Dictionary::decode_dict(&d_custom).unwrap().id(),
+        DecoderDictionary::from_formatted(&d_custom).unwrap().id(),
         0x0102_0304
     );
     let enc_c = EncoderDictionary::from_formatted(&d_custom).unwrap();
@@ -557,7 +578,7 @@ fn compression_ratio_parity_vs_c_zdict_builder() {
         let c_enc = EncoderDictionary::from_formatted(&c_dict).unwrap();
         let lvl = CompressionLevel::Level(w.level);
 
-        let no_dict_zen: usize = test.iter().map(|&s| compress_to_vec(s, lvl).len()).sum();
+        let no_dict_zen: usize = test.iter().map(|&s| zenzstd::compress(s, lvl).len()).sum();
         let zen_dict_zen_comp: usize = test
             .iter()
             .map(|&s| {
@@ -635,21 +656,14 @@ fn content_checksum_toggle_and_short_treeless_interop() {
     let dict_bytes = train_from_samples(&train, 8192).unwrap();
     let enc_dict = EncoderDictionary::from_formatted(&dict_bytes).unwrap();
 
-    // 1. FrameCompressor defaults to no checksum (matching libzstd) and toggles cleanly.
-    let mut no_ck = Vec::new();
-    let mut fc = FrameCompressor::new(CompressionLevel::Default);
-    assert!(!fc.content_checksum());
-    fc.set_dictionary(enc_dict.clone());
-    fc.set_source(sample);
-    fc.set_drain(&mut no_ck);
-    fc.compress();
+    // 1. Compressor defaults to no checksum (matching libzstd) and toggles cleanly.
+    let mut fc = Compressor::new(CompressionLevel::Default).with_dictionary(enc_dict.clone());
+    assert!(!fc.checksum());
+    let no_ck = fc.compress_to_vec(sample, Unstoppable).unwrap();
 
-    let mut with_ck = Vec::new();
-    fc.set_content_checksum(true);
-    assert!(fc.content_checksum());
-    fc.set_source(sample);
-    fc.set_drain(&mut with_ck);
-    fc.compress();
+    fc.set_checksum(true);
+    assert!(fc.checksum());
+    let with_ck = fc.compress_to_vec(sample, Unstoppable).unwrap();
 
     assert_eq!(
         with_ck.len(),
@@ -674,19 +688,16 @@ fn content_checksum_toggle_and_short_treeless_interop() {
     let mut c_dec = zstd::bulk::Decompressor::with_dictionary(&dict_bytes).unwrap();
     assert!(c_dec.decompress(&corrupt, sample.len() + 64).is_err());
 
-    // 2. StreamingEncoder defaults to no checksum and toggles via builder/setter.
+    // 2. stream::Encoder defaults to no checksum and toggles via builder/setter.
     let mut s_no_ck = Vec::new();
-    let mut se = StreamingEncoder::with_dictionary(
-        &mut s_no_ck,
-        CompressionLevel::Default,
-        enc_dict.clone(),
-    );
+    let mut se =
+        stream::Encoder::with_dictionary(&mut s_no_ck, CompressionLevel::Default, enc_dict.clone());
     assert!(!se.content_checksum());
     se.write_all(sample).unwrap();
     se.finish().unwrap();
 
     let mut s_with_ck = Vec::new();
-    let mut se2 = StreamingEncoder::with_dictionary(
+    let mut se2 = stream::Encoder::with_dictionary(
         &mut s_with_ck,
         CompressionLevel::Default,
         enc_dict.clone(),

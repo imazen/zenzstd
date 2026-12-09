@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenzstd.txt 170 lines (supported surface) | zenzstd.features.txt 512 added (features: dict_builder,fuzz_exports,hash,ruzstd-compat,simd,std) | zenzstd.internal.txt 18 lines (18 hidden + 0 excluded-feature)
+# files: zenzstd.txt 170 lines (supported surface) | zenzstd.features.txt 0 added (features: simd,std) | zenzstd.internal.txt 14 lines (14 hidden + 0 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary

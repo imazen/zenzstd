@@ -27,21 +27,7 @@ use crate::io::{Error, Read};
 /// [crate::decoding::errors::ReadFrameHeaderError::SkipFrame]
 /// errors by skipping forward the `length` amount of bytes, see <https://github.com/KillingSpark/zstd-rs/issues/57>
 ///
-/// ```no_run
-/// // `read_to_end` is not implemented by the no_std implementation.
-/// #[cfg(all(feature = "std", feature = "ruzstd-compat"))]
-/// {
-///     use std::fs::File;
-///     use std::io::Read;
-///     use zenzstd::decoding::StreamingDecoder;
-///
-///     // Read a Zstandard archive from the filesystem then decompress it into a vec.
-///     let mut f: File = todo!("Read a .zstd archive from somewhere");
-///     let mut decoder = StreamingDecoder::new(f).unwrap();
-///     let mut result = Vec::new();
-///     Read::read_to_end(&mut decoder, &mut result).unwrap();
-/// }
-/// ```
+/// Internal streaming decoder wrapped by [`crate::stream::Decoder`].
 pub struct StreamingDecoder<READ: Read, DEC: BorrowMut<FrameDecoder>> {
     pub decoder: DEC,
     source: READ,

@@ -13,7 +13,7 @@
 
 A pure-Rust [Zstandard](https://www.rfc-editor.org/rfc/rfc8878) (RFC 8878, Yann Collet) compressor and decompressor. Unconditionally `#![forbid(unsafe_code)]`, `#![no_std] + alloc`, MSRV 1.89, running on x86_64, aarch64, i686, and WebAssembly (`wasm32` / `simd128`).
 
-Originally forked from Moritz Borcherding's well-maintained [`ruzstd`](https://crates.io/crates/ruzstd) for RFC 8878 frame, block, and bitstream parsing (~25% of `src/` still traces to that foundation), `zenzstd` has rewritten the decode hot paths (4-stream X1 & adaptive 12-bit X2 Huffman literals, fused 32-byte packed-FSE sequence execution, zero-copy dictionary table reuse) and added a full compressor (fast negative levels through optimal-parse level 22, pre-hashed dictionary match caching), Long-Distance Matching (LDM), `#![no_std]` RFC 8878 dictionary training, decompression-bomb caps, cooperative cancellation, and optional runtime-dispatched SIMD via [archmage](https://crates.io/crates/archmage) (~75% new/rewritten code). Legacy `ruzstd` API compatibility is opt-in behind the `ruzstd-compat` feature.
+Originally forked from Moritz Borcherding's well-maintained [`ruzstd`](https://crates.io/crates/ruzstd) for RFC 8878 frame, block, and bitstream parsing (~25% of `src/` still traces to that foundation), `zenzstd` has rewritten the decode hot paths (4-stream X1 & adaptive 12-bit X2 Huffman literals, fused 32-byte packed-FSE sequence execution, zero-copy dictionary table reuse) and added a full compressor (fast negative levels through optimal-parse level 22, pre-hashed dictionary match caching), Long-Distance Matching (LDM), `#![no_std]` RFC 8878 dictionary training, decompression-bomb caps, cooperative cancellation, and optional runtime-dispatched SIMD via [archmage](https://crates.io/crates/archmage) (~75% new/rewritten code).
 
 ## Status
 
@@ -24,7 +24,7 @@ Originally forked from Moritz Borcherding's well-maintained [`ruzstd`](https://c
 
 ```toml
 [dependencies]
-zenzstd = "0.1.1"
+zenzstd = "0.2.0"
 ```
 
 For isolated in-memory calls, use the crate-root [`compress`](https://docs.rs/zenzstd/latest/zenzstd/fn.compress.html) and [`decompress`](https://docs.rs/zenzstd/latest/zenzstd/fn.decompress.html) helpers (works in both `std` and `no_std + alloc`):
@@ -125,16 +125,14 @@ let _compressed = compressor.compress_to_vec(b"large repetitive payload", Unstop
 |---------|:-------:|-------------|
 | `std` | yes | `std::io` streaming (`stream` module: `Encoder`, `Decoder`, `encode_all`, `decode_all`, `copy_encode`, `copy_decode`) |
 | `simd` | yes | Runtime-dispatched AVX2/BMI2, NEON, and WASM128 acceleration via [archmage](https://crates.io/crates/archmage) / [magetypes](https://crates.io/crates/magetypes) |
-| `ruzstd-compat` | no | Opt-in legacy `ruzstd` API compatibility (`decoding`, `encoding`, and `io` modules: `FrameDecoder`, `StreamingDecoder`, `FrameCompressor`, `decoding::errors`) |
-| `dict_builder` | no | Legacy `ruzstd` raw-dictionary trainer (`dictionary` module; pulls in `fastrand`; implies `std`). Prefer the zero-dep `no_std` `dict` module. |
-| `hash` | no | No-op compatibility feature; RFC 8878 XXH64 checksums are always compiled (zero deps) |
-| `fuzz_exports` | no | Exposes FSE/Huffman internals for fuzz targets (implies `ruzstd-compat`) |
+
+RFC 8878 XXH64 content checksums and `#![no_std]` dictionary training ([`dict`](https://docs.rs/zenzstd/latest/zenzstd/dict/index.html)) are always compiled with zero extra dependencies.
 
 For `no_std + alloc`, disable default features (optionally re-enabling `simd`):
 
 ```toml
 [dependencies]
-zenzstd = { version = "0.1.1", default-features = false, features = ["simd"] }
+zenzstd = { version = "0.2.0", default-features = false, features = ["simd"] }
 ```
 
 ## Safety & Supply Chain
@@ -143,10 +141,11 @@ The entire `zenzstd` crate is unconditionally `#![forbid(unsafe_code)]` — zero
 
 ### Production Supply Chain
 
+100% Imazen direct `[dependencies]` (3 direct, 8 transitive total; dev/test/bench dependencies excluded):
+
 - **Always (`no_std + alloc`):** [`enough`](https://crates.io/crates/enough) (`0.4`, zero-dep cooperative cancellation trait; `#![forbid(unsafe_code)]`).
 - **Optional (`simd`, default on):** [`archmage`](https://crates.io/crates/archmage) and [`magetypes`](https://crates.io/crates/magetypes) (Imazen token-gated runtime SIMD dispatch; never exposed in `zenzstd`'s public API).
-- **Optional (`dict_builder`, default off):** [`fastrand`](https://crates.io/crates/fastrand) (only for the legacy `ruzstd`-compatible `dictionary` module).
-- Zero C dependencies, zero build scripts in `zenzstd`, zero third-party codecs in `[dependencies]`.
+- Zero C dependencies, zero build scripts in `zenzstd`, zero third-party direct `[dependencies]`.
 
 
 ## Fuzzing

@@ -26,7 +26,7 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
     /// * Table description
     /// * Encoded data
     /// * Padding bits to fill up last byte
-    #[cfg(any(test, feature = "fuzz_exports"))]
+    #[cfg(any(test, fuzzing))]
     pub fn encode(&mut self, data: &[u8], with_table: bool) {
         let ok = self.try_encode(data, with_table);
         assert!(ok, "Huffman table description exceeded 127 bytes");
@@ -34,7 +34,7 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
 
     /// Fallible variant of [`Self::encode`]; returns `false` if the weight
     /// header cannot be represented in `< 128` bytes.
-    #[cfg(any(test, feature = "fuzz_exports"))]
+    #[cfg(any(test, fuzzing))]
     pub fn try_encode(&mut self, data: &[u8], with_table: bool) -> bool {
         let mut scratch = Vec::new();
         let mut fse_scratch = FSETable::empty();
@@ -296,7 +296,7 @@ pub struct HuffmanTable {
 }
 
 impl HuffmanTable {
-    #[cfg(any(test, feature = "fuzz_exports"))]
+    #[cfg(any(test, fuzzing))]
     pub fn build_from_data(data: &[u8]) -> Self {
         let mut counts = [0u32; 256];
         crate::encoding::simd::histogram(data, &mut counts);
@@ -309,7 +309,7 @@ impl HuffmanTable {
         Self::build_from_counts_u32(&counts[..=max_sym])
     }
 
-    #[cfg(any(test, feature = "fuzz_exports"))]
+    #[cfg(any(test, fuzzing))]
     pub fn build_from_counts(counts: &[usize]) -> Self {
         assert!(counts.len() <= 256);
         let mut counts32 = [0u32; 256];
@@ -589,7 +589,7 @@ impl HuffmanTable {
         Self::finish_from_sym_bits(&sym_bits, counts.len(), max_bits)
     }
 
-    #[cfg(any(test, feature = "fuzz_exports"))]
+    #[cfg(any(test, fuzzing))]
     pub fn build_from_weights(weights: &[usize]) -> Self {
         assert!(weights.len() <= 256);
         let mut weight_sum = 0usize;
@@ -720,7 +720,7 @@ impl HuffmanTable {
 }
 
 /// Assert that the provided value is greater than zero, and returns index of the first set bit
-#[cfg(any(test, feature = "fuzz_exports"))]
+#[cfg(any(test, fuzzing))]
 fn highest_bit_set(x: usize) -> usize {
     assert!(x > 0);
     usize::BITS as usize - x.leading_zeros() as usize

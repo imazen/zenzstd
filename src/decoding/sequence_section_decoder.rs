@@ -497,7 +497,6 @@ fn maybe_update_fse_tables(
                 source,
                 LL_MAX_LOG,
                 &LL_PACKED_BASE,
-                &LL_CODE_TABLE,
                 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
                 v3_tok,
             )?;

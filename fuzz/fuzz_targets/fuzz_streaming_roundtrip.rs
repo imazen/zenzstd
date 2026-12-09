@@ -3,8 +3,7 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use std::io::Write;
-use zenzstd::decoding::FrameDecoder;
-use zenzstd::encoding::{CompressionLevel, StreamingEncoder};
+use zenzstd::{CompressionLevel, Decompressor, Unstoppable, stream};
 
 #[derive(Debug, Arbitrary)]
 struct StreamingInput {
@@ -29,7 +28,7 @@ impl StreamingInput {
     }
 }
 
-// Stream-compress via StreamingEncoder with random write sizes,
+// Stream-compress via stream::Encoder with random write sizes,
 // then decompress and verify the output matches the input.
 fuzz_target!(|input: StreamingInput| {
     // Limit data size to avoid OOM
@@ -46,7 +45,7 @@ fuzz_target!(|input: StreamingInput| {
 
     // Stream-compress with random chunk sizes
     {
-        let mut encoder = StreamingEncoder::new(&mut compressed, level);
+        let mut encoder = stream::Encoder::new(&mut compressed, level);
         let mut offset = 0;
         let mut chunk_idx = 0;
 
@@ -65,10 +64,9 @@ fuzz_target!(|input: StreamingInput| {
     }
 
     // Decompress and verify
-    let mut decoder = FrameDecoder::new();
-    let mut decompressed = Vec::with_capacity(input.data.len());
-    decoder
-        .decode_all_to_vec(&compressed, &mut decompressed)
+    let mut decoder = Decompressor::new();
+    let decompressed = decoder
+        .decompress_to_vec(&compressed, Unstoppable)
         .expect("decompression of streaming-compressed data must succeed");
 
     assert_eq!(
