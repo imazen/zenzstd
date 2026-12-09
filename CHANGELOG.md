@@ -13,7 +13,7 @@ breaking changes bump the minor version.
 
 ## [0.2.0] - 2026-12-09
 
-Focused feature-surface cleanup (down to `std` and `simd`, with 100% Imazen direct production dependencies) and major encode speed-size Pareto advances across Fast, DFast, RowHash, and FSE — unconditionally `#![forbid(unsafe_code)]` and `#![no_std] + alloc`.
+Major encode speed-size Pareto advances across Fast, DFast, RowHash, and FSE — bringing steady-state compression within ~3–10% of C `libzstd 1.6.0` (matching or beating C on 4 KiB payloads and on Apple Silicon ARM64) at `0.96×–1.01×` C compression ratios — paired with a simplified 2-feature surface (`std`, `simd`) and 100% Imazen direct production dependencies.
 
 ### Breaking Changes
 - **Dropped `ruzstd-compat` feature:** Removed the opt-in legacy `ruzstd` compatibility surface (`decoding`, `encoding`, and `io` modules are now unconditionally `pub(crate)`, and legacy `Dictionary::decode_dict`, `EncoderDictionary::parse`, and legacy public fields were removed). Use the crate-root API (`compress`, `decompress`, `Compressor`, `Decompressor`, `CompressionLevel`, `DEFAULT_DECODE_OUTPUT_CAP`), `dict` (`EncoderDictionary`, `DecoderDictionary`, `train_from_samples`), and `stream` (`Encoder`, `Decoder`, `encode_all`, `decode_all`, `copy_encode`, `copy_decode`).
