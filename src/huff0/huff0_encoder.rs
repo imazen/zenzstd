@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use crate::{
     bit_io::BitWriter,
-    fse::fse_encoder::{self, FSEEncoder},
+    fse::fse_encoder::{self, FSETable},
 };
 
 /// Maximum Huffman code bit length allowed by the Zstandard specification.
@@ -37,18 +37,20 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
     #[cfg(any(test, feature = "fuzz_exports"))]
     pub fn try_encode(&mut self, data: &[u8], with_table: bool) -> bool {
         let mut scratch = Vec::new();
-        self.try_encode_with_scratch(data, with_table, &mut scratch)
+        let mut fse_scratch = FSETable::empty();
+        self.try_encode_with_scratch(data, with_table, &mut scratch, &mut fse_scratch)
     }
 
     /// Like [`Self::try_encode`], writing the bitstream into a persistent
-    /// never-shrinking `scratch` buffer to avoid per-block `memset` zero-fills.
+    /// never-shrinking `scratch` buffer and reusing `fse_scratch` for weight encoding.
     pub fn try_encode_with_scratch(
         &mut self,
         data: &[u8],
         with_table: bool,
         scratch: &mut Vec<u8>,
+        fse_scratch: &mut FSETable,
     ) -> bool {
-        if with_table && !self.write_table() {
+        if with_table && !self.write_table(fse_scratch) {
             return false;
         }
         Self::encode_stream_with_scratch(self.table, self.writer, data, scratch);
@@ -71,17 +73,19 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
     #[allow(dead_code)]
     pub fn try_encode4x(&mut self, data: &[u8], with_table: bool) -> bool {
         let mut scratch = Vec::new();
-        self.try_encode4x_with_scratch(data, with_table, &mut scratch)
+        let mut fse_scratch = FSETable::empty();
+        self.try_encode4x_with_scratch(data, with_table, &mut scratch, &mut fse_scratch)
     }
 
     /// Like [`Self::try_encode4x`], reusing `scratch` across all 4 streams and
-    /// across blocks without re-zeroing.
+    /// `fse_scratch` across blocks without per-block allocations or re-zeroing.
     #[inline(never)]
     pub fn try_encode4x_with_scratch(
         &mut self,
         data: &[u8],
         with_table: bool,
         scratch: &mut Vec<u8>,
+        fse_scratch: &mut FSETable,
     ) -> bool {
         assert!(data.len() >= 4);
 
@@ -93,7 +97,7 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         let src4 = &data[split_size * 3..];
 
         // Write table description
-        if with_table && !self.write_table() {
+        if with_table && !self.write_table(fse_scratch) {
             return false;
         }
 
@@ -175,7 +179,7 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
     }
 
     #[inline(never)]
-    fn write_table(&mut self) -> bool {
+    fn write_table(&mut self, fse_scratch: &mut FSETable) -> bool {
         let (weights_buf, len) = self.weights();
         // Do not encode the last symbol's weight; the decoder infers it from Kraft sum.
         let weights = &weights_buf[..len - 1];
@@ -186,11 +190,22 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         let reset_idx = self.writer.index();
         self.writer.write_bits(0u8, 8);
         let idx_before = self.writer.index();
-        let mut encoder = FSEEncoder::new(
-            fse_encoder::build_table_from_data(weights.iter().copied(), 6, true),
-            self.writer,
-        );
-        encoder.encode_interleaved(weights);
+        // Huffman weights are bounded by `MAX_HUFF_BITS = 11` (< 16), so count
+        // and normalize directly in 16-entry stack arrays and reuse `fse_scratch`.
+        let mut counts = [0usize; 16];
+        let mut max_sym = 0usize;
+        for &w in weights {
+            let s = (w as usize) & 15;
+            counts[s] += 1;
+            if s > max_sym {
+                max_sym = s;
+            }
+        }
+        let mut probs = [0i32; 16];
+        let probs_slice = &mut probs[..=max_sym];
+        let acc_log = fse_encoder::normalize_counts_into(&counts[..=max_sym], 6, true, probs_slice);
+        fse_encoder::build_table_from_probabilities_into(fse_scratch, probs_slice, acc_log);
+        fse_encoder::encode_interleaved_with_table(fse_scratch, self.writer, weights);
         let encoded_len = (self.writer.index() - idx_before) / 8;
         // If direct 4-bit encoding is valid (<= 128 weights) and no larger than
         // FSE (or if FSE reached >= 128 bytes), emit direct weights instead.
@@ -598,8 +613,9 @@ impl HuffmanTable {
     pub(crate) fn write_table_bytes(&self) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(128);
         let mut writer = BitWriter::from(&mut out);
+        let mut fse_scratch = FSETable::empty();
         let mut enc = HuffmanEncoder::new(self, &mut writer);
-        if !enc.write_table() {
+        if !enc.write_table(&mut fse_scratch) {
             return None;
         }
         writer.flush();

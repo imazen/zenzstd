@@ -1,17 +1,18 @@
 use crate::bit_io::BitWriter;
 use alloc::vec::Vec;
 
+#[cfg(any(test, feature = "fuzz_exports"))]
 pub(crate) struct FSEEncoder<'output, V: AsMut<Vec<u8>>> {
     pub(super) table: FSETable,
     writer: &'output mut BitWriter<V>,
 }
 
+#[cfg(any(test, feature = "fuzz_exports"))]
 impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
     pub fn new(table: FSETable, writer: &mut BitWriter<V>) -> FSEEncoder<'_, V> {
         FSEEncoder { table, writer }
     }
 
-    #[cfg(any(test, feature = "fuzz_exports"))]
     pub fn into_table(self) -> FSETable {
         self.table
     }
@@ -22,7 +23,6 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
     /// * Encoded data
     /// * Last state index
     /// * Padding bits to fill up last byte
-    #[cfg(any(test, feature = "fuzz_exports"))]
     pub fn encode(&mut self, data: &[u8]) {
         self.write_table();
 
@@ -43,74 +43,67 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
         }
     }
 
-    /// Encodes the data using the provided table but with two interleaved streams
-    /// Writes
-    /// * Table description
-    /// * Encoded data with two interleaved states
-    /// * Both Last state indexes
-    /// * Padding bits to fill up last byte
-    pub fn encode_interleaved(&mut self, data: &[u8]) {
-        self.write_table();
-
-        let mut state_1 = self.table.start_state_idx(data[data.len() - 1]);
-        let mut state_2 = self.table.start_state_idx(data[data.len() - 2]);
-
-        // The first two symbols are represented by the start states
-        // Then encode the state transitions for two symbols at a time
-        let mut idx = data.len() - 4;
-        loop {
-            {
-                let x = data[idx + 1];
-                let (next_idx, diff, nb) = self.table.encode_symbol(x, state_1);
-                self.writer.write_bits(diff as u64, nb);
-                state_1 = next_idx;
-            }
-            {
-                let x = data[idx];
-                let (next_idx, diff, nb) = self.table.encode_symbol(x, state_2);
-                self.writer.write_bits(diff as u64, nb);
-                state_2 = next_idx;
-            }
-
-            if idx < 2 {
-                break;
-            }
-            idx -= 2;
-        }
-
-        // Determine if we have an even or odd number of symbols to encode
-        // If odd we need to encode the last states transition and encode the final states in the flipped order
-        if idx == 1 {
-            let x = data[0];
-            let (next_idx, diff, nb) = self.table.encode_symbol(x, state_1);
-            self.writer.write_bits(diff as u64, nb);
-            state_1 = next_idx;
-
-            self.writer
-                .write_bits(state_2 as u64, self.acc_log() as usize);
-            self.writer
-                .write_bits(state_1 as u64, self.acc_log() as usize);
-        } else {
-            self.writer
-                .write_bits(state_1 as u64, self.acc_log() as usize);
-            self.writer
-                .write_bits(state_2 as u64, self.acc_log() as usize);
-        }
-
-        let bits_to_fill = self.writer.misaligned();
-        if bits_to_fill == 0 {
-            self.writer.write_bits(1u32, 8);
-        } else {
-            self.writer.write_bits(1u32, bits_to_fill);
-        }
-    }
-
     fn write_table(&mut self) {
         self.table.write_table(self.writer);
     }
 
     pub(super) fn acc_log(&self) -> u8 {
         self.table.acc_log()
+    }
+}
+
+/// Encode `data` with two interleaved FSE streams using a borrowed `FSETable`
+/// (zero table copies or allocations; used by Huffman weight header encoding).
+pub(crate) fn encode_interleaved_with_table<V: AsMut<Vec<u8>>>(
+    table: &FSETable,
+    writer: &mut BitWriter<V>,
+    data: &[u8],
+) {
+    table.write_table(writer);
+
+    let mut state_1 = table.start_state_idx(data[data.len() - 1]);
+    let mut state_2 = table.start_state_idx(data[data.len() - 2]);
+
+    let mut idx = data.len() - 4;
+    loop {
+        {
+            let x = data[idx + 1];
+            let (next_idx, diff, nb) = table.encode_symbol(x, state_1);
+            writer.write_bits(diff as u64, nb);
+            state_1 = next_idx;
+        }
+        {
+            let x = data[idx];
+            let (next_idx, diff, nb) = table.encode_symbol(x, state_2);
+            writer.write_bits(diff as u64, nb);
+            state_2 = next_idx;
+        }
+
+        if idx < 2 {
+            break;
+        }
+        idx -= 2;
+    }
+
+    let acc_log = table.acc_log() as usize;
+    if idx == 1 {
+        let x = data[0];
+        let (next_idx, diff, nb) = table.encode_symbol(x, state_1);
+        writer.write_bits(diff as u64, nb);
+        state_1 = next_idx;
+
+        writer.write_bits(state_2 as u64, acc_log);
+        writer.write_bits(state_1 as u64, acc_log);
+    } else {
+        writer.write_bits(state_1 as u64, acc_log);
+        writer.write_bits(state_2 as u64, acc_log);
+    }
+
+    let bits_to_fill = writer.misaligned();
+    if bits_to_fill == 0 {
+        writer.write_bits(1u32, 8);
+    } else {
+        writer.write_bits(1u32, bits_to_fill);
     }
 }
 
@@ -132,14 +125,17 @@ pub(super) struct SymEncode {
 
 #[derive(Debug, Clone)]
 pub struct FSETable {
-    /// Per-symbol O(1) encoding parameters, indexed by symbol byte.
-    pub(super) syms: [SymEncode; 256],
     /// Compact hot-loop encoding table for sequence symbols `0..64`:
     /// low 32 bits = `delta_nb_bits`, high 32 bits = `delta_find_state as u32`.
-    /// Fits in 512 bytes (8 cache lines) vs 4096 bytes for `syms`.
+    /// Fits in 512 bytes (8 cache lines).
     pub(super) syms_fast: [u64; 64],
+    /// Per-symbol O(1) encoding parameters (`len == probs.len()`, typically 12..53
+    /// in zstd). Reused in-place via `build_table_from_probabilities_into` with
+    /// zero per-block heap allocations or 4 KiB memsets.
+    pub(super) syms: Vec<SymEncode>,
     /// Flat state table storing `table_size + table_idx` values, padded to at
     /// least 512 entries when `table_size <= 512` for bounds-check-free indexing.
+    /// Reused in-place with zero per-block heap allocations.
     pub(super) state_table: Vec<u16>,
     /// Table size (`1 << acc_log`).
     pub(crate) table_size: usize,
@@ -148,20 +144,54 @@ pub struct FSETable {
 }
 
 impl FSETable {
+    /// Construct an empty reusable `FSETable` slot with zero heap allocations.
+    pub(crate) fn empty() -> Self {
+        Self {
+            syms_fast: [0u64; 64],
+            syms: Vec::new(),
+            state_table: Vec::new(),
+            table_size: 1,
+            acc_log_val: 0,
+        }
+    }
+
+    /// Copy `other` into `self`, reusing `Vec` capacities with zero allocations once warm.
+    pub(crate) fn copy_from(&mut self, other: &FSETable) {
+        self.syms_fast = other.syms_fast;
+        self.syms.clear();
+        self.syms.extend_from_slice(&other.syms);
+        self.state_table.clear();
+        self.state_table.extend_from_slice(&other.state_table);
+        self.table_size = other.table_size;
+        self.acc_log_val = other.acc_log_val;
+    }
+
+    /// Reconfigure `self` in-place as a zero-bit RLE pseudo-table (`acc_log == 0`,
+    /// `table_size == 1`) with zero allocations once warm.
+    pub(crate) fn set_rle(&mut self, symbol: u8) {
+        let idx = symbol as usize;
+        self.syms.clear();
+        self.syms.resize(idx + 1, SymEncode::default());
+        self.syms[idx].probability = 1;
+        self.syms_fast[idx & 63] = 0;
+        if self.state_table.len() < 512 {
+            self.state_table.resize(512, 0);
+        } else {
+            self.state_table[0] = 0;
+        }
+        self.table_size = 1;
+        self.acc_log_val = 0;
+    }
+
     /// Construct a zero-bit RLE pseudo-table (`acc_log == 0`, `table_size == 1`)
     /// for RFC 8878 `RLE_Mode` sequence sections where every sequence shares a
     /// single symbol code. `encode_state_512` emits 0 bits per transition and
     /// 0 final state bits with zero branches in the hot loop.
+    #[allow(dead_code)]
     pub(crate) fn new_rle(symbol: u8) -> Self {
-        let mut syms = [SymEncode::default(); 256];
-        syms[symbol as usize].probability = 1;
-        Self {
-            syms,
-            syms_fast: [0u64; 64],
-            state_table: alloc::vec![0u16; 512],
-            table_size: 1,
-            acc_log_val: 0,
-        }
+        let mut t = Self::empty();
+        t.set_rle(symbol);
+        t
     }
 
     /// O(1) branchless FSE state transition on `table_idx` in `0..table_size`:
@@ -227,7 +257,7 @@ impl FSETable {
     /// Positive values are the normalized count.
     #[inline(always)]
     pub(crate) fn symbol_probability(&self, symbol: u8) -> i32 {
-        self.syms[symbol as usize].probability
+        self.syms.get(symbol as usize).map_or(0, |s| s.probability)
     }
 
     /// Compute the exact serialized table description size in bits without
@@ -318,6 +348,7 @@ impl FSETable {
     }
 }
 
+#[cfg(any(test, feature = "fuzz_exports"))]
 pub fn build_table_from_data(
     data: impl Iterator<Item = u8>,
     max_log: u8,
@@ -479,6 +510,7 @@ pub(crate) fn normalize_counts_into(
     acc_log
 }
 
+#[cfg(any(test, feature = "fuzz_exports"))]
 pub(crate) fn build_table_from_counts(
     counts: &[usize],
     max_log: u8,
@@ -570,11 +602,33 @@ pub(crate) fn build_dict_table_from_counts(counts: &[usize], max_log: u8) -> FSE
 }
 
 pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSETable {
+    let mut table = FSETable::empty();
+    build_table_from_probabilities_into(&mut table, probs, acc_log);
+    table
+}
+
+/// Populate `table` in-place from normalized `probs` and `acc_log`, reusing
+/// `table.syms` and `table.state_table` capacities with zero heap allocations
+/// and clearing only `probs.len()` symbol entries.
+pub(crate) fn build_table_from_probabilities_into(
+    table: &mut FSETable,
+    probs: &[i32],
+    acc_log: u8,
+) {
     let table_size = 1usize << acc_log;
-    let mut syms = [SymEncode::default(); 256];
-    // Pad small tables to 512 entries so sequence encoding can index `&[u16; 512]`
-    // with `& 511` and zero bounds checks.
-    let mut state_table = alloc::vec![0u16; table_size.max(512)];
+    let n_syms = probs.len();
+
+    table.syms.clear();
+    table.syms.resize(n_syms, SymEncode::default());
+    // Pad small tables to 512 entries once so sequence encoding can index
+    // `&[u16; 512]` with `& 511` and zero bounds checks (zero memset on reuse).
+    let need_st = table_size.max(512);
+    if table.state_table.len() < need_st {
+        table.state_table.resize(need_st, 0);
+    }
+    let syms = table.syms.as_mut_slice();
+    let syms_fast = &mut table.syms_fast;
+    let state_table = table.state_table.as_mut_slice();
 
     // Step 1: assign each table index 0..table_size to its symbol in O(table_size).
     let mut sym_at_stack = [0u8; 512];
@@ -617,15 +671,26 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
     }
 
     // Step 2: compute per-symbol prefix offsets and branchless transition metadata.
-    let mut syms_fast = [0u64; 64];
-    let mut sym_offset = [0u32; 256];
+    // Use compact `u16` stack buffers (`table_size <= 32768`); common zstd tables
+    // have `n_syms <= 64` (128 bytes on stack vs 2048 bytes for `[u32; 256]`).
+    let mut sym_offset_64 = [0u16; 64];
+    let mut cursor_64 = [0u16; 64];
+    let mut sym_offset_256 = [0u16; 256];
+    let mut cursor_256 = [0u16; 256];
+    let (sym_offset, cursor): (&mut [u16], &mut [u16]) = if n_syms <= 64 {
+        (&mut sym_offset_64[..n_syms], &mut cursor_64[..n_syms])
+    } else {
+        (&mut sym_offset_256[..n_syms], &mut cursor_256[..n_syms])
+    };
+
     let mut offset = 0u32;
     let ts32 = table_size as u32;
     for (symbol, &prob) in probs.iter().enumerate() {
         if prob == 0 {
             continue;
         }
-        sym_offset[symbol] = offset;
+        sym_offset[symbol] = offset as u16;
+        cursor[symbol] = offset as u16;
         if prob == -1 {
             syms[symbol].delta_nb_bits = ((acc_log as u32) << 16) - ts32;
             syms[symbol].delta_find_state = offset as i32 - 1;
@@ -655,14 +720,11 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
     debug_assert_eq!(offset as usize, table_size);
 
     // Step 3: single linear scan over `sym_at[0..table_size]` places every
-    // `table_size + table_idx` directly at `sym_offset[s] + k` (zero sorting,
-    // zero branching: double-states naturally occupy `[offset..offset+dbl)` and
-    // single-states occupy `[offset+dbl..offset+p)`).
-    let mut cursor = sym_offset;
+    // `table_size + table_idx` directly at `sym_offset[s] + k`.
     for (table_idx, &sym) in sym_at.iter().enumerate() {
         let s = sym as usize;
         let slot = cursor[s] as usize;
-        cursor[s] = (slot + 1) as u32;
+        cursor[s] = (slot + 1) as u16;
         state_table[slot] = (table_size + table_idx) as u16;
     }
 
@@ -672,13 +734,8 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
         }
     }
 
-    FSETable {
-        syms,
-        syms_fast,
-        state_table,
-        table_size,
-        acc_log_val: acc_log,
-    }
+    table.table_size = table_size;
+    table.acc_log_val = acc_log;
 }
 
 /// Calculate the position of the next entry of the table given the current

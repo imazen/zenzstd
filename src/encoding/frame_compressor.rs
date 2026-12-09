@@ -50,24 +50,90 @@ pub struct FrameCompressor<R: Read, W: Write, M: Matcher> {
     hasher: XxHash64,
 }
 
+/// Ping-pong pair of reusable `FSETable`s (`active` in `0..2` = previous table,
+/// `2` = none). Committing a newly built table or resetting between frames is a
+/// single byte write with zero heap allocations and zero struct copies.
+pub(crate) struct FseTableSlot {
+    tables: [FSETable; 2],
+    active: u8,
+}
+
+impl FseTableSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            tables: [FSETable::empty(), FSETable::empty()],
+            active: 2,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn previous(&self) -> Option<&FSETable> {
+        if self.active < 2 {
+            Some(&self.tables[self.active as usize])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn scratch_idx(&self) -> usize {
+        if self.active == 0 { 1 } else { 0 }
+    }
+
+    #[inline]
+    pub(crate) fn split_prev_and_scratch(&mut self) -> (Option<&FSETable>, &mut FSETable) {
+        let (t0, t1) = self.tables.split_at_mut(1);
+        match self.active {
+            0 => (Some(&t0[0]), &mut t1[0]),
+            1 => (Some(&t1[0]), &mut t0[0]),
+            _ => (None, &mut t0[0]),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn scratch_ref(&self) -> &FSETable {
+        &self.tables[self.scratch_idx()]
+    }
+
+    #[inline]
+    pub(crate) fn commit_scratch(&mut self) {
+        self.active = self.scratch_idx() as u8;
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.active = 2;
+    }
+
+    pub(crate) fn set_from_option(&mut self, table: Option<&FSETable>) {
+        match table {
+            Some(t) => {
+                self.tables[0].copy_from(t);
+                self.active = 0;
+            }
+            None => self.active = 2,
+        }
+    }
+}
+
 pub(crate) struct FseTables {
     pub(crate) ll_default: FSETable,
-    pub(crate) ll_previous: Option<FSETable>,
+    pub(crate) ll_slot: FseTableSlot,
     pub(crate) ml_default: FSETable,
-    pub(crate) ml_previous: Option<FSETable>,
+    pub(crate) ml_slot: FseTableSlot,
     pub(crate) of_default: FSETable,
-    pub(crate) of_previous: Option<FSETable>,
+    pub(crate) of_slot: FseTableSlot,
 }
 
 impl FseTables {
     pub fn new() -> Self {
         Self {
             ll_default: default_ll_table(),
-            ll_previous: None,
+            ll_slot: FseTableSlot::new(),
             ml_default: default_ml_table(),
-            ml_previous: None,
+            ml_slot: FseTableSlot::new(),
             of_default: default_of_table(),
-            of_previous: None,
+            of_slot: FseTableSlot::new(),
         }
     }
 }
@@ -78,6 +144,8 @@ impl FseTables {
 pub(crate) struct EntropyScratch {
     pub(crate) last_huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
     pub(crate) fse_tables: FseTables,
+    /// Reusable FSE table scratch for Huffman weight header encoding (zero allocs).
+    pub(crate) huff_fse_scratch: FSETable,
     /// Persistent never-shrinking bitstream scratch buffer shared by Huffman
     /// and FSE sequence encoders (avoids per-block `memset` zero-fills).
     pub(crate) block_scratch: Vec<u8>,
@@ -102,6 +170,7 @@ impl EntropyScratch {
         Self {
             last_huff_table: None,
             fse_tables: FseTables::new(),
+            huff_fse_scratch: FSETable::empty(),
             block_scratch: Vec::new(),
             lit_buf: Vec::new(),
             seq_buf: Vec::new(),
@@ -122,22 +191,34 @@ impl EntropyScratch {
                     self.huff_dirty = false;
                 }
                 if self.ll_dirty {
-                    self.fse_tables.ll_previous = dict.fse_ll.clone();
+                    self.fse_tables
+                        .ll_slot
+                        .set_from_option(dict.fse_ll.as_ref());
                     self.ll_dirty = false;
                 }
                 if self.ml_dirty {
-                    self.fse_tables.ml_previous = dict.fse_ml.clone();
+                    self.fse_tables
+                        .ml_slot
+                        .set_from_option(dict.fse_ml.as_ref());
                     self.ml_dirty = false;
                 }
                 if self.of_dirty {
-                    self.fse_tables.of_previous = dict.fse_of.clone();
+                    self.fse_tables
+                        .of_slot
+                        .set_from_option(dict.fse_of.as_ref());
                     self.of_dirty = false;
                 }
             } else {
                 self.last_huff_table = dict.huff_table.clone();
-                self.fse_tables.ll_previous = dict.fse_ll.clone();
-                self.fse_tables.ml_previous = dict.fse_ml.clone();
-                self.fse_tables.of_previous = dict.fse_of.clone();
+                self.fse_tables
+                    .ll_slot
+                    .set_from_option(dict.fse_ll.as_ref());
+                self.fse_tables
+                    .ml_slot
+                    .set_from_option(dict.fse_ml.as_ref());
+                self.fse_tables
+                    .of_slot
+                    .set_from_option(dict.fse_of.as_ref());
                 self.loaded_dict_uid = dict.uid;
                 self.huff_dirty = false;
                 self.ll_dirty = false;
@@ -147,9 +228,9 @@ impl EntropyScratch {
         } else {
             self.loaded_dict_uid = 0;
             self.last_huff_table = None;
-            self.fse_tables.ll_previous = None;
-            self.fse_tables.ml_previous = None;
-            self.fse_tables.of_previous = None;
+            self.fse_tables.ll_slot.clear();
+            self.fse_tables.ml_slot.clear();
+            self.fse_tables.of_slot.clear();
             self.huff_dirty = true;
             self.ll_dirty = true;
             self.ml_dirty = true;

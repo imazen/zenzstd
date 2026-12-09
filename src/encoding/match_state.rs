@@ -801,10 +801,9 @@ impl MatchState {
                 (ll, Some(final_rep))
             }
             Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => {
-                literals.clear();
                 if use_row_hash(params) {
                     let row_table = self.row_hash.as_mut().unwrap();
-                    super::zstd_lazy::compress_row_dict_ext_into(
+                    let (ll, final_rep) = super::zstd_lazy::compress_row_dict_ext_into(
                         full_prefix,
                         block_start,
                         buf_base,
@@ -815,7 +814,9 @@ impl MatchState {
                         literals,
                         sequences,
                     );
+                    (ll, Some(final_rep))
                 } else {
+                    literals.clear();
                     let block = match params.strategy {
                         Strategy::Greedy => super::zstd_lazy::compress_greedy_dict_ext(
                             full_prefix,
@@ -848,8 +849,8 @@ impl MatchState {
                     };
                     *literals = block.literals;
                     *sequences = block.sequences;
+                    (literals.len(), None)
                 }
-                (literals.len(), None)
             }
             Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
                 unreachable!()
@@ -943,10 +944,9 @@ impl MatchState {
                 (ll, Some(final_rep))
             }
             Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => {
-                literals.clear();
                 if use_row_hash(params) {
                     let row_table = self.row_hash.as_mut().unwrap();
-                    super::zstd_lazy::compress_row_dict_ext_into(
+                    let (ll, final_rep) = super::zstd_lazy::compress_row_dict_ext_into(
                         &self.history,
                         dict_len,
                         buf_base,
@@ -957,7 +957,9 @@ impl MatchState {
                         literals,
                         sequences,
                     );
+                    (ll, Some(final_rep))
                 } else {
+                    literals.clear();
                     let block = match params.strategy {
                         Strategy::Greedy => super::zstd_lazy::compress_greedy_dict_ext(
                             &self.history,
@@ -990,8 +992,8 @@ impl MatchState {
                     };
                     *literals = block.literals;
                     *sequences = block.sequences;
+                    (literals.len(), None)
                 }
-                (literals.len(), None)
             }
             Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
                 unreachable!()

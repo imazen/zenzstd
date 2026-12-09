@@ -2,10 +2,10 @@ use alloc::vec::Vec;
 
 use crate::{
     bit_io::BitWriter,
-    encoding::frame_compressor::{CompressState, EntropyScratch},
+    encoding::frame_compressor::{CompressState, EntropyScratch, FseTableSlot},
     encoding::{Matcher, Sequence},
     fse::fse_encoder::{
-        FSETable, build_table_from_probabilities, normalize_counts_into,
+        FSETable, build_table_from_probabilities_into, normalize_counts_into,
         table_description_bits_from_probs,
     },
     huff0::huff0_encoder,
@@ -56,31 +56,47 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     } else {
         encode_seqnum(sequences.len(), &mut writer);
 
-        // Choose the tables
-        let ll_mode = choose_table(
-            state.entropy.fse_tables.ll_previous.as_ref(),
+        // Choose the tables directly into reusable ping-pong slots.
+        let ll_choice = choose_table_into(
+            &mut state.entropy.fse_tables.ll_slot,
             &state.entropy.fse_tables.ll_default,
             sequences.iter().map(|seq| encode_literal_length(seq.ll).0),
             9,
         );
-        let ml_mode = choose_table(
-            state.entropy.fse_tables.ml_previous.as_ref(),
+        let ml_choice = choose_table_into(
+            &mut state.entropy.fse_tables.ml_slot,
             &state.entropy.fse_tables.ml_default,
             sequences.iter().map(|seq| encode_match_len(seq.ml).0),
             9,
         );
-        let of_mode = choose_table(
-            state.entropy.fse_tables.of_previous.as_ref(),
+        let of_choice = choose_table_into(
+            &mut state.entropy.fse_tables.of_slot,
             &state.entropy.fse_tables.of_default,
             sequences.iter().map(|seq| encode_offset(seq.of).0),
             8,
         );
 
-        writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
+        let ll_table = resolve_table(
+            ll_choice,
+            &state.entropy.fse_tables.ll_default,
+            &state.entropy.fse_tables.ll_slot,
+        );
+        let ml_table = resolve_table(
+            ml_choice,
+            &state.entropy.fse_tables.ml_default,
+            &state.entropy.fse_tables.ml_slot,
+        );
+        let of_table = resolve_table(
+            of_choice,
+            &state.entropy.fse_tables.of_default,
+            &state.entropy.fse_tables.of_slot,
+        );
 
-        encode_table(&ll_mode, &mut writer);
-        encode_table(&of_mode, &mut writer);
-        encode_table(&ml_mode, &mut writer);
+        writer.write_bits(encode_fse_table_modes(ll_choice, ml_choice, of_choice), 8);
+
+        encode_table(ll_choice, ll_table, &mut writer);
+        encode_table(of_choice, of_table, &mut writer);
+        encode_table(ml_choice, ml_table, &mut writer);
 
         encode_sequences_raw(
             sequences.len(),
@@ -89,67 +105,73 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 (s.ll, s.ml, s.of)
             },
             &mut writer,
-            ll_mode.as_ref(),
-            ml_mode.as_ref(),
-            of_mode.as_ref(),
+            ll_table,
+            ml_table,
+            of_table,
         );
 
-        let ll_new = ll_mode.into_owned_update();
-        let ml_new = ml_mode.into_owned_update();
-        let of_new = of_mode.into_owned_update();
-        if let Some(opt) = ll_new {
-            state.entropy.fse_tables.ll_previous = opt;
-            state.entropy.ll_dirty = true;
-        }
-        if let Some(opt) = ml_new {
-            state.entropy.fse_tables.ml_previous = opt;
-            state.entropy.ml_dirty = true;
-        }
-        if let Some(opt) = of_new {
-            state.entropy.fse_tables.of_previous = opt;
-            state.entropy.of_dirty = true;
-        }
+        commit_fse_slot(
+            ll_choice,
+            &mut state.entropy.fse_tables.ll_slot,
+            &mut state.entropy.ll_dirty,
+        );
+        commit_fse_slot(
+            ml_choice,
+            &mut state.entropy.fse_tables.ml_slot,
+            &mut state.entropy.ml_dirty,
+        );
+        commit_fse_slot(
+            of_choice,
+            &mut state.entropy.fse_tables.of_slot,
+            &mut state.entropy.of_dirty,
+        );
     }
     writer.flush();
 }
 
-#[derive(Clone)]
-#[allow(clippy::large_enum_variant)]
-enum FseTableMode<'a> {
-    Predefined(&'a FSETable),
-    Rle(u8, FSETable),
-    Encoded(FSETable),
-    RepeateLast(&'a FSETable),
+#[derive(Clone, Copy)]
+enum FseTableChoice {
+    Predefined,
+    Rle(u8),
+    Encoded,
+    RepeatLast,
 }
 
-impl FseTableMode<'_> {
-    pub fn as_ref(&self) -> &FSETable {
-        match self {
-            Self::Predefined(t) => t,
-            Self::Rle(_, t) => t,
-            Self::RepeateLast(t) => t,
-            Self::Encoded(t) => t,
-        }
-    }
-
-    /// Returns `Some(new_prev)` when `previous` should be updated, or `None`
-    /// when `RepeateLast` keeps the existing `previous` table untouched (zero clone).
-    fn into_owned_update(self) -> Option<Option<FSETable>> {
-        match self {
-            Self::Encoded(table) | Self::Rle(_, table) => Some(Some(table)),
-            Self::RepeateLast(_) => None,
-            Self::Predefined(_) => Some(None),
-        }
-    }
-}
-
-fn choose_table<'a>(
-    previous: Option<&'a FSETable>,
+#[inline]
+fn resolve_table<'a>(
+    choice: FseTableChoice,
     default_table: &'a FSETable,
+    slot: &'a FseTableSlot,
+) -> &'a FSETable {
+    match choice {
+        FseTableChoice::Predefined => default_table,
+        FseTableChoice::RepeatLast => slot.previous().unwrap(),
+        FseTableChoice::Rle(_) | FseTableChoice::Encoded => slot.scratch_ref(),
+    }
+}
+
+#[inline]
+fn commit_fse_slot(choice: FseTableChoice, slot: &mut FseTableSlot, dirty: &mut bool) {
+    match choice {
+        FseTableChoice::Encoded | FseTableChoice::Rle(_) => {
+            slot.commit_scratch();
+            *dirty = true;
+        }
+        FseTableChoice::Predefined => {
+            slot.clear();
+            *dirty = true;
+        }
+        FseTableChoice::RepeatLast => {}
+    }
+}
+
+fn choose_table_into(
+    slot: &mut FseTableSlot,
+    default_table: &FSETable,
     data: impl Iterator<Item = u8>,
     max_log: u8,
-) -> FseTableMode<'a> {
-    let mut counts = [0usize; 256];
+) -> FseTableChoice {
+    let mut counts = [0usize; 64];
     let mut total = 0usize;
     let mut max_symbol = 0usize;
     for sym in data {
@@ -161,17 +183,25 @@ fn choose_table<'a>(
         }
     }
     if total == 0 {
-        return FseTableMode::Predefined(default_table);
+        return FseTableChoice::Predefined;
     }
-    choose_table_from_counts(previous, default_table, &counts[..=max_symbol], max_log)
+    let (previous, scratch) = slot.split_prev_and_scratch();
+    choose_table_from_counts_into(
+        previous,
+        default_table,
+        &counts[..=max_symbol],
+        max_log,
+        scratch,
+    )
 }
 
-fn choose_table_from_counts<'a>(
-    previous: Option<&'a FSETable>,
-    default_table: &'a FSETable,
+fn choose_table_from_counts_into(
+    previous: Option<&FSETable>,
+    default_table: &FSETable,
     counts_slice: &[usize],
     max_log: u8,
-) -> FseTableMode<'a> {
+    scratch: &mut FSETable,
+) -> FseTableChoice {
     // Single-symbol case: emit RFC 8878 RLE_Mode (1-byte header, 0 FSE bits/seq),
     // or Repeat_Mode (0-byte header, 0 FSE bits/seq) if the previous table was
     // already an RLE table for the exact same symbol!
@@ -188,10 +218,11 @@ fn choose_table_from_counts<'a>(
     if distinct <= 1 {
         if let Some(prev) = previous {
             if prev.acc_log() == 0 && prev.symbol_probability(single_sym) > 0 {
-                return FseTableMode::RepeateLast(prev);
+                return FseTableChoice::RepeatLast;
             }
         }
-        return FseTableMode::Rle(single_sym, FSETable::new_rle(single_sym));
+        scratch.set_rle(single_sym);
+        return FseTableChoice::Rle(single_sym);
     }
 
     // Estimate zero-overhead existing tables first. On very small blocks
@@ -208,15 +239,15 @@ fn choose_table_from_counts<'a>(
         };
         if best_existing < usize::MAX && best_existing <= total * 5 + 32 {
             return if is_repeat {
-                FseTableMode::RepeateLast(previous.unwrap())
+                FseTableChoice::RepeatLast
             } else {
-                FseTableMode::Predefined(default_table)
+                FseTableChoice::Predefined
             };
         }
     }
 
-    // Normalize probabilities on the stack first so we only pay for full
-    // `FSETable` construction (4 KiB + heap Vec) if Encoded actually wins!
+    // Normalize probabilities on the stack first so we only populate `scratch`
+    // in-place if Encoded actually wins!
     // LL (<=36), ML (<=53), and OF (<=32) always fit in 64 entries.
     let mut probs_buf = [0i32; 64];
     let probs_slice = &mut probs_buf[..counts_slice.len()];
@@ -229,7 +260,7 @@ fn choose_table_from_counts<'a>(
 
     // Pick the cheapest option (preserving exact tie-breaking: Repeat >= Predefined >= Encoded).
     let mut best_cost = new_cost;
-    let mut choice = 0u8; // 0 = Encoded, 1 = Predefined, 2 = RepeateLast
+    let mut choice = 0u8; // 0 = Encoded, 1 = Predefined, 2 = RepeatLast
 
     if default_cost <= best_cost {
         best_cost = default_cost;
@@ -243,9 +274,12 @@ fn choose_table_from_counts<'a>(
     }
 
     match choice {
-        1 => FseTableMode::Predefined(default_table),
-        2 => FseTableMode::RepeateLast(previous.unwrap()),
-        _ => FseTableMode::Encoded(build_table_from_probabilities(probs_slice, acc_log)),
+        1 => FseTableChoice::Predefined,
+        2 => FseTableChoice::RepeatLast,
+        _ => {
+            build_table_from_probabilities_into(scratch, probs_slice, acc_log);
+            FseTableChoice::Encoded
+        }
     }
 }
 
@@ -332,29 +366,28 @@ static INVERSE_PROBABILITY_LOG256: [u16; 256] = [
     37, 36, 34, 33, 31, 30, 28, 26, 25, 23, 22, 20, 19, 17, 16, 14, 13, 11, 10, 8, 7, 5, 4, 2, 1,
 ];
 
-fn encode_table(mode: &FseTableMode<'_>, writer: &mut BitWriter<&mut Vec<u8>>) {
-    match mode {
-        FseTableMode::Predefined(_) => {}
-        FseTableMode::Rle(sym, _) => writer.write_bits(*sym, 8),
-        FseTableMode::RepeateLast(_) => {}
-        FseTableMode::Encoded(table) => table.write_table(writer),
+fn encode_table(choice: FseTableChoice, table: &FSETable, writer: &mut BitWriter<&mut Vec<u8>>) {
+    match choice {
+        FseTableChoice::Predefined | FseTableChoice::RepeatLast => {}
+        FseTableChoice::Rle(sym) => writer.write_bits(sym, 8),
+        FseTableChoice::Encoded => table.write_table(writer),
     }
 }
 
 fn encode_fse_table_modes(
-    ll_mode: &FseTableMode<'_>,
-    ml_mode: &FseTableMode<'_>,
-    of_mode: &FseTableMode<'_>,
+    ll_choice: FseTableChoice,
+    ml_choice: FseTableChoice,
+    of_choice: FseTableChoice,
 ) -> u8 {
-    fn mode_to_bits(mode: &FseTableMode<'_>) -> u8 {
-        match mode {
-            FseTableMode::Predefined(_) => 0,
-            FseTableMode::Rle(_, _) => 1,
-            FseTableMode::Encoded(_) => 2,
-            FseTableMode::RepeateLast(_) => 3,
+    fn mode_to_bits(choice: FseTableChoice) -> u8 {
+        match choice {
+            FseTableChoice::Predefined => 0,
+            FseTableChoice::Rle(_) => 1,
+            FseTableChoice::Encoded => 2,
+            FseTableChoice::RepeatLast => 3,
         }
     }
-    mode_to_bits(ll_mode) << 6 | mode_to_bits(of_mode) << 4 | mode_to_bits(ml_mode) << 2
+    mode_to_bits(ll_choice) << 6 | mode_to_bits(of_choice) << 4 | mode_to_bits(ml_choice) << 2
 }
 
 #[inline(always)]
@@ -1033,6 +1066,7 @@ pub(crate) fn encode_compressed_block_checked(
             state.last_huff_table.as_ref(),
             &mut writer,
             &mut scratch,
+            &mut state.huff_fse_scratch,
         )
     } else if literals_vec.len() >= 2 && literals_vec.iter().all(|&b| b == literals_vec[0]) {
         rle_literals(literals_vec[0], literals_vec.len(), &mut writer);
@@ -1043,7 +1077,7 @@ pub(crate) fn encode_compressed_block_checked(
     };
 
     // Sequences section
-    let fse_updates = if sequences_out.is_empty() {
+    let fse_choices = if sequences_out.is_empty() {
         writer.write_bits(0u8, 8);
         None
     } else {
@@ -1052,46 +1086,70 @@ pub(crate) fn encode_compressed_block_checked(
         let (ll_counts, ll_max, ml_counts, ml_max, of_counts, of_max) =
             count_sequence_codes_into(sequences_out, &mut seq_codes);
 
-        let ll_mode = choose_table_from_counts(
-            state.fse_tables.ll_previous.as_ref(),
+        let ll_choice = {
+            let (prev, sc) = state.fse_tables.ll_slot.split_prev_and_scratch();
+            choose_table_from_counts_into(
+                prev,
+                &state.fse_tables.ll_default,
+                &ll_counts[..=ll_max],
+                9,
+                sc,
+            )
+        };
+        let ml_choice = {
+            let (prev, sc) = state.fse_tables.ml_slot.split_prev_and_scratch();
+            choose_table_from_counts_into(
+                prev,
+                &state.fse_tables.ml_default,
+                &ml_counts[..=ml_max],
+                9,
+                sc,
+            )
+        };
+        let of_choice = {
+            let (prev, sc) = state.fse_tables.of_slot.split_prev_and_scratch();
+            choose_table_from_counts_into(
+                prev,
+                &state.fse_tables.of_default,
+                &of_counts[..=of_max],
+                8,
+                sc,
+            )
+        };
+
+        let ll_table = resolve_table(
+            ll_choice,
             &state.fse_tables.ll_default,
-            &ll_counts[..=ll_max],
-            9,
+            &state.fse_tables.ll_slot,
         );
-        let ml_mode = choose_table_from_counts(
-            state.fse_tables.ml_previous.as_ref(),
+        let ml_table = resolve_table(
+            ml_choice,
             &state.fse_tables.ml_default,
-            &ml_counts[..=ml_max],
-            9,
+            &state.fse_tables.ml_slot,
         );
-        let of_mode = choose_table_from_counts(
-            state.fse_tables.of_previous.as_ref(),
+        let of_table = resolve_table(
+            of_choice,
             &state.fse_tables.of_default,
-            &of_counts[..=of_max],
-            8,
+            &state.fse_tables.of_slot,
         );
 
-        writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
+        writer.write_bits(encode_fse_table_modes(ll_choice, ml_choice, of_choice), 8);
 
-        encode_table(&ll_mode, &mut writer);
-        encode_table(&of_mode, &mut writer);
-        encode_table(&ml_mode, &mut writer);
+        encode_table(ll_choice, ll_table, &mut writer);
+        encode_table(of_choice, of_table, &mut writer);
+        encode_table(ml_choice, ml_table, &mut writer);
 
         encode_sequences_out_precomputed(
             sequences_out,
             &seq_codes,
             &mut writer,
-            ll_mode.as_ref(),
-            ml_mode.as_ref(),
-            of_mode.as_ref(),
+            ll_table,
+            ml_table,
+            of_table,
             &mut scratch,
         );
 
-        Some((
-            ll_mode.into_owned_update(),
-            ml_mode.into_owned_update(),
-            of_mode.into_owned_update(),
-        ))
+        Some((ll_choice, ml_choice, of_choice))
     };
     writer.flush();
 
@@ -1104,19 +1162,22 @@ pub(crate) fn encode_compressed_block_checked(
             state.last_huff_table = Some(table);
             state.huff_dirty = true;
         }
-        if let Some((ll_new, ml_new, of_new)) = fse_updates {
-            if let Some(opt) = ll_new {
-                state.fse_tables.ll_previous = opt;
-                state.ll_dirty = true;
-            }
-            if let Some(opt) = ml_new {
-                state.fse_tables.ml_previous = opt;
-                state.ml_dirty = true;
-            }
-            if let Some(opt) = of_new {
-                state.fse_tables.of_previous = opt;
-                state.of_dirty = true;
-            }
+        if let Some((ll_choice, ml_choice, of_choice)) = fse_choices {
+            commit_fse_slot(
+                ll_choice,
+                &mut state.fse_tables.ll_slot,
+                &mut state.ll_dirty,
+            );
+            commit_fse_slot(
+                ml_choice,
+                &mut state.fse_tables.ml_slot,
+                &mut state.ml_dirty,
+            );
+            commit_fse_slot(
+                of_choice,
+                &mut state.fse_tables.of_slot,
+                &mut state.of_dirty,
+            );
         }
         true
     } else {
@@ -1135,13 +1196,18 @@ pub fn encode_compressed_block_standalone(
     output: &mut Vec<u8>,
 ) {
     let mut scratch = Vec::new();
+    let mut fse_scratch = FSETable::empty();
     let mut writer = BitWriter::from(output);
 
     // Literals section
     if literals_vec.len() >= 32 {
-        if let Some(_table) =
-            compress_literals_with_scratch(literals_vec, None, &mut writer, &mut scratch)
-        {
+        if let Some(_table) = compress_literals_with_scratch(
+            literals_vec,
+            None,
+            &mut writer,
+            &mut scratch,
+            &mut fse_scratch,
+        ) {
             // Don't save table — this is standalone
         }
     } else {
@@ -1155,6 +1221,9 @@ pub fn encode_compressed_block_standalone(
         let default_ll = crate::fse::fse_encoder::default_ll_table();
         let default_ml = crate::fse::fse_encoder::default_ml_table();
         let default_of = crate::fse::fse_encoder::default_of_table();
+        let mut ll_scratch = FSETable::empty();
+        let mut ml_scratch = FSETable::empty();
+        let mut of_scratch = FSETable::empty();
 
         encode_seqnum(sequences_out.len(), &mut writer);
 
@@ -1162,23 +1231,54 @@ pub fn encode_compressed_block_standalone(
         let (ll_counts, ll_max, ml_counts, ml_max, of_counts, of_max) =
             count_sequence_codes_into(sequences_out, &mut seq_codes);
 
-        let ll_mode = choose_table_from_counts(None, &default_ll, &ll_counts[..=ll_max], 9);
-        let ml_mode = choose_table_from_counts(None, &default_ml, &ml_counts[..=ml_max], 9);
-        let of_mode = choose_table_from_counts(None, &default_of, &of_counts[..=of_max], 8);
+        let ll_choice = choose_table_from_counts_into(
+            None,
+            &default_ll,
+            &ll_counts[..=ll_max],
+            9,
+            &mut ll_scratch,
+        );
+        let ml_choice = choose_table_from_counts_into(
+            None,
+            &default_ml,
+            &ml_counts[..=ml_max],
+            9,
+            &mut ml_scratch,
+        );
+        let of_choice = choose_table_from_counts_into(
+            None,
+            &default_of,
+            &of_counts[..=of_max],
+            8,
+            &mut of_scratch,
+        );
 
-        writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
+        let ll_table = match ll_choice {
+            FseTableChoice::Predefined => &default_ll,
+            _ => &ll_scratch,
+        };
+        let ml_table = match ml_choice {
+            FseTableChoice::Predefined => &default_ml,
+            _ => &ml_scratch,
+        };
+        let of_table = match of_choice {
+            FseTableChoice::Predefined => &default_of,
+            _ => &of_scratch,
+        };
 
-        encode_table(&ll_mode, &mut writer);
-        encode_table(&of_mode, &mut writer);
-        encode_table(&ml_mode, &mut writer);
+        writer.write_bits(encode_fse_table_modes(ll_choice, ml_choice, of_choice), 8);
+
+        encode_table(ll_choice, ll_table, &mut writer);
+        encode_table(of_choice, of_table, &mut writer);
+        encode_table(ml_choice, ml_table, &mut writer);
 
         encode_sequences_out_precomputed(
             sequences_out,
             &seq_codes,
             &mut writer,
-            ll_mode.as_ref(),
-            ml_mode.as_ref(),
-            of_mode.as_ref(),
+            ll_table,
+            ml_table,
+            of_table,
             &mut scratch,
         );
     }
@@ -1262,8 +1362,10 @@ fn try_treeless_short_literals_with_scratch(
                 writer.write_bits(len as u32, 10);
                 writer.write_bits(encoded_len as u32, 10);
                 let index_before = writer.index();
+                let mut fse_scratch = FSETable::empty();
                 let mut encoder = huff0_encoder::HuffmanEncoder::new(last_table, writer);
-                let ok = encoder.try_encode_with_scratch(literals, false, scratch);
+                let ok =
+                    encoder.try_encode_with_scratch(literals, false, scratch, &mut fse_scratch);
                 debug_assert!(ok);
                 debug_assert_eq!((writer.index() - index_before) / 8, encoded_len);
                 return true;
@@ -1284,7 +1386,8 @@ fn compress_literals(
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) -> Option<huff0_encoder::HuffmanTable> {
     let mut scratch = Vec::new();
-    compress_literals_with_scratch(literals, last_table, writer, &mut scratch)
+    let mut fse_scratch = FSETable::empty();
+    compress_literals_with_scratch(literals, last_table, writer, &mut scratch, &mut fse_scratch)
 }
 
 #[inline(never)]
@@ -1293,6 +1396,7 @@ fn compress_literals_with_scratch(
     last_table: Option<&huff0_encoder::HuffmanTable>,
     writer: &mut BitWriter<&mut Vec<u8>>,
     scratch: &mut Vec<u8>,
+    fse_scratch: &mut FSETable,
 ) -> Option<huff0_encoder::HuffmanTable> {
     if literals.is_empty() {
         raw_literals(literals, writer);
@@ -1370,9 +1474,9 @@ fn compress_literals_with_scratch(
     let index_before = writer.index();
     let mut encoder = huff0_encoder::HuffmanEncoder::new(encoder_table, writer);
     let ok = if size_format == 0 {
-        encoder.try_encode_with_scratch(literals, use_new_table, scratch)
+        encoder.try_encode_with_scratch(literals, use_new_table, scratch, fse_scratch)
     } else {
-        encoder.try_encode4x_with_scratch(literals, use_new_table, scratch)
+        encoder.try_encode4x_with_scratch(literals, use_new_table, scratch, fse_scratch)
     };
     if !ok {
         writer.reset_to(reset_idx);
@@ -1437,15 +1541,16 @@ mod tests {
             }
         }
 
-        let mode = choose_table(None, &default_ll, codes.iter().copied(), 9);
+        let mut slot = FseTableSlot::new();
+        let choice = choose_table_into(&mut slot, &default_ll, codes.iter().copied(), 9);
         assert!(
-            matches!(mode, FseTableMode::Predefined(_)),
+            matches!(choice, FseTableChoice::Predefined),
             "Expected predefined table mode for default-like distribution, got {:?}",
-            match &mode {
-                FseTableMode::Predefined(_) => "Predefined",
-                FseTableMode::Rle(_, _) => "Rle",
-                FseTableMode::Encoded(_) => "Encoded",
-                FseTableMode::RepeateLast(_) => "RepeateLast",
+            match choice {
+                FseTableChoice::Predefined => "Predefined",
+                FseTableChoice::Rle(_) => "Rle",
+                FseTableChoice::Encoded => "Encoded",
+                FseTableChoice::RepeatLast => "RepeatLast",
             }
         );
     }
@@ -1468,30 +1573,30 @@ mod tests {
         };
 
         // First call builds a new table
-        let mode1 = choose_table(None, &default_ll, codes.iter().copied(), 9);
-        let prev_table = match &mode1 {
-            FseTableMode::Encoded(t) => t,
-            other => panic!(
-                "Expected Encoded for first call, got {:?}",
-                match other {
-                    FseTableMode::Predefined(_) => "Predefined",
-                    FseTableMode::Rle(_, _) => "Rle",
-                    FseTableMode::Encoded(_) => "Encoded",
-                    FseTableMode::RepeateLast(_) => "RepeateLast",
-                }
-            ),
-        };
+        let mut slot = FseTableSlot::new();
+        let choice1 = choose_table_into(&mut slot, &default_ll, codes.iter().copied(), 9);
+        assert!(
+            matches!(choice1, FseTableChoice::Encoded),
+            "Expected Encoded for first call, got {:?}",
+            match choice1 {
+                FseTableChoice::Predefined => "Predefined",
+                FseTableChoice::Rle(_) => "Rle",
+                FseTableChoice::Encoded => "Encoded",
+                FseTableChoice::RepeatLast => "RepeatLast",
+            }
+        );
+        slot.commit_scratch();
 
         // Second call with same distribution should use repeat-last
-        let mode2 = choose_table(Some(prev_table), &default_ll, codes.iter().copied(), 9);
+        let choice2 = choose_table_into(&mut slot, &default_ll, codes.iter().copied(), 9);
         assert!(
-            matches!(mode2, FseTableMode::RepeateLast(_)),
-            "Expected RepeateLast for same distribution, got {:?}",
-            match &mode2 {
-                FseTableMode::Predefined(_) => "Predefined",
-                FseTableMode::Rle(_, _) => "Rle",
-                FseTableMode::Encoded(_) => "Encoded",
-                FseTableMode::RepeateLast(_) => "RepeateLast",
+            matches!(choice2, FseTableChoice::RepeatLast),
+            "Expected RepeatLast for same distribution, got {:?}",
+            match choice2 {
+                FseTableChoice::Predefined => "Predefined",
+                FseTableChoice::Rle(_) => "Rle",
+                FseTableChoice::Encoded => "Encoded",
+                FseTableChoice::RepeatLast => "RepeatLast",
             }
         );
     }
@@ -1512,18 +1617,19 @@ mod tests {
             v
         };
 
-        let mode = choose_table(None, &default_of, codes.iter().copied(), 8);
+        let mut slot = FseTableSlot::new();
+        let choice = choose_table_into(&mut slot, &default_of, codes.iter().copied(), 8);
 
         // The default offset table doesn't have high codes at all, so
         // it should return usize::MAX cost, forcing encoded mode
         assert!(
-            matches!(mode, FseTableMode::Encoded(_)),
+            matches!(choice, FseTableChoice::Encoded),
             "Expected Encoded for unusual distribution, got {:?}",
-            match &mode {
-                FseTableMode::Predefined(_) => "Predefined",
-                FseTableMode::Rle(_, _) => "Rle",
-                FseTableMode::Encoded(_) => "Encoded",
-                FseTableMode::RepeateLast(_) => "RepeateLast",
+            match choice {
+                FseTableChoice::Predefined => "Predefined",
+                FseTableChoice::Rle(_) => "Rle",
+                FseTableChoice::Encoded => "Encoded",
+                FseTableChoice::RepeatLast => "RepeatLast",
             }
         );
     }
