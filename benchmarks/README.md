@@ -74,7 +74,7 @@ cargo bench --bench compress_compare -- --baseline main --max-regression 5
   the same numeric compression level.
 - **Decode-buffer caveat.** In the current decode benchmarks (and the `compare`
   example) the output buffer is allocated *inside* the timed loop — zenzstd
-  allocates `vec![0u8; len + 4096]` plus a fresh `FrameDecoder`, while the C path
+  allocates `vec![0u8; len + 4096]` plus a fresh `Decompressor`, while the C path
   allocates a `Vec::with_capacity(len)`. Both sides pay one allocation per
   iteration, so the comparison stays roughly symmetric, but treat decode
   throughput as approximate rather than allocation-free steady state.

@@ -41,12 +41,7 @@ fn bench_compress(suite: &mut Suite) {
         suite.compare(format!("compress/{label}"), |g| {
             g.throughput(Throughput::Bytes(n as u64));
             g.bench("level3", move |b| {
-                b.iter(move || {
-                    zenzstd::encoding::compress_to_vec(
-                        data,
-                        zenzstd::encoding::CompressionLevel::Level(3),
-                    )
-                })
+                b.iter(move || zenzstd::compress(data, zenzstd::CompressionLevel::Level(3)))
             });
         });
     }

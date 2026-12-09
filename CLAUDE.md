@@ -32,7 +32,7 @@ Pure Rust zstd compression/decompression. Fork of ruzstd 0.8.2, extended with fu
 
 ## Key Design Decisions
 
-- `#![forbid(unsafe_code)]` by default (`unsafe-decompress`/`unsafe-compress` opt-in)
+- Unconditionally `#![forbid(unsafe_code)]` (zero `unsafe` blocks anywhere in the crate)
 - `#![no_std]` with `alloc` (`std` is optional)
 - Generational `MatchState` (advancing `buf_base` invalidates stale hash/row/LDM entries in O(1) without clearing multi-MB tables)
 - SIMD 16/32/64-way row-hash table for Greedy/Lazy/Lazy2 (L5–L12), single-site const-`CHUNKS` SIMD loop + compact runtime-chunks scalar fallback
@@ -110,7 +110,7 @@ Fix: port C zstd's two leading loops of `ZSTD_DUBT_findBestMatch` —
 tree (`insert_dubt1`, a port of `ZSTD_insertDUBT1`) before the sorted traversal.
 Regression: `src/tests/dict_test.rs::dict_roundtrip_{l15,all_levels}_issue5` +
 the `fuzz/regression/dict_roundtrip_l15_issue5` seed exercised by
-`tests/fuzz_regression.rs` (run with `--features fuzz_exports`).
+`tests/fuzz_regression.rs`.
 
 ### ~~Cross-block L5/L7 regression on 1MB repetitive text~~ FIXED
 Fixed in two parts: (1) persistent hash/chain tables across blocks via position shifting
@@ -123,20 +123,17 @@ Fixed and regression-tested across L16–L22 (`btopt_btultra_l16_to_l22_roundtri
 
 ## Features
 
-- `default` = ["hash", "std", "simd"]
-- `std` — enables `std::io` traits, `StreamingEncoder`, `StreamingDecoder`, `stream` module
-- `hash` — compatibility no-op (built-in pure-Rust XXH64 is always compiled)
-- `dict_builder` — legacy ruzstd dictionary trainer (prefer zero-dep `no_std` `dict` module)
-- `fuzz_exports` — exposes FSE/Huffman internals for fuzz targets
+- `default` = `["std", "simd"]`
+- `std` — enables `std::io` streaming (`stream` module: `Encoder`, `Decoder`, `encode_all`, `decode_all`, `copy_encode`, `copy_decode`)
 - `simd` — `archmage`/`magetypes` acceleration:
-  - **encoder**: inline 8/16B `count_match` + out-of-line AVX2/WASM128 `count_match_long` (`encoding/simd.rs`), `#[archmage::arcane]` 16/32/64-way SIMD row-hash (`zstd_lazy.rs`), and x86_64 `#[archmage::autoversion(v3)]` on Fast/DFast (`zstd_fast.rs`), sequence encoding (`blocks/compressed.rs`), and Huffman encoding (`huff0_encoder.rs`).
+  - **encoder**: inline 8/16B `count_match` + out-of-line AVX2/WASM128 `count_match_long` (`encoding/simd.rs`), `#[archmage::arcane]` 16/32/64-way SIMD row-hash (`zstd_lazy.rs`), const-specialized `X64V3Token` / `aarch64` Fast/DFast loops (`zstd_fast.rs`), and x86_64 `#[archmage::autoversion(v3)]` on sequence encoding (`blocks/compressed.rs`) and Huffman encoding (`huff0_encoder.rs`).
   - **decoder**: x86_64 `#[archmage::autoversion(v3)]` on fused/batched sequence decode (`sequence_section_decoder.rs`), 4-stream X2/X1 Huffman decode (`literals_section_decoder.rs`), and X2 table fill (`huff0_decoder.rs`). Non-x86_64 targets use baseline NEON / WASM128 directly without redundant dispatch wrappers.
-- `unsafe-decompress` / `unsafe-compress` — opt-in unchecked indexing in hot paths. Off by default; the crate is `#![forbid(unsafe_code)]` without them.
+- Fuzz internals (`fse`/`huff0` roundtrip hooks) are gated behind `--cfg fuzzing` (configured in `fuzz/.cargo/config.toml`), not a public Cargo feature.
 
 ## Commands
 
 ```
-cargo test --all-targets --features "simd dict_builder"
+cargo test --all-targets
 cargo test --no-default-features --lib
 cargo test --doc
 just api-doc-check

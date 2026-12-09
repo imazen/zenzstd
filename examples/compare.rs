@@ -50,10 +50,7 @@ fn bench_encode_zen(data: &[u8], level: i32, iters: u32) -> (Vec<u8>, f64) {
     let mut compressed = Vec::new();
     let start = Instant::now();
     for _ in 0..iters {
-        compressed = zenzstd::encoding::compress_to_vec(
-            Cursor::new(data),
-            zenzstd::encoding::CompressionLevel::Level(level),
-        );
+        compressed = zenzstd::compress(data, zenzstd::CompressionLevel::Level(level));
     }
     let elapsed = start.elapsed().as_secs_f64() / iters as f64;
     (compressed, elapsed)
@@ -73,9 +70,10 @@ fn bench_encode_c(data: &[u8], level: i32, iters: u32) -> (Vec<u8>, f64) {
 fn bench_decode_zen(compressed: &[u8], original_len: usize, iters: u32) -> f64 {
     let start = Instant::now();
     for _ in 0..iters {
-        let mut dec = zenzstd::decoding::FrameDecoder::new();
+        let mut dec = zenzstd::Decompressor::new();
         let mut target = vec![0u8; original_len + 4096];
-        dec.decode_all(compressed, &mut target).unwrap();
+        dec.decompress(compressed, &mut target, zenzstd::Unstoppable)
+            .unwrap();
     }
     start.elapsed().as_secs_f64() / iters as f64
 }

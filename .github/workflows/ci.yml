@@ -20,6 +20,7 @@ jobs:
     name: Test (${{ matrix.os }})
     if: github.repository_owner == 'imazen'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -39,13 +40,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --lib --tests --examples
       - run: cargo test --doc
-      - run: cargo test --features ruzstd-compat --tests --examples
-      - run: cargo test --features ruzstd-compat --doc
 
   test-features:
     name: Test (no_std, features, regression, wasm32)
     if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,12 +58,10 @@ jobs:
         run: cargo test --no-default-features --lib
       - name: Test no_std (simd)
         run: cargo test --no-default-features --features simd --lib
-      - name: Test no_std (ruzstd-compat)
-        run: cargo test --no-default-features --features ruzstd-compat --lib
-      - name: Test ruzstd-compat + hash + dict_builder
-        run: cargo test --features "ruzstd-compat,hash,dict_builder" --lib --tests
+      - name: Test std (scalar)
+        run: cargo test --no-default-features --features std --lib --tests
       - name: Test fuzz regression seeds
-        run: cargo test --features fuzz_exports --test fuzz_regression
+        run: cargo test --test fuzz_regression
       - name: Check benches compile
         run: cargo test --no-run --benches --all-features
       - name: Check wasm32-unknown-unknown (scalar & simd128)
@@ -76,6 +74,7 @@ jobs:
     name: Test (i686-unknown-linux-gnu)
     if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,12 +87,13 @@ jobs:
           tool: cross
       - uses: Swatinem/rust-cache@v2
       - name: Test lib on 32-bit i686
-        run: cross test --target i686-unknown-linux-gnu --lib --features "std,simd,ruzstd-compat,hash,dict_builder"
+        run: cross test --target i686-unknown-linux-gnu --lib --all-features
 
   conformance:
     name: Conformance
     if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,8 +107,11 @@ jobs:
     name: Clippy
     if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -116,13 +119,17 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --no-default-features --lib -- -D warnings
+      - run: RUSTFLAGS="--cfg fuzzing" cargo clippy --lib -- -D warnings
 
   fmt:
     name: Format
     if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -132,8 +139,11 @@ jobs:
     name: Rustdoc
     if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
@@ -144,8 +154,11 @@ jobs:
     name: Package
     if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo package
@@ -154,8 +167,11 @@ jobs:
     name: MSRV (1.89)
     if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.89"

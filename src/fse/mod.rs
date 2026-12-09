@@ -28,7 +28,7 @@ fn tables_equal() {
     check_tables(&dec_table, &enc_table);
 }
 
-#[cfg(any(test, feature = "fuzz_exports"))]
+#[cfg(any(test, fuzzing))]
 fn check_tables(dec_table: &fse_decoder::FSETable, enc_table: &fse_encoder::FSETable) {
     // Verify that for every decode table state (symbol, base_line, num_bits),
     // encoding `symbol` from every target index `base_line..base_line + (1 << num_bits)`
@@ -79,7 +79,7 @@ fn roundtrip() {
 /// Encodes the data with a table built from that data
 /// Decodes the result again by first decoding the table and then the data
 /// Asserts that the decoded data equals the input
-#[cfg(any(test, feature = "fuzz_exports"))]
+#[cfg(any(test, fuzzing))]
 pub fn round_trip(data: &[u8]) {
     use crate::bit_io::{BitReaderReversed, BitWriter};
     use fse_encoder::FSEEncoder;

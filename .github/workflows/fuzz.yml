@@ -81,6 +81,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Regression seeds
-        # fuzz_exports exposes the decoder Dictionary/scratch types the
-        # dict-roundtrip seeds need (matches the fuzz crate's feature set).
-        run: cargo test --features fuzz_exports --test fuzz_regression
+        run: cargo test --test fuzz_regression

@@ -2,8 +2,7 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use zenzstd::decoding::FrameDecoder;
-use zenzstd::encoding::{compress_to_vec, CompressionLevel};
+use zenzstd::{CompressionLevel, Decompressor, Unstoppable};
 
 #[derive(Debug, Arbitrary)]
 struct RoundtripInput {
@@ -35,12 +34,11 @@ fuzz_target!(|input: RoundtripInput| {
     }
 
     let level = input.compression_level();
-    let compressed = compress_to_vec(input.data.as_slice(), level);
+    let compressed = zenzstd::compress(&input.data, level);
 
-    let mut decoder = FrameDecoder::new();
-    let mut decompressed = Vec::with_capacity(input.data.len());
-    decoder
-        .decode_all_to_vec(&compressed, &mut decompressed)
+    let mut decoder = Decompressor::new();
+    let decompressed = decoder
+        .decompress_to_vec(&compressed, Unstoppable)
         .expect("decompression of our own compressed data must succeed");
 
     assert_eq!(

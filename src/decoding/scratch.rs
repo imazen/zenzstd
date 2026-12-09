@@ -3,7 +3,7 @@
 use super::super::blocks::sequence_section::Sequence;
 use super::decode_buffer::DecodeBuffer;
 use crate::decoding::dictionary::Dictionary;
-use crate::fse::{FSETable, SeqEntry};
+use crate::fse::FSETable;
 use crate::huff0::HuffmanTable;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -256,13 +256,6 @@ pub struct FSEScratch {
     pub match_lengths: FSETable,
     pub ml_rle: Option<u8>,
 
-    /// Pre-resolved sequence tables: combine FSE state transition info
-    /// with the LL/ML/OF code table lookups into a single entry.
-    /// Built by `rebuild_seq_tables()` after any FSE table update.
-    pub seq_ll: Vec<SeqEntry>,
-    pub seq_ml: Vec<SeqEntry>,
-    pub seq_of: Vec<SeqEntry>,
-
     /// Contiguous packed copy of `(ll, ml, of)` sequence tables for single-register
     /// addressing in the hot sequence decoder. Lazily allocated once per decoder.
     pub(crate) packed: Option<Box<PackedSeqTables>>,
@@ -307,8 +300,6 @@ struct PredefinedCache {
     accuracy_log: u8,
     decode: Vec<crate::fse::Entry>,
     packed: Vec<u64>,
-    #[cfg(feature = "fuzz_exports")]
-    seq: Vec<SeqEntry>,
 }
 
 fn next_fse_uid() -> u64 {
@@ -335,9 +326,6 @@ impl FSEScratch {
             ll_rle: None,
             match_lengths: FSETable::new(MAX_MATCH_LENGTH_CODE),
             ml_rle: None,
-            seq_ll: Vec::new(),
-            seq_ml: Vec::new(),
-            seq_of: Vec::new(),
             packed: None,
             seq_batch: Vec::new(),
             packed_ll_ready: false,
@@ -385,10 +373,6 @@ impl FSEScratch {
         source: &[u8],
         max_log: u8,
         sym_base: &[u64; 64],
-        #[cfg_attr(not(feature = "fuzz_exports"), allow(unused_variables))] code_table: &[(
-            u32,
-            u8,
-        )],
         #[cfg(all(feature = "simd", target_arch = "x86_64"))] tok: Option<archmage::X64V3Token>,
     ) -> Result<usize, crate::decoding::errors::FSETableError> {
         let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
@@ -424,11 +408,6 @@ impl FSEScratch {
             &mut dst.tmp_flat_buf,
             &mut dst.tmp_sym_next,
         )?;
-        #[cfg(feature = "fuzz_exports")]
-        {
-            self.literal_lengths.ensure_decode_built()?;
-            crate::fse::build_seq_table_into(&mut self.seq_ll, &self.literal_lengths, code_table);
-        }
         self.packed_ll_ready = true;
         self.ll_is_predefined = false;
         Ok(bytes)
@@ -479,11 +458,6 @@ impl FSEScratch {
         )?;
         // Every symbol in 0..=MAX_MATCH_LENGTH_CODE has base_value >= 3 in ML_CODE_TABLE.
         self.ml_all_nonzero = (self.match_lengths.packed_num_syms as usize) <= code_table.len();
-        #[cfg(feature = "fuzz_exports")]
-        {
-            self.match_lengths.ensure_decode_built()?;
-            crate::fse::build_seq_table_into(&mut self.seq_ml, &self.match_lengths, code_table);
-        }
         self.packed_ml_ready = true;
         self.ml_is_predefined = false;
         Ok(bytes)
@@ -533,11 +507,6 @@ impl FSEScratch {
         )?;
         // `offsets.max_symbol == MAX_OFFSET_CODE`, validated by `read_probabilities`.
         self.of_all_valid = (self.offsets.packed_num_syms as usize) <= MAX_OFFSET_CODE as usize + 1;
-        #[cfg(feature = "fuzz_exports")]
-        {
-            self.offsets.ensure_decode_built()?;
-            crate::fse::build_seq_table_offset_into(&mut self.seq_of, &self.offsets);
-        }
         self.packed_of_ready = true;
         self.of_is_predefined = false;
         Ok(bytes)
@@ -555,15 +524,6 @@ impl FSEScratch {
         self.of_rle = other.of_rle;
         self.ll_rle = other.ll_rle;
         self.ml_rle = other.ml_rle;
-        #[cfg(feature = "fuzz_exports")]
-        {
-            self.seq_ll.clear();
-            self.seq_ll.extend_from_slice(&other.seq_ll);
-            self.seq_ml.clear();
-            self.seq_ml.extend_from_slice(&other.seq_ml);
-            self.seq_of.clear();
-            self.seq_of.extend_from_slice(&other.seq_of);
-        }
         if let Some(ref other_packed) = other.packed {
             let dst = self.ensure_packed();
             let ll_n = other.literal_lengths.decode.len().min(512);
@@ -596,11 +556,6 @@ impl FSEScratch {
         self.literal_lengths.reinit_from(&other.literal_lengths);
         self.ll_rle = other.ll_rle;
         self.ll_is_predefined = false;
-        #[cfg(feature = "fuzz_exports")]
-        {
-            self.seq_ll.clear();
-            self.seq_ll.extend_from_slice(&other.seq_ll);
-        }
         if let Some(ref other_packed) = other.packed {
             let dst = self.ensure_packed();
             let ll_n = other.literal_lengths.decode.len().min(512);
@@ -617,11 +572,6 @@ impl FSEScratch {
         self.match_lengths.reinit_from(&other.match_lengths);
         self.ml_rle = other.ml_rle;
         self.ml_is_predefined = false;
-        #[cfg(feature = "fuzz_exports")]
-        {
-            self.seq_ml.clear();
-            self.seq_ml.extend_from_slice(&other.seq_ml);
-        }
         if let Some(ref other_packed) = other.packed {
             let dst = self.ensure_packed();
             let ml_n = other.match_lengths.decode.len().min(512);
@@ -640,11 +590,6 @@ impl FSEScratch {
         self.offsets.reinit_from(&other.offsets);
         self.of_rle = other.of_rle;
         self.of_is_predefined = false;
-        #[cfg(feature = "fuzz_exports")]
-        {
-            self.seq_of.clear();
-            self.seq_of.extend_from_slice(&other.seq_of);
-        }
         if let Some(ref other_packed) = other.packed {
             let dst = self.ensure_packed();
             let of_n = other.offsets.decode.len().min(256);
@@ -677,8 +622,6 @@ impl FSEScratch {
                 entry.num_bits,
             );
         }
-        #[cfg(feature = "fuzz_exports")]
-        crate::fse::build_seq_table_into(&mut self.seq_ll, &self.literal_lengths, code_table);
         self.packed_ll_ready = true;
     }
 
@@ -704,8 +647,6 @@ impl FSEScratch {
                 entry.num_bits,
             );
         }
-        #[cfg(feature = "fuzz_exports")]
-        crate::fse::build_seq_table_into(&mut self.seq_ml, &self.match_lengths, code_table);
         self.ml_all_nonzero = all_nonzero;
         self.packed_ml_ready = true;
     }
@@ -725,8 +666,6 @@ impl FSEScratch {
                 entry.num_bits,
             );
         }
-        #[cfg(feature = "fuzz_exports")]
-        crate::fse::build_seq_table_offset_into(&mut self.seq_of, &self.offsets);
         self.of_all_valid = max_eb <= MAX_OFFSET_CODE;
         self.packed_of_ready = true;
     }
@@ -751,8 +690,6 @@ impl FSEScratch {
             accuracy_log: self.literal_lengths.accuracy_log,
             decode: self.literal_lengths.decode.clone(),
             packed: Vec::new(),
-            #[cfg(feature = "fuzz_exports")]
-            seq: Vec::new(),
         });
         Ok(())
     }
@@ -776,13 +713,6 @@ impl FSEScratch {
                 let active = cache.packed.len();
                 let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
                 dst.ll[..active].copy_from_slice(&cache.packed);
-                #[cfg(feature = "fuzz_exports")]
-                {
-                    if self.seq_ll.len() < 512 {
-                        self.seq_ll.resize(512, cache.seq[0]);
-                    }
-                    self.seq_ll[..active].copy_from_slice(&cache.seq);
-                }
                 self.packed_ll_ready = true;
                 self.ll_is_predefined = true;
                 return Ok(());
@@ -797,8 +727,6 @@ impl FSEScratch {
             accuracy_log: self.literal_lengths.accuracy_log,
             decode: self.literal_lengths.decode.clone(),
             packed,
-            #[cfg(feature = "fuzz_exports")]
-            seq: self.seq_ll[..active].to_vec(),
         });
         self.ll_is_predefined = true;
         Ok(())
@@ -824,8 +752,6 @@ impl FSEScratch {
             accuracy_log: self.match_lengths.accuracy_log,
             decode: self.match_lengths.decode.clone(),
             packed: Vec::new(),
-            #[cfg(feature = "fuzz_exports")]
-            seq: Vec::new(),
         });
         Ok(())
     }
@@ -850,13 +776,6 @@ impl FSEScratch {
                 let active = cache.packed.len();
                 let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
                 dst.ml[..active].copy_from_slice(&cache.packed);
-                #[cfg(feature = "fuzz_exports")]
-                {
-                    if self.seq_ml.len() < 512 {
-                        self.seq_ml.resize(512, cache.seq[0]);
-                    }
-                    self.seq_ml[..active].copy_from_slice(&cache.seq);
-                }
                 self.ml_all_nonzero = true;
                 self.packed_ml_ready = true;
                 self.ml_is_predefined = true;
@@ -872,8 +791,6 @@ impl FSEScratch {
             accuracy_log: self.match_lengths.accuracy_log,
             decode: self.match_lengths.decode.clone(),
             packed,
-            #[cfg(feature = "fuzz_exports")]
-            seq: self.seq_ml[..active].to_vec(),
         });
         self.ml_is_predefined = true;
         Ok(())
@@ -898,8 +815,6 @@ impl FSEScratch {
             accuracy_log: self.offsets.accuracy_log,
             decode: self.offsets.decode.clone(),
             packed: Vec::new(),
-            #[cfg(feature = "fuzz_exports")]
-            seq: Vec::new(),
         });
         Ok(())
     }
@@ -923,13 +838,6 @@ impl FSEScratch {
                 let active = cache.packed.len();
                 let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
                 dst.of[..active].copy_from_slice(&cache.packed);
-                #[cfg(feature = "fuzz_exports")]
-                {
-                    if self.seq_of.len() < 256 {
-                        self.seq_of.resize(256, cache.seq[0]);
-                    }
-                    self.seq_of[..active].copy_from_slice(&cache.seq);
-                }
                 self.of_all_valid = true;
                 self.packed_of_ready = true;
                 self.of_is_predefined = true;
@@ -944,8 +852,6 @@ impl FSEScratch {
             accuracy_log: self.offsets.accuracy_log,
             decode: self.offsets.decode.clone(),
             packed,
-            #[cfg(feature = "fuzz_exports")]
-            seq: self.seq_of[..active].to_vec(),
         });
         self.of_is_predefined = true;
         Ok(())

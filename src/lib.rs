@@ -46,9 +46,6 @@
 //!   [`dict::EncoderDictionary`] / [`dict::DecoderDictionary`].
 //! - `stream` (`std` feature): `std::io` one-shot helpers (`encode_all`, `decode_all`,
 //!   `copy_encode`, `copy_decode`) plus streaming `Encoder` (`Write`) and `Decoder` (`Read`).
-//! - `decoding`, `encoding`, `io` (`ruzstd-compat` feature, opt-in): legacy `ruzstd`
-//!   compatibility API (`FrameDecoder`, `StreamingDecoder`, `FrameCompressor`,
-//!   `decoding::errors`).
 //!
 #![no_std]
 #![forbid(unsafe_code)]
@@ -75,21 +72,10 @@ macro_rules! vprintln {
 mod bit_io;
 mod common;
 mod compressor;
-#[cfg(feature = "ruzstd-compat")]
-#[cfg_attr(docsrs, doc(cfg(feature = "ruzstd-compat")))]
-pub mod decoding;
-#[cfg(not(feature = "ruzstd-compat"))]
 #[allow(dead_code, unused_imports)]
 pub(crate) mod decoding;
 mod decompressor;
 pub mod dict;
-#[cfg(feature = "dict_builder")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dict_builder")))]
-pub mod dictionary;
-#[cfg(feature = "ruzstd-compat")]
-#[cfg_attr(docsrs, doc(cfg(feature = "ruzstd-compat")))]
-pub mod encoding;
-#[cfg(not(feature = "ruzstd-compat"))]
 #[allow(dead_code, unused_imports)]
 pub(crate) mod encoding;
 mod error;
@@ -162,14 +148,14 @@ pub mod __bench_match {
 
 pub(crate) mod blocks;
 
-#[cfg(feature = "fuzz_exports")]
+#[cfg(fuzzing)]
 pub mod fse;
-#[cfg(feature = "fuzz_exports")]
+#[cfg(fuzzing)]
 pub mod huff0;
 
-#[cfg(not(feature = "fuzz_exports"))]
+#[cfg(not(fuzzing))]
 pub(crate) mod fse;
-#[cfg(not(feature = "fuzz_exports"))]
+#[cfg(not(fuzzing))]
 pub(crate) mod huff0;
 
 pub(crate) mod xxhash64;
@@ -178,24 +164,12 @@ pub(crate) mod xxhash64;
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod stream;
 
-/// Minimal `Read`/`Write`/`Error` I/O abstraction (legacy `ruzstd-compat` surface).
-#[cfg(all(feature = "ruzstd-compat", feature = "std"))]
-#[cfg_attr(docsrs, doc(cfg(all(feature = "ruzstd-compat", feature = "std"))))]
-#[path = "io_std.rs"]
-pub mod io;
-
-#[cfg(all(not(feature = "ruzstd-compat"), feature = "std"))]
+#[cfg(feature = "std")]
 #[allow(dead_code, unused_imports)]
 #[path = "io_std.rs"]
 pub(crate) mod io;
 
-/// Minimal `Read`/`Write`/`Error` I/O abstraction (legacy `ruzstd-compat` surface).
-#[cfg(all(feature = "ruzstd-compat", not(feature = "std")))]
-#[cfg_attr(docsrs, doc(cfg(all(feature = "ruzstd-compat", not(feature = "std")))))]
-#[path = "io_nostd.rs"]
-pub mod io;
-
-#[cfg(all(not(feature = "ruzstd-compat"), not(feature = "std")))]
+#[cfg(not(feature = "std"))]
 #[allow(dead_code, unused_imports)]
 #[path = "io_nostd.rs"]
 pub(crate) mod io;

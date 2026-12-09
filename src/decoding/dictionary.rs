@@ -12,35 +12,16 @@ use crate::decoding::scratch::HuffmanScratch;
 #[derive(Clone)]
 pub struct Dictionary {
     /// A 4-byte value used by decoders to verify the matching dictionary.
-    #[cfg(feature = "ruzstd-compat")]
-    pub id: u32,
-    #[cfg(not(feature = "ruzstd-compat"))]
     pub(crate) id: u32,
     /// A dictionary can contain an entropy table, either FSE or
     /// Huffman.
-    #[cfg(feature = "fuzz_exports")]
-    pub fse: FSEScratch,
-    /// A dictionary can contain an entropy table, either FSE or
-    /// Huffman.
-    #[cfg(not(feature = "fuzz_exports"))]
     pub(crate) fse: FSEScratch,
     /// A dictionary can contain an entropy table, either FSE or
     /// Huffman.
-    #[cfg(feature = "fuzz_exports")]
-    pub huf: HuffmanScratch,
-    /// A dictionary can contain an entropy table, either FSE or
-    /// Huffman.
-    #[cfg(not(feature = "fuzz_exports"))]
     pub(crate) huf: HuffmanScratch,
     /// Raw dictionary bytes used as initial match history.
-    #[cfg(feature = "ruzstd-compat")]
-    pub dict_content: Vec<u8>,
-    #[cfg(not(feature = "ruzstd-compat"))]
     pub(crate) dict_content: Vec<u8>,
     /// Initial repeat offset history `[offset1, offset2, offset3]`.
-    #[cfg(feature = "ruzstd-compat")]
-    pub offset_hist: [u32; 3],
-    #[cfg(not(feature = "ruzstd-compat"))]
     pub(crate) offset_hist: [u32; 3],
 }
 
@@ -100,15 +81,7 @@ impl Dictionary {
         Self::decode_dict_inner(raw).map_err(|_| crate::DecompressError::InvalidDictionary)
     }
 
-    /// Parses the dictionary from `raw` and populates its entropy tables
-    /// (legacy `ruzstd-compat` constructor with detailed error enum).
-    #[cfg(feature = "ruzstd-compat")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "ruzstd-compat")))]
-    pub fn decode_dict(raw: &[u8]) -> Result<Dictionary, DictionaryDecodeError> {
-        Self::decode_dict_inner(raw)
-    }
-
-    #[cfg(all(test, not(feature = "ruzstd-compat")))]
+    #[cfg(test)]
     pub(crate) fn decode_dict(raw: &[u8]) -> Result<Dictionary, DictionaryDecodeError> {
         Self::decode_dict_inner(raw)
     }

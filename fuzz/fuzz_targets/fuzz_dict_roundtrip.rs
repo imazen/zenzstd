@@ -2,10 +2,8 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use zenzstd::decoding::dictionary::Dictionary;
-use zenzstd::decoding::scratch::{FSEScratch, HuffmanScratch};
-use zenzstd::decoding::FrameDecoder;
-use zenzstd::encoding::{compress_to_vec_with_dict, CompressionLevel, EncoderDictionary};
+use zenzstd::dict::{DecoderDictionary, EncoderDictionary};
+use zenzstd::{CompressionLevel, Compressor, Decompressor, Unstoppable};
 
 #[derive(Debug, Arbitrary)]
 struct DictInput {
@@ -33,9 +31,6 @@ impl DictInput {
 }
 
 // Compress with a raw dictionary, then decompress and verify.
-// The dictionary is arbitrary content (not a formatted zstd dict),
-// so we use EncoderDictionary::new_raw for encoding and construct
-// a matching decoder Dictionary manually.
 fuzz_target!(|input: DictInput| {
     // Limit sizes to avoid OOM
     if input.data.len() > 256 * 1024 {
@@ -55,25 +50,15 @@ fuzz_target!(|input: DictInput| {
     let enc_dict = EncoderDictionary::new_raw(dict_id, input.dict_content.clone());
     let level = input.compression_level();
 
-    let compressed = compress_to_vec_with_dict(input.data.as_slice(), level, &enc_dict);
+    let compressed = Compressor::new(level)
+        .with_dictionary(enc_dict)
+        .compress_to_vec(&input.data, Unstoppable)
+        .expect("compression with dictionary must succeed");
 
-    // Construct a raw content decoder dictionary with default entropy tables.
-    // For raw content dicts the encoder doesn't reference the dict's entropy
-    // tables, so default (empty) tables are correct for the decoder too.
-    let dec_dict = Dictionary {
-        id: dict_id,
-        fse: FSEScratch::new(),
-        huf: HuffmanScratch::new(),
-        dict_content: input.dict_content.clone(),
-        offset_hist: [1, 4, 8], // same defaults as EncoderDictionary::new_raw
-    };
-
-    let mut decoder = FrameDecoder::new();
-    decoder.add_dict(dec_dict).expect("adding dictionary must succeed");
-
-    let mut decompressed = Vec::with_capacity(input.data.len());
-    decoder
-        .decode_all_to_vec(&compressed, &mut decompressed)
+    let dec_dict = DecoderDictionary::new_raw(dict_id, input.dict_content.clone());
+    let mut decoder = Decompressor::new().with_dictionary(dec_dict);
+    let decompressed = decoder
+        .decompress_to_vec(&compressed, Unstoppable)
         .expect("decompression with dictionary must succeed");
 
     assert_eq!(

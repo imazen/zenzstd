@@ -1,6 +1,6 @@
 [package]
 name = "zenzstd"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -46,29 +46,28 @@ exclude = [
 ]
 
 [package.metadata.docs.rs]
-features = ["std", "simd", "ruzstd-compat", "dict_builder"]
+features = ["std", "simd"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["std", "simd"]
 std = []
 simd = ["dep:archmage", "dep:magetypes"]
-# Opt-in legacy API compatibility with upstream `ruzstd` (`decoding`, `encoding`, `io` modules).
-ruzstd-compat = []
-# Retained as a no-op compatibility feature; RFC 8878 XXH64 checksums are always
-# compiled (zero dependencies) and controlled at runtime via encoder settings.
-hash = []
-# Legacy `ruzstd` raw-dictionary trainer (`dictionary` module; pulls in `fastrand`).
-# Prefer the zero-dep `#![no_std]` `dict` module.
-dict_builder = ["std", "dep:fastrand"]
-fuzz_exports = ["ruzstd-compat"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [lints.clippy]
 too_many_arguments = "allow"
 collapsible_if = "allow"
 
+[profile.test]
+opt-level = 2
+
+[profile.test.package."*"]
+opt-level = 0
+
 [dependencies]
-fastrand = { version = "2.3.0", optional = true }
 archmage = { version = "0.9.33", optional = true }
 magetypes = { version = "0.9.33", optional = true }
 enough = { version = "0.4.5", default-features = false, features = ["alloc"] }
@@ -88,58 +87,43 @@ zenbench = "0.1.11"
 arbitrary = { version = "1.4.2", features = ["derive"] }
 
 [[test]]
+name = "codec_api"
+required-features = ["std"]
+
+[[test]]
 name = "cancellation"
-required-features = ["ruzstd-compat"]
+required-features = ["std"]
 
 [[test]]
 name = "dict_training"
-required-features = ["ruzstd-compat"]
+required-features = ["std"]
 
 [[test]]
 name = "fuzz_regression"
-required-features = ["ruzstd-compat"]
+required-features = ["std"]
 
 [[test]]
 name = "window_declaration"
-required-features = ["ruzstd-compat"]
-
-[[example]]
-name = "bench_decode"
-required-features = ["ruzstd-compat"]
-
-[[example]]
-name = "bench_l1"
-required-features = ["ruzstd-compat"]
+required-features = ["std"]
 
 [[example]]
 name = "byte_identity"
-required-features = ["ruzstd-compat"]
-
-[[example]]
-name = "compare"
-required-features = ["ruzstd-compat"]
-
-[[example]]
-name = "decode_mixed"
-required-features = ["ruzstd-compat"]
+required-features = ["std"]
 
 [[bench]]
 name = "compress_all"
 path = "benches/compress_all.rs"
 harness = false
-required-features = ["ruzstd-compat"]
 
 [[bench]]
 name = "decode_all"
 path = "benches/decode_all.rs"
 harness = false
-required-features = ["ruzstd-compat"]
 
 [[bench]]
 name = "compress_compare"
 path = "benches/compress_compare.rs"
 harness = false
-required-features = ["ruzstd-compat"]
 
 [[bench]]
 name = "peer_compare"
@@ -154,4 +138,3 @@ required-features = ["simd"]
 [[bench]]
 name = "compress_e2e"
 harness = false
-required-features = ["ruzstd-compat"]

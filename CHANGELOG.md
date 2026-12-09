@@ -11,6 +11,30 @@ breaking changes bump the minor version.
 ### QUEUED BREAKING CHANGES
 - None yet.
 
+## [0.2.0] - 2026-12-09
+
+Focused feature-surface cleanup (down to `std` and `simd`, with 100% Imazen direct production dependencies) and major encode speed-size Pareto advances across Fast, DFast, RowHash, and FSE — unconditionally `#![forbid(unsafe_code)]` and `#![no_std] + alloc`.
+
+### Breaking Changes
+- **Dropped `ruzstd-compat` feature:** Removed the opt-in legacy `ruzstd` compatibility surface (`decoding`, `encoding`, and `io` modules are now unconditionally `pub(crate)`, and legacy `Dictionary::decode_dict`, `EncoderDictionary::parse`, and legacy public fields were removed). Use the crate-root API (`compress`, `decompress`, `Compressor`, `Decompressor`, `CompressionLevel`, `DEFAULT_DECODE_OUTPUT_CAP`), `dict` (`EncoderDictionary`, `DecoderDictionary`, `train_from_samples`), and `stream` (`Encoder`, `Decoder`, `encode_all`, `decode_all`, `copy_encode`, `copy_decode`).
+- **Dropped `dict_builder` feature and optional `fastrand` dependency:** Removed the legacy upstream `dictionary` module (`src/dictionary/`). Use the zero-dependency, deterministic `#![no_std] + alloc` `zenzstd::dict::train_from_samples` trainer instead. All direct non-dev `[dependencies]` are now 100% Imazen crates (`enough`, plus optional `archmage`/`magetypes`).
+- **Dropped no-op `hash` feature:** Built-in pure-Rust RFC 8878 XXH64 checksums are always compiled with zero extra dependencies and controlled at runtime via `Compressor::with_checksum` and `Decompressor::with_checksum_policy`.
+- **Replaced `fuzz_exports` Cargo feature with `--cfg fuzzing`:** Removed `fuzz_exports` from `[features]`; internal `fse`/`huff0` fuzz hooks are now gated on `#[cfg(fuzzing)]` (configured automatically in `fuzz/.cargo/config.toml` and registered via `[lints.rust] unexpected_cfgs`).
+
+### Performance
+- **Fast, DFast, RowHash, and FSE encode speed-size Pareto advances (`80e05b8`, #21):**
+  - **Fast (`L-5..L2`):** 2-way pipelined `(ip0, ip0+1)` probe loop with C-matching step acceleration (`kSearchStrength = 8`), hoisted repcode validity, 2-point post-match updates across all levels, and immediate `rep[1]` chaining.
+  - **DFast (`L3..L4`):** 8-byte long-table equality check, pipelined long lookahead (taking `+1` only when strictly longer), hoisted repcode validity, flat loop state, and C-matching post-match updates.
+  - **RowHash Greedy/Lazy/Lazy2 (`L5..L12`):** Inline row head in `tags[row][0]` (cutting random cache-line touches per probe from 3 to 2), AVX2 `match32` for 32/64-way rows, full interior match updates up to 384 B (`96+32` cap), exact `offset_1` probes, lossless `min_req_len` pruning, and immediate `rep[1]` chaining.
+  - **FSE & Huffman headers:** Compact `Vec`-backed `FSETable` in reusable ping-pong `FseTableSlot` pairs plus Huffman weight FSE scratch (zero per-block heap allocations or 4 KiB memsets); compact 2 KiB border pre-filter and incompressible-block pre-split gating.
+- **Const-specialized Fast and DFast hot kernels (`98712bf`, #21):**
+  - Out-of-line const-specialized Fast (`(6,13)`, `(7,14)`, `(6,16)`, `(5,15)`) and DFast (`(5,17,16)`, `(5,18,18)`, `(4,15,14)`) loops on native `x86_64` (`X64V3Token` via `archmage::arcane`) and `aarch64`, keeping `wasm32` on the single compact generic kernel (0 B WASM codegen growth; ~21.8 KiB total native `x86_64` `.text`).
+  - Window-floor block slicing (`in_prefix`), 9-byte `probe_pair`/`probe_window` in Fast, `try_load64` + `&Cell<u32>` slots and `select_unpredictable` cmov checks in DFast, and 2-word inline `count_match_behind`.
+
+### Maintenance
+- Migrated integration tests (`cancellation`, `dict_training`, `fuzz_regression`, `window_declaration`), examples (`byte_identity`, `compare`, `decode_mixed`), benchmarks, and `cargo-fuzz` harnesses to the native `zenzstd` API (running `fuzz_regression` dictionary roundtrip seeds unconditionally without any feature flag) and trimmed redundant micro-bench examples.
+- Enabled unconditional checksum assertions in internal decode-corpus and dictionary unit tests (previously skipped when the no-op `hash` feature was off), grouped Dependabot updates into monthly rollups (`ad90881`), streamlined CI for the 2-feature matrix (`std`, `simd`), and refreshed `docs/public-api/`.
+
 ## [0.1.1] - 2026-12-04
 
 Performance and ratio release across decoding, dictionary compression/decompression, negative fast levels, and incompressible/image data — with zero public API changes (`196/196` semver checks pass vs `0.1.0`) and unconditionally `#![forbid(unsafe_code)]`.
