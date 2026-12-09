@@ -17,12 +17,12 @@
   </picture>
 </a>
 
-A fast, full-featured pure-Rust [Zstandard](https://www.rfc-editor.org/rfc/rfc8878) (RFC 8878, Yann Collet) compressor and decompressor — built as a zero-C alternative to `libzstd` when you want C-class compression ratios and throughput without a C toolchain, FFI, or `unsafe`.
+A fast, portable, full-featured 100% safe Rust [Zstandard](https://www.rfc-editor.org/rfc/rfc8878) (RFC 8878, Yann Collet) compressor and decompressor — very close to, and sometimes better than, C `libzstd` in speed and ratio.
 
-- **C-class speed & ratios:** Full encoder across all 9 `libzstd` strategies (negative fast levels `-131_072..=-1` through optimal-parse level `22`), matching C `libzstd 1.6.0` compression ratios (`0.96×–1.01×` C size) while running within ~3–10% of C `libzstd` on steady-state encode and matching or beating C `libzstd` on small payloads and Apple Silicon ARM64.
-- **Complete codec feature set:** Long-Distance Matching (LDM, up to 128 MiB window), deterministic RFC 8878 dictionary training ([`dict::train_from_samples`](https://docs.rs/zenzstd/latest/zenzstd/dict/fn.train_from_samples.html), bidirectionally interoperable with C `libzstd`) with pre-hashed dictionary match caching, reusable zero-allocation steady-state `Compressor`/`Decompressor`, and `zstd::stream`-style `std::io` streaming.
-- **Safe defaults for untrusted input:** 1 GiB decompression-bomb cap and RFC 8878 XXH64 content checksum verification enabled by default, plus per-block cooperative cancellation (`enough::Stop`).
-- **Compact & portable:** Runtime-dispatched SIMD (AVX2/BMI2, NEON, WASM128) with compact native and WebAssembly codegen; unconditionally `#![forbid(unsafe_code)]`, `#![no_std] + alloc`, MSRV 1.89, running on x86_64, aarch64, i686, and `wasm32`.
+- **Speed & ratio:** All 9 `libzstd` compression strategies (negative fast levels `-131_072..=-1` through optimal-parse level `22`), matching C `libzstd 1.6.0` compression ratios (`0.96×–1.01×` C size), within ~3–10% of C `libzstd` on steady-state encode, and matching or beating C on 4 KiB payloads and Apple Silicon ARM64.
+- **Full feature set:** Long-Distance Matching (LDM, up to 128 MiB window), deterministic RFC 8878 dictionary training ([`dict::train_from_samples`](https://docs.rs/zenzstd/latest/zenzstd/dict/fn.train_from_samples.html), interoperable both directions with C `libzstd`) with pre-hashed dictionary match caching, reusable `Compressor`/`Decompressor`, and `std::io` streaming.
+- **Safe defaults:** 1 GiB decompression-bomb cap and RFC 8878 XXH64 checksum verification enabled by default, plus per-block cooperative cancellation (`enough::Stop`).
+- **Portable & compact:** Runtime-dispatched SIMD (AVX2/BMI2, NEON, WASM128) with compact native and WebAssembly codegen; `#![forbid(unsafe_code)]`, `#![no_std] + alloc`, MSRV 1.89, running on x86_64, aarch64, i686, and `wasm32`.
 
 Originally forked from Moritz Borcherding's well-maintained [`ruzstd`](https://crates.io/crates/ruzstd) for RFC 8878 frame, block, and bitstream parsing (~25% of `src/` still traces to that foundation; ~75% new/rewritten decode hot paths, full compressor, LDM, and dictionary trainer).
 

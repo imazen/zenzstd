@@ -1,5 +1,5 @@
-//! A fast, full-featured pure-Rust [Zstandard](https://www.rfc-editor.org/rfc/rfc8878) (RFC 8878)
-//! compressor and decompressor.
+//! A fast, portable, full-featured 100% safe Rust [Zstandard](https://www.rfc-editor.org/rfc/rfc8878) (RFC 8878)
+//! compressor and decompressor — very close to, and sometimes better than, C `libzstd` in speed and ratio.
 //!
 //! Supports all 9 `libzstd` compression strategies (fast negative levels `-131_072..=-1` through
 //! optimal-parse level `22`) with C `libzstd` ratio parity, Long-Distance Matching (LDM, up to

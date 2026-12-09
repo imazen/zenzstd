@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "Fast pure-Rust Zstandard (RFC 8878) encoder, decoder, LDM, and dictionary trainer — C libzstd ratio parity across levels -131072..=22"
+description = "A fast, portable, full-featured 100% safe Rust Zstandard compressor and decompressor — very close to / sometimes better than libzstd in speed and ratio"
 repository = "https://github.com/imazen/zenzstd"
 keywords = ["zstd", "zstandard", "compression", "decompression", "no_std"]
 categories = ["compression", "no-std"]
