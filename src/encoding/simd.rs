@@ -291,6 +291,14 @@ pub(crate) trait TagMatcher: Copy {
 
     /// Compare 32 tag bytes at once, returning a 32-bit match mask.
     /// Defaults to two 16-byte compares; AVX2 overrides with a single `u8x32` op.
+    #[cfg_attr(
+        not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "wasm32"
+        )),
+        allow(dead_code)
+    )]
     #[inline(always)]
     fn match32(self, tags: &[u8; 32], tag: u8) -> u32 {
         let lo: &[u8; 16] = tags[..16].try_into().unwrap();

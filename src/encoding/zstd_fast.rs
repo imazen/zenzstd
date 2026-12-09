@@ -9,13 +9,14 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use super::compress_params::CompressionParams;
 use super::hash::{PRIME_4, PRIME_5, PRIME_6, PRIME_7, PRIME_8, hash8};
 use super::match_state::{CompressedBlock, RepCodes, SequenceOut, prefill_hash_table_ext};
 
-/// Fast inline 8-byte XOR match length counter (compiles to single-cycle `tzcnt`
-/// inside `#[archmage::autoversion]` V3 bodies with zero call overhead).
+/// Fast inline 8-byte XOR match length counter (used by attached-dict helpers
+/// and block-entry repcode checks).
 #[inline(always)]
 fn count_match_u64_inline(a: &[u8], b: &[u8]) -> usize {
     let len = a.len().min(b.len());
@@ -33,6 +34,37 @@ fn count_match_u64_inline(a: &[u8], b: &[u8]) -> usize {
         i += 1;
     }
     i
+}
+
+/// Out-of-line tail for matches longer than 16 bytes (keeps hot Fast/DFast loops
+/// compact and I-cache friendly).
+#[inline(never)]
+fn count_match_long(src: &[u8], ip: usize, m: usize) -> usize {
+    count_match_u64_inline(&src[ip..], &src[m..])
+}
+
+/// Inline 2-word (16-byte) match length counter for `m < ip` within `src`:
+/// checks one combined bounds guard covering both 16-byte loads, resolving >90%
+/// of Fast/DFast matches inline without building slices or loop setup.
+#[inline(always)]
+fn count_match_behind(src: &[u8], ip: usize, m: usize) -> usize {
+    let (ip, m) = (ip & (u32::MAX as usize), m & (u32::MAX as usize));
+    if m < ip
+        && let Some(a) = src.get(ip..ip + 16).and_then(<[u8]>::first_chunk::<16>)
+        && let Some(b) = src.get(m..m + 16).and_then(<[u8]>::first_chunk::<16>)
+    {
+        let d0 = u64::from_le_bytes(a[0..8].try_into().unwrap())
+            ^ u64::from_le_bytes(b[0..8].try_into().unwrap());
+        if d0 != 0 {
+            return (d0.trailing_zeros() >> 3) as usize;
+        }
+        let d1 = u64::from_le_bytes(a[8..16].try_into().unwrap())
+            ^ u64::from_le_bytes(b[8..16].try_into().unwrap());
+        if d1 != 0 {
+            return 8 + (d1.trailing_zeros() >> 3) as usize;
+        }
+    }
+    count_match_long(src, ip, m)
 }
 
 /// Wildcopy `src[anchor..pos]` into persistent `lit_buf[lit_pos..]` without
@@ -55,16 +87,97 @@ fn copy_lits_wild(src: &[u8], anchor: usize, pos: usize, lit_buf: &mut [u8], lit
     *lit_pos = lp + lit_len;
 }
 
-/// Inline 4-byte little-endian load.
+/// Inline 4-byte little-endian load (`pos` masked to `u32` so LLVM proves `pos + 4` cannot overflow).
 #[inline(always)]
 fn read_u32_le(src: &[u8], pos: usize) -> u32 {
+    let pos = pos & (u32::MAX as usize);
     u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap())
 }
 
-/// Inline 8-byte little-endian load.
+/// Inline 8-byte little-endian load (`pos` masked to `u32` so LLVM proves `pos + 8` cannot overflow).
 #[inline(always)]
 fn read_u64_le(src: &[u8], pos: usize) -> u64 {
+    let pos = pos & (u32::MAX as usize);
     u64::from_le_bytes(src[pos..pos + 8].try_into().unwrap())
+}
+
+/// Fallible 8-byte LE load combining the DFast loop exit test (`pos <= src.len() - 8`)
+/// with the slice bounds check.
+#[inline(always)]
+fn try_load64(src: &[u8], pos: usize) -> Option<u64> {
+    let pos = pos & (u32::MAX as usize);
+    src.get(pos..pos + 8)
+        .and_then(<[u8]>::first_chunk::<8>)
+        .map(|w| u64::from_le_bytes(*w))
+}
+
+/// 9-byte probe window at `at` (covering `at..at+8` and `at+1..at+9`) while
+/// `at + 1 < src.len() - 8` (`at + 10 <= src.len()`): combines the Fast loop
+/// exit test with the bounds check for both adjacent 8-byte words.
+#[inline(always)]
+fn probe_window(src: &[u8], at: usize) -> Option<&[u8; 9]> {
+    let at = at & (u32::MAX as usize);
+    src.get(at..at + 10).and_then(<[u8]>::first_chunk::<9>)
+}
+
+/// Two 9-byte probe windows at `at` and `at + gap` under a single bounds check.
+#[inline(always)]
+fn probe_pair(src: &[u8], at: usize, gap: usize) -> Option<(&[u8; 9], &[u8; 9])> {
+    let (at, gap) = (at & (u32::MAX as usize), gap & (u32::MAX as usize));
+    let pair = src.get(at..at + gap + 10)?;
+    match (
+        pair.first_chunk::<9>(),
+        pair.get(gap..).and_then(<[u8]>::first_chunk::<9>),
+    ) {
+        (Some(a), Some(b)) => Some((a, b)),
+        _ => None,
+    }
+}
+
+/// Extract the LE `u64` at byte offset `OFF` (`0` or `1`) of a 9-byte probe window.
+#[inline(always)]
+fn window_word<const OFF: usize>(w: &[u8; 9]) -> u64 {
+    u64::from_le_bytes(w[OFF..OFF + 8].try_into().unwrap())
+}
+
+/// Stand-in words whose byte 0 has opposite parity to the compared word so an
+/// out-of-history candidate selected via `select_unpredictable` never matches.
+const DUMMIES: [[u8; 8]; 2] = [
+    [0x13, 0x35, 0x57, 0x79, 0x9b, 0xbd, 0xdf, 0xf1],
+    [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0],
+];
+
+/// Branchless single-test 4-byte candidate check for `Fast` when `history` starts
+/// at the window floor (`at = cand_v.wrapping_sub(base)`). Clamping `at` into
+/// `0..=history.len() - 4` eliminates the load bounds check while folding both
+/// validity and 4-byte equality into one branch.
+#[inline(always)]
+fn matches32_clamped(history: &[u8], at: u32, word: u32) -> bool {
+    let at = at as usize;
+    let Some(limit) = history.len().checked_sub(4) else {
+        return false;
+    };
+    let clamped = at.min(limit);
+    let bytes = history[clamped..]
+        .first_chunk::<4>()
+        .copied()
+        .unwrap_or_default();
+    let diff = u32::from_le_bytes(bytes) ^ word;
+    (diff as usize | (at ^ clamped)) == 0
+}
+
+/// Guaranteed-branchless (`cmov`) N-byte candidate check via `select_unpredictable`
+/// so LLVM never splits stale-entry checks into mispredicted branches on filling tables.
+#[inline(always)]
+fn matches_cmov<const N: usize>(history: &[u8], at: u32, word: &[u8; N]) -> bool {
+    let at = at as usize;
+    let cand = at
+        .checked_add(N)
+        .and_then(|end| history.get(at..end))
+        .and_then(<[u8]>::first_chunk::<N>);
+    let dummy: &[u8; N] = DUMMIES[usize::from(word[0] & 1)][..N].try_into().unwrap();
+    let picked = core::hint::select_unpredictable(cand.is_some(), cand.unwrap_or(dummy), dummy);
+    *picked == *word
 }
 
 /// Hash 8 bytes directly from an already-loaded LE `u64`.
@@ -73,13 +186,14 @@ fn hash8_val(val: u64, hash_log: u32) -> usize {
     (val.wrapping_mul(PRIME_8) >> (64 - hash_log)) as usize
 }
 
+/// Const-specialized 8-byte hash (`HL != 0` compiles shift to an immediate).
+#[inline(always)]
+fn hash8_const<const HL: u32>(val: u64, long_h_shift: u32) -> usize {
+    let shift = if HL == 0 { long_h_shift } else { 64 - HL };
+    (val.wrapping_mul(PRIME_8) >> shift) as usize
+}
+
 /// Precomputed `(shift, prime)` for `fast_hash_val` from `min_match` (4..=7).
-///
-/// Notice that for `min_match <= 4`:
-/// `((val << 32).wrapping_mul(PRIME_4 as u64) >> (64 - hash_log))` is
-/// bit-for-bit identical to `((val as u32).wrapping_mul(PRIME_4) >> (32 - hash_log))`,
-/// unifying all 4 hash key lengths into one branchless 3-instruction sequence
-/// and eliminating 4x const-generic code duplication.
 #[inline(always)]
 fn fast_hash_params(min_match: u32) -> (u32, u64) {
     match min_match {
@@ -96,6 +210,25 @@ fn fast_hash_val(val: u64, mml_shift: u32, mml_prime: u64, h_shift: u32) -> usiz
     ((val << mml_shift).wrapping_mul(mml_prime) >> h_shift) as usize
 }
 
+/// Const-specialized hash (`MLS`/`HLOG` non-zero compile shifts and primes to immediates,
+/// freeing 3-4 registers inside the Fast and DFast hot loops).
+#[inline(always)]
+fn hash_const<const MLS: u32, const HLOG: u32>(
+    val: u64,
+    mml_shift: u32,
+    mml_prime: u64,
+    h_shift: u32,
+) -> usize {
+    let shift = if HLOG == 0 { h_shift } else { 64 - HLOG };
+    match MLS {
+        4 => ((val as u32).wrapping_mul(PRIME_4) >> (shift - 32)) as usize,
+        5 => ((val << 24).wrapping_mul(PRIME_5) >> shift) as usize,
+        6 => ((val << 16).wrapping_mul(PRIME_6) >> shift) as usize,
+        7 => ((val << 8).wrapping_mul(PRIME_7) >> shift) as usize,
+        _ => ((val << mml_shift).wrapping_mul(mml_prime) >> shift) as usize,
+    }
+}
+
 /// Search strength for miss-step acceleration (matches C libzstd `kSearchStrength = 8`).
 const SEARCH_STRENGTH: u32 = 8;
 /// Fast 2-way pair step increment: `1 << (kSearchStrength - 1) = 128`.
@@ -107,18 +240,337 @@ const DFAST_STEP_INCR: usize = 1 << SEARCH_STRENGTH;
 // Fast strategy (levels 1-2 and negative fast levels)
 // ---------------------------------------------------------------------------
 
+/// Core 2-way pipelined Fast loop (`ZSTD_compressBlock_fast_noDict_generic`).
+///
+/// When `MLS`/`HLOG` are non-zero and `IN_PREFIX` is true, hash shifts, primes,
+/// and table masks become compile-time immediates and `window_size` drops out
+/// of the inner loop entirely. Returns `(anchor, lit_pos, [rep1, rep2, rep3])`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn compress_fast_core<const MLS: u32, const HLOG: u32, const IN_PREFIX: bool>(
+    src: &[u8],
+    mut anchor: usize,
+    mut ip0: usize,
+    base: u32,
+    window_size: usize,
+    step_size: usize,
+    mml_shift: u32,
+    mml_prime: u64,
+    h_shift: u32,
+    htable: &mut [u32],
+    mut rep_offset1: usize,
+    mut rep_offset2: usize,
+    mut rep_offset3: usize,
+    lit_out: &mut [u8],
+    mut lit_pos: usize,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, usize, [usize; 3]) {
+    let htable = if HLOG == 0 {
+        htable
+    } else {
+        &mut htable[..1usize << HLOG]
+    };
+    let mask = if HLOG == 0 {
+        htable.len().wrapping_sub(1)
+    } else {
+        (1usize << HLOG) - 1
+    };
+    assert!(!htable.is_empty() && htable.len() > mask);
+    let table = Cell::from_mut(htable).as_slice_of_cells();
+    let end = src.len().saturating_sub(8);
+
+    'start: loop {
+        let mut step = step_size;
+        let mut next_step = ip0 + FAST_STEP_INCR;
+        let mut ip2 = ip0 + step;
+
+        let Some((mut w0, mut w2)) = probe_pair(src, ip0, step) else {
+            break 'start;
+        };
+
+        let mut cand0_v = table
+            [hash_const::<MLS, HLOG>(window_word::<0>(w0), mml_shift, mml_prime, h_shift) & mask]
+            .replace(base + ip0 as u32);
+        let mut cand1_v = table
+            [hash_const::<MLS, HLOG>(window_word::<1>(w0), mml_shift, mml_prime, h_shift) & mask]
+            .replace(base + ip0 as u32 + 1);
+
+        let orig_pos;
+        let mut m_pos;
+        let mut r_pos;
+        let is_rep;
+
+        loop {
+            // 1. Check rep[0] at `ip2` (always `>= anchor + 2 > anchor`).
+            let rpos2 = ip2 - rep_offset1;
+            let rval = read_u32_le(src, rpos2);
+            if rep_offset1 > 0 && (window_word::<0>(w2) as u32) == rval {
+                orig_pos = ip0;
+                m_pos = ip2;
+                r_pos = rpos2;
+                is_rep = true;
+                break;
+            }
+
+            // 2. Check hash match at `ip0`.
+            let word0 = window_word::<0>(w0) as u32;
+            let hit0 = if IN_PREFIX {
+                let at0 = cand0_v.wrapping_sub(base);
+                if matches32_clamped(src, at0, word0) {
+                    Some(at0 as usize)
+                } else {
+                    None
+                }
+            } else {
+                let cur_v0 = base + ip0 as u32;
+                let dist0 = cur_v0.wrapping_sub(cand0_v);
+                let max_d0 = ip0.min(window_size) as u32;
+                let valid0 = dist0.wrapping_sub(1) < max_d0;
+                let c0 = if valid0 { ip0 - dist0 as usize } else { 0 };
+                if read_u32_le(src, c0) == word0 && valid0 {
+                    Some(c0)
+                } else {
+                    None
+                }
+            };
+            if let Some(c0) = hit0 {
+                orig_pos = ip0;
+                m_pos = ip0;
+                r_pos = c0;
+                is_rep = false;
+                break;
+            }
+
+            // 3. Check hash match at `ip0 + 1`.
+            let word1 = window_word::<1>(w0) as u32;
+            let hit1 = if IN_PREFIX {
+                let at1 = cand1_v.wrapping_sub(base);
+                if matches32_clamped(src, at1, word1) {
+                    Some(at1 as usize)
+                } else {
+                    None
+                }
+            } else {
+                let cur_v1 = base + (ip0 + 1) as u32;
+                let dist1 = cur_v1.wrapping_sub(cand1_v);
+                let max_d1 = (ip0 + 1).min(window_size) as u32;
+                let valid1 = dist1.wrapping_sub(1) < max_d1;
+                let c1 = if valid1 { ip0 + 1 - dist1 as usize } else { 0 };
+                if read_u32_le(src, c1) == word1 && valid1 {
+                    Some(c1)
+                } else {
+                    None
+                }
+            };
+            if let Some(c1) = hit1 {
+                ip0 += 1;
+                orig_pos = ip0;
+                m_pos = ip0;
+                r_pos = c1;
+                is_rep = false;
+                if step <= 4 {
+                    table[hash_const::<MLS, HLOG>(
+                        window_word::<0>(w2),
+                        mml_shift,
+                        mml_prime,
+                        h_shift,
+                    ) & mask]
+                        .set(base + ip2 as u32);
+                }
+                break;
+            }
+
+            // Advance by `step` and fetch next 9-byte window + hash pair.
+            ip0 = ip2;
+            w0 = w2;
+            ip2 = ip0 + step;
+            if ip2 >= next_step {
+                step += 1;
+                next_step += FAST_STEP_INCR;
+            }
+            match probe_window(src, ip2) {
+                Some(w) => w2 = w,
+                None => break 'start,
+            }
+            cand0_v =
+                table[hash_const::<MLS, HLOG>(window_word::<0>(w0), mml_shift, mml_prime, h_shift)
+                    & mask]
+                    .replace(base + ip0 as u32);
+            cand1_v =
+                table[hash_const::<MLS, HLOG>(window_word::<1>(w0), mml_shift, mml_prime, h_shift)
+                    & mask]
+                    .replace(base + ip0 as u32 + 1);
+        }
+
+        let mut ml = 4usize;
+        let min_pos = if is_rep { anchor + 1 } else { anchor };
+        while m_pos > min_pos && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
+            m_pos -= 1;
+            r_pos -= 1;
+            ml += 1;
+        }
+        ml += count_match_behind(src, m_pos + ml, r_pos + ml);
+
+        copy_lits_wild(src, anchor, m_pos, lit_out, &mut lit_pos);
+        let off_base = if is_rep {
+            1u32
+        } else {
+            let real_offset = m_pos - r_pos;
+            rep_offset3 = rep_offset2;
+            rep_offset2 = rep_offset1;
+            rep_offset1 = real_offset;
+            (real_offset as u32) + 3
+        };
+        sequences.push(SequenceOut {
+            off_base,
+            lit_len: (m_pos - anchor) as u32,
+            match_len: ml as u32,
+        });
+
+        let match_end = m_pos + ml;
+        ip0 = match_end;
+        anchor = match_end;
+
+        if ip0 < end {
+            // 2-point post-match hash updates (matching C zstd_fast.c:407-408).
+            if orig_pos + 2 < end {
+                let p1 = orig_pos + 2;
+                let h_a =
+                    hash_const::<MLS, HLOG>(read_u64_le(src, p1), mml_shift, mml_prime, h_shift)
+                        & mask;
+                table[h_a].set(base + p1 as u32);
+            }
+            // Load 8 bytes at `ip0 - 2`: hashes `ip0 - 2` and supplies the first
+            // 4 bytes at `ip0` in `(back2 >> 16) as u32` for the repcode check.
+            let back2 = read_u64_le(src, ip0 - 2);
+            let h_b = hash_const::<MLS, HLOG>(back2, mml_shift, mml_prime, h_shift) & mask;
+            table[h_b].set(base + (ip0 - 2) as u32);
+
+            // Immediate repcode loop (`rep[1]` when `lit_len == 0`).
+            if rep_offset2 > 0 {
+                let mut cur4 = (back2 >> 16) as u32;
+                loop {
+                    let r_pos = ip0 - rep_offset2;
+                    if cur4 != read_u32_le(src, r_pos) {
+                        break;
+                    }
+                    let rml = 4 + count_match_behind(src, ip0 + 4, r_pos + 4);
+                    let hr = hash_const::<MLS, HLOG>(
+                        read_u64_le(src, ip0),
+                        mml_shift,
+                        mml_prime,
+                        h_shift,
+                    ) & mask;
+                    table[hr].set(base + ip0 as u32);
+                    core::mem::swap(&mut rep_offset1, &mut rep_offset2);
+                    sequences.push(SequenceOut {
+                        off_base: 1,
+                        lit_len: 0,
+                        match_len: rml as u32,
+                    });
+                    ip0 += rml;
+                    anchor = ip0;
+                    if ip0 >= end {
+                        break;
+                    }
+                    cur4 = read_u32_le(src, ip0);
+                }
+            }
+        }
+    }
+
+    (anchor, lit_pos, [rep_offset1, rep_offset2, rep_offset3])
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[archmage::arcane]
+#[allow(clippy::too_many_arguments)]
+fn compress_fast_v3<const MLS: u32, const HLOG: u32, const IN_PREFIX: bool>(
+    _token: archmage::X64V3Token,
+    src: &[u8],
+    anchor: usize,
+    ip0: usize,
+    base: u32,
+    window_size: usize,
+    step_size: usize,
+    mml_shift: u32,
+    mml_prime: u64,
+    h_shift: u32,
+    htable: &mut [u32],
+    rep_offset1: usize,
+    rep_offset2: usize,
+    rep_offset3: usize,
+    lit_out: &mut [u8],
+    lit_pos: usize,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, usize, [usize; 3]) {
+    compress_fast_core::<MLS, HLOG, IN_PREFIX>(
+        src,
+        anchor,
+        ip0,
+        base,
+        window_size,
+        step_size,
+        mml_shift,
+        mml_prime,
+        h_shift,
+        htable,
+        rep_offset1,
+        rep_offset2,
+        rep_offset3,
+        lit_out,
+        lit_pos,
+        sequences,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn compress_fast_scalar<const MLS: u32, const HLOG: u32, const IN_PREFIX: bool>(
+    src: &[u8],
+    anchor: usize,
+    ip0: usize,
+    base: u32,
+    window_size: usize,
+    step_size: usize,
+    mml_shift: u32,
+    mml_prime: u64,
+    h_shift: u32,
+    htable: &mut [u32],
+    rep_offset1: usize,
+    rep_offset2: usize,
+    rep_offset3: usize,
+    lit_out: &mut [u8],
+    lit_pos: usize,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, usize, [usize; 3]) {
+    compress_fast_core::<MLS, HLOG, IN_PREFIX>(
+        src,
+        anchor,
+        ip0,
+        base,
+        window_size,
+        step_size,
+        mml_shift,
+        mml_prime,
+        h_shift,
+        htable,
+        rep_offset1,
+        rep_offset2,
+        rep_offset3,
+        lit_out,
+        lit_pos,
+        sequences,
+    )
+}
+
 /// Fast strategy writing directly into persistent caller buffers with epoch base
 /// `buf_base` (`>= 1`), returning `(lit_len, final_rep)`.
 ///
-/// Mirrors C libzstd's 2-way pipelined `ZSTD_compressBlock_fast_noDict_generic`:
-/// probes adjacent pairs `(ip0, ip0 + 1)` separated by `step` (`targetLength + 1`,
-/// min 2), pipelines `hash0`/`hash1` across the pair, checks `rep[0]` once per
-/// pair at `ip2`, and uses branchless index selection (`cmov`) on hash misses.
-#[cfg_attr(
-    all(feature = "simd", target_arch = "x86_64"),
-    archmage::autoversion(v3)
-)]
-#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
+/// Mirrors C libzstd's 2-way pipelined `ZSTD_compressBlock_fast_noDict_generic`,
+/// dispatching hot `(min_match, hash_log)` tuples to dedicated out-of-line
+/// const-specialized kernels on native x86_64/aarch64 (keeping WASM single-kernel).
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compress_fast_dict_ext_into(
     src: &[u8],
@@ -134,7 +586,8 @@ pub(crate) fn compress_fast_dict_ext_into(
 
     assert!(!htable.is_empty());
     let (mml_shift, mml_prime) = fast_hash_params(params.min_match);
-    let h_shift = 64 - htable.len().ilog2();
+    let hlog = htable.len().ilog2();
+    let h_shift = 64 - hlog;
     let ht_mask = htable.len() - 1;
     let window_size = params.window_size();
     let src_len = src.len() - dict_len;
@@ -149,8 +602,6 @@ pub(crate) fn compress_fast_dict_ext_into(
     let mut anchor = dict_len;
     let mut ip0 = dict_len;
     // Match C libzstd: `stepSize = targetLength + (targetLength == 0) + 1` (min 2).
-    // Adjacent pair `(ip0, ip0 + 1)` advances by `step` (2 at L1-2 = every byte,
-    // 6 at L-5 = 2 probes every 6 bytes).
     let step_size = params.target_length.clamp(1, 4096) as usize + 1;
 
     if src.len() <= dict_len + 8 {
@@ -165,7 +616,7 @@ pub(crate) fn compress_fast_dict_ext_into(
 
     let mut rep_offset1 = initial_rep[0] as usize;
     let mut rep_offset2 = initial_rep[1] as usize;
-    let mut rep_offset3 = initial_rep[2] as usize;
+    let rep_offset3 = initial_rep[2] as usize;
 
     // Immediate rep[1] check on block entry (when dict/history exists at `ip0 == anchor`).
     while ip0 == anchor && ip0 < end {
@@ -194,9 +645,7 @@ pub(crate) fn compress_fast_dict_ext_into(
         ip0 = 1;
     }
 
-    // Hoist repcode range validity once per block (mirrors C zstd_fast.c):
-    // once valid (`<= ip0.min(window_size)`), `rep_offset1`/`rep_offset2` remain
-    // valid as `ip0` advances, eliminating per-iteration bounds/window branches.
+    // Hoist repcode range validity once per block (mirrors C zstd_fast.c).
     let mut saved1 = 0usize;
     let mut saved2 = 0usize;
     let max_rep = ip0.min(window_size);
@@ -209,191 +658,157 @@ pub(crate) fn compress_fast_dict_ext_into(
         rep_offset1 = 0;
     }
 
-    'start: loop {
-        let mut step = step_size;
-        let mut next_step = ip0 + FAST_STEP_INCR;
-        let mut ip1 = ip0 + 1;
-        let mut ip2 = ip0 + step;
-        let mut ip3 = ip2 + 1;
+    // Slice to the window floor once per block when all active repcodes and the
+    // block itself lie within `[low_pos, src.len())`, removing `window_size` from
+    // the inner search loop.
+    let low_pos = src.len().saturating_sub(window_size);
+    let in_prefix = low_pos <= anchor && rep_offset1.max(rep_offset2) <= ip0 - low_pos;
+    let (win_src, win_anchor, win_ip0, win_base) = if in_prefix {
+        (
+            &src[low_pos..],
+            anchor - low_pos,
+            ip0 - low_pos,
+            buf_base + low_pos as u32,
+        )
+    } else {
+        (src, anchor, ip0, buf_base)
+    };
+    let exact_pow2 = htable.len() == (1usize << hlog);
+    let mml = params.min_match;
 
-        if ip3 >= end {
-            break 'start;
-        }
-
-        let mut v0 = read_u64_le(src, ip0);
-        let mut v1 = read_u64_le(src, ip1);
-        let mut h0 = fast_hash_val(v0, mml_shift, mml_prime, h_shift) & ht_mask;
-        let mut h1 = fast_hash_val(v1, mml_shift, mml_prime, h_shift) & ht_mask;
-        let mut match_v = htable[h0];
-
-        // Match outcome: `(m_pos, r_pos, orig_pos, is_rep)`
-        let hit: Option<(usize, usize, usize, bool)> = loop {
-            // Load repcode candidate at `ip2` unconditionally (`ip2 - rep_offset1` is
-            // always in `0..end`, even when `rep_offset1 == 0`).
-            let rpos2 = ip2 - rep_offset1;
-            let rval = read_u32_le(src, rpos2);
-            let v2_lo = read_u32_le(src, ip2);
-
-            let cur_v0 = buf_base + ip0 as u32;
-            htable[h0] = cur_v0;
-
-            // 1. Check rep[0] at `ip2` (always `>= anchor + 2 > anchor`).
-            if rep_offset1 > 0 && v2_lo == rval {
-                htable[h1] = buf_base + ip1 as u32;
-                break Some((ip2, rpos2, ip0, true));
-            }
-
-            // 2. Check hash match at `ip0` with branchless `cmov` index selection.
-            let dist0 = cur_v0.wrapping_sub(match_v);
-            let max_d0 = ip0.min(window_size) as u32;
-            let valid0 = dist0.wrapping_sub(1) < max_d0;
-            let cand0 = if valid0 { ip0 - dist0 as usize } else { 0 };
-            if read_u32_le(src, cand0) == (v0 as u32) && valid0 {
-                htable[h1] = buf_base + ip1 as u32;
-                break Some((ip0, cand0, ip0, false));
-            }
-
-            // Pipeline: lookup `ip1`, hash `ip2`, advance to `(ip1, ip2, ip3)`.
-            match_v = htable[h1];
-            let v2 = read_u64_le(src, ip2);
-            h0 = h1;
-            h1 = fast_hash_val(v2, mml_shift, mml_prime, h_shift) & ht_mask;
-
-            ip0 = ip1;
-            ip1 = ip2;
-            ip2 = ip3;
-            v0 = v1;
-            v1 = v2;
-
-            let cur_v1 = buf_base + ip0 as u32;
-            htable[h0] = cur_v1;
-
-            // 3. Check hash match at former `ip1` with branchless `cmov`.
-            let dist1 = cur_v1.wrapping_sub(match_v);
-            let max_d1 = ip0.min(window_size) as u32;
-            let valid1 = dist1.wrapping_sub(1) < max_d1;
-            let cand1 = if valid1 { ip0 - dist1 as usize } else { 0 };
-            if read_u32_le(src, cand1) == (v0 as u32) && valid1 {
-                if step <= 4 {
-                    htable[h1] = buf_base + ip1 as u32;
+    let (end_anchor, end_lit_pos, [r1, r2, r3]) = {
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            use archmage::SimdToken;
+            if let Some(tok) = archmage::X64V3Token::summon() {
+                macro_rules! run_v3 {
+                    ($m:literal, $h:literal, $p:literal) => {
+                        compress_fast_v3::<$m, $h, $p>(
+                            tok,
+                            win_src,
+                            win_anchor,
+                            win_ip0,
+                            win_base,
+                            window_size,
+                            step_size,
+                            mml_shift,
+                            mml_prime,
+                            h_shift,
+                            htable,
+                            rep_offset1,
+                            rep_offset2,
+                            rep_offset3,
+                            lit_out,
+                            lit_pos,
+                            sequences,
+                        )
+                    };
                 }
-                break Some((ip0, cand1, ip0, false));
-            }
-
-            // Pipeline: lookup `ip2`, hash `ip3`, advance by `step`.
-            match_v = htable[h1];
-            let v3 = read_u64_le(src, ip2);
-            h0 = h1;
-            h1 = fast_hash_val(v3, mml_shift, mml_prime, h_shift) & ht_mask;
-
-            ip0 = ip1;
-            ip1 = ip2;
-            ip2 = ip0 + step;
-            ip3 = ip1 + step;
-            v0 = v1;
-            v1 = v3;
-
-            if ip2 >= next_step {
-                step += 1;
-                next_step += FAST_STEP_INCR;
-            }
-            if ip3 >= end {
-                break None;
-            }
-        };
-
-        let Some((mut m_pos, mut r_pos, orig_pos, is_rep)) = hit else {
-            break 'start;
-        };
-
-        let mut ml = 4usize;
-        let min_pos = if is_rep { anchor + 1 } else { anchor };
-        while m_pos > min_pos && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
-            m_pos -= 1;
-            r_pos -= 1;
-            ml += 1;
-        }
-        ml += count_match_u64_inline(&src[m_pos + ml..], &src[r_pos + ml..]);
-
-        copy_lits_wild(src, anchor, m_pos, lit_out, &mut lit_pos);
-        let off_base = if is_rep {
-            1u32
-        } else {
-            let real_offset = m_pos - r_pos;
-            rep_offset3 = rep_offset2;
-            rep_offset2 = rep_offset1;
-            rep_offset1 = real_offset;
-            (real_offset as u32) + 3
-        };
-        sequences.push(SequenceOut {
-            off_base,
-            lit_len: (m_pos - anchor) as u32,
-            match_len: ml as u32,
-        });
-
-        let match_end = m_pos + ml;
-        ip0 = match_end;
-        anchor = match_end;
-
-        if ip0 < end {
-            // 2-point post-match hash updates (matching C zstd_fast.c:407-408).
-            if orig_pos + 2 < end {
-                let p1 = orig_pos + 2;
-                let h_a =
-                    fast_hash_val(read_u64_le(src, p1), mml_shift, mml_prime, h_shift) & ht_mask;
-                htable[h_a] = buf_base + p1 as u32;
-            }
-            if match_end >= 2 && match_end - 2 < end {
-                let p2 = match_end - 2;
-                let h_b =
-                    fast_hash_val(read_u64_le(src, p2), mml_shift, mml_prime, h_shift) & ht_mask;
-                htable[h_b] = buf_base + p2 as u32;
-            }
-
-            // Immediate repcode loop (`rep[1]` when `lit_len == 0`).
-            if rep_offset2 > 0 {
-                while ip0 < end {
-                    let r_pos = ip0 - rep_offset2;
-                    let vp = read_u64_le(src, ip0);
-                    if (vp as u32) != read_u32_le(src, r_pos) {
-                        break;
+                if in_prefix && exact_pow2 {
+                    match (mml, hlog) {
+                        (6, 13) => run_v3!(6, 13, true),
+                        (7, 14) => run_v3!(7, 14, true),
+                        (6, 16) => run_v3!(6, 16, true),
+                        (5, 15) => run_v3!(5, 15, true),
+                        _ => run_v3!(0, 0, true),
                     }
-                    let rml = 4 + count_match_u64_inline(&src[ip0 + 4..], &src[r_pos + 4..]);
-                    let hr = fast_hash_val(vp, mml_shift, mml_prime, h_shift) & ht_mask;
-                    htable[hr] = buf_base + ip0 as u32;
-                    core::mem::swap(&mut rep_offset1, &mut rep_offset2);
-                    sequences.push(SequenceOut {
-                        off_base: 1,
-                        lit_len: 0,
-                        match_len: rml as u32,
-                    });
-                    ip0 += rml;
-                    anchor = ip0;
+                } else {
+                    run_v3!(0, 0, false)
                 }
+            } else {
+                compress_fast_scalar::<0, 0, false>(
+                    win_src,
+                    win_anchor,
+                    win_ip0,
+                    win_base,
+                    window_size,
+                    step_size,
+                    mml_shift,
+                    mml_prime,
+                    h_shift,
+                    htable,
+                    rep_offset1,
+                    rep_offset2,
+                    rep_offset3,
+                    lit_out,
+                    lit_pos,
+                    sequences,
+                )
             }
         }
-    }
+        #[cfg(target_arch = "aarch64")]
+        {
+            macro_rules! run_sc {
+                ($m:literal, $h:literal, $p:literal) => {
+                    compress_fast_scalar::<$m, $h, $p>(
+                        win_src,
+                        win_anchor,
+                        win_ip0,
+                        win_base,
+                        window_size,
+                        step_size,
+                        mml_shift,
+                        mml_prime,
+                        h_shift,
+                        htable,
+                        rep_offset1,
+                        rep_offset2,
+                        rep_offset3,
+                        lit_out,
+                        lit_pos,
+                        sequences,
+                    )
+                };
+            }
+            if in_prefix && exact_pow2 {
+                match (mml, hlog) {
+                    (6, 13) => run_sc!(6, 13, true),
+                    (7, 14) => run_sc!(7, 14, true),
+                    (6, 16) => run_sc!(6, 16, true),
+                    (5, 15) => run_sc!(5, 15, true),
+                    _ => run_sc!(0, 0, true),
+                }
+            } else {
+                run_sc!(0, 0, false)
+            }
+        }
+        #[cfg(not(any(all(feature = "simd", target_arch = "x86_64"), target_arch = "aarch64")))]
+        {
+            let _ = (exact_pow2, mml);
+            compress_fast_scalar::<0, 0, false>(
+                win_src,
+                win_anchor,
+                win_ip0,
+                win_base,
+                window_size,
+                step_size,
+                mml_shift,
+                mml_prime,
+                h_shift,
+                htable,
+                rep_offset1,
+                rep_offset2,
+                rep_offset3,
+                lit_out,
+                lit_pos,
+                sequences,
+            )
+        }
+    };
 
-    if saved1 != 0 && rep_offset1 != 0 {
+    lit_pos = end_lit_pos;
+    if saved1 != 0 && r1 != 0 {
         saved2 = saved1;
     }
     let final_rep = [
-        (if rep_offset1 != 0 {
-            rep_offset1
-        } else {
-            saved1
-        }) as u32,
-        (if rep_offset2 != 0 {
-            rep_offset2
-        } else {
-            saved2
-        }) as u32,
-        rep_offset3 as u32,
+        (if r1 != 0 { r1 } else { saved1 }) as u32,
+        (if r2 != 0 { r2 } else { saved2 }) as u32,
+        r3 as u32,
     ];
 
-    let tail = src.len() - anchor;
+    let tail = win_src.len() - end_anchor;
     if tail > 0 {
-        lit_out[lit_pos..lit_pos + tail].copy_from_slice(&src[anchor..]);
+        lit_out[lit_pos..lit_pos + tail].copy_from_slice(&win_src[end_anchor..]);
         lit_pos += tail;
     }
     (lit_pos, final_rep)
@@ -442,19 +857,417 @@ pub fn compress_fast_dict_ext(
 // DFast strategy (levels 3-4)
 // ---------------------------------------------------------------------------
 
+/// Core software-pipelined DFast loop (`ZSTD_compressBlock_doubleFast_noDict_generic`).
+///
+/// When `MLS`/`HL`/`HS` are non-zero and `IN_PREFIX` is true, hash shifts,
+/// primes, and table masks compile to immediates, `&Cell<u32>` slot pointers
+/// avoid re-indexing on writes, and `window_size` drops out of the inner loop.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn compress_dfast_core<const MLS: u32, const HL: u32, const HS: u32, const IN_PREFIX: bool>(
+    src: &[u8],
+    mut anchor: usize,
+    mut ip: usize,
+    base: u32,
+    window_size: usize,
+    mml_shift: u32,
+    mml_prime: u64,
+    short_h_shift: u32,
+    long_h_shift: u32,
+    short_table: &mut [u32],
+    long_table: &mut [u32],
+    mut offset_1: usize,
+    mut offset_2: usize,
+    mut offset_3: usize,
+    lit_out: &mut [u8],
+    mut lit_pos: usize,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, usize, [usize; 3]) {
+    let long_table = if HL == 0 {
+        long_table
+    } else {
+        &mut long_table[..1usize << HL]
+    };
+    let short_table = if HS == 0 {
+        short_table
+    } else {
+        &mut short_table[..1usize << HS]
+    };
+    let lmask = if HL == 0 {
+        long_table.len().wrapping_sub(1)
+    } else {
+        (1usize << HL) - 1
+    };
+    let smask = if HS == 0 {
+        short_table.len().wrapping_sub(1)
+    } else {
+        (1usize << HS) - 1
+    };
+    assert!(
+        !long_table.is_empty()
+            && long_table.len() > lmask
+            && !short_table.is_empty()
+            && short_table.len() > smask
+    );
+    let ltable = Cell::from_mut(long_table).as_slice_of_cells();
+    let stable = Cell::from_mut(short_table).as_slice_of_cells();
+    let end = src.len().saturating_sub(8);
+
+    let Some(mut v0) = try_load64(src, ip) else {
+        return (anchor, lit_pos, [offset_1, offset_2, offset_3]);
+    };
+    let mut slot_l0 = &ltable[hash8_const::<HL>(v0, long_h_shift) & lmask];
+
+    'start: loop {
+        let mut step = 1usize;
+        let mut next_step = ip + DFAST_STEP_INCR;
+        let mut ip1 = ip + 1;
+        let Some(mut v1) = try_load64(src, ip1) else {
+            break 'start;
+        };
+        let mut idxl0 = slot_l0.get();
+
+        // Hit kind: 1 = rep, 2 = long, 3 = short.
+        let hit_kind: u8;
+        let hit_cand: usize;
+        let mut hit_slot_l1 = slot_l0;
+        let mut hit_idxl1: u32 = 0;
+
+        loop {
+            let cur_v = base + ip as u32;
+            let slot_s0 =
+                &stable[hash_const::<MLS, HS>(v0, mml_shift, mml_prime, short_h_shift) & smask];
+            let idxs0 = slot_s0.replace(cur_v);
+            slot_l0.set(cur_v);
+
+            // 1. Check rep[0] at `ip + 1` (bytes `[ip+1..ip+5]` live in `(v0 >> 8) as u32`).
+            let rep_pos = ip + 1 - offset_1;
+            if offset_1 > 0 && read_u32_le(src, rep_pos) == ((v0 >> 8) as u32) {
+                hit_kind = 1;
+                hit_cand = rep_pos;
+                break;
+            }
+
+            // Pipeline next position's 8-byte slot while verifying current long candidate.
+            let slot_l1 = &ltable[hash8_const::<HL>(v1, long_h_shift) & lmask];
+
+            // 2. Check 8-byte long match with guaranteed-branchless `select_unpredictable`.
+            let lhit = if IN_PREFIX {
+                let at = idxl0.wrapping_sub(base);
+                if matches_cmov::<8>(src, at, &v0.to_le_bytes()) {
+                    Some(at as usize)
+                } else {
+                    None
+                }
+            } else {
+                let max_d = ip.min(window_size) as u32;
+                let ldist = cur_v.wrapping_sub(idxl0);
+                let lvalid = ldist.wrapping_sub(1) < max_d;
+                let lc = if lvalid { ip - ldist as usize } else { 0 };
+                if read_u64_le(src, lc) == v0 && lvalid {
+                    Some(lc)
+                } else {
+                    None
+                }
+            };
+            if let Some(lcand) = lhit {
+                hit_kind = 2;
+                hit_cand = lcand;
+                hit_slot_l1 = slot_l1;
+                break;
+            }
+
+            // Pipeline next position's long-table load while verifying short candidate.
+            let idxl1 = slot_l1.get();
+
+            // 3. Check 4-byte short match with guaranteed-branchless `select_unpredictable`.
+            let shit = if IN_PREFIX {
+                let at = idxs0.wrapping_sub(base);
+                if matches_cmov::<4>(src, at, &(v0 as u32).to_le_bytes()) {
+                    Some(at as usize)
+                } else {
+                    None
+                }
+            } else {
+                let max_d = ip.min(window_size) as u32;
+                let sdist = cur_v.wrapping_sub(idxs0);
+                let svalid = sdist.wrapping_sub(1) < max_d;
+                let sc = if svalid { ip - sdist as usize } else { 0 };
+                if read_u32_le(src, sc) == (v0 as u32) && svalid {
+                    Some(sc)
+                } else {
+                    None
+                }
+            };
+            if let Some(scand) = shit {
+                hit_kind = 3;
+                hit_cand = scand;
+                hit_slot_l1 = slot_l1;
+                hit_idxl1 = idxl1;
+                break;
+            }
+
+            if ip1 >= next_step {
+                step += 1;
+                next_step += DFAST_STEP_INCR;
+            }
+            ip = ip1;
+            ip1 += step;
+            v0 = v1;
+            slot_l0 = slot_l1;
+            idxl0 = idxl1;
+            match try_load64(src, ip1) {
+                Some(next_v) => v1 = next_v,
+                None => break 'start,
+            }
+        }
+
+        let (m_pos, ml, orig_ip, is_rep) = match hit_kind {
+            1 => {
+                let m_pos = ip + 1;
+                let ml = 4 + count_match_behind(src, m_pos + 4, hit_cand + 4);
+                copy_lits_wild(src, anchor, m_pos, lit_out, &mut lit_pos);
+                sequences.push(SequenceOut {
+                    off_base: 1,
+                    lit_len: (m_pos - anchor) as u32,
+                    match_len: ml as u32,
+                });
+                (m_pos, ml, ip, true)
+            }
+            2 => {
+                let mut m_pos = ip;
+                let mut r_pos = hit_cand;
+                let mut ml = 8 + count_match_behind(src, m_pos + 8, r_pos + 8);
+                while m_pos > anchor && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
+                    m_pos -= 1;
+                    r_pos -= 1;
+                    ml += 1;
+                }
+                let real_offset = m_pos - r_pos;
+                offset_3 = offset_2;
+                offset_2 = offset_1;
+                offset_1 = real_offset;
+                if step < 4 {
+                    hit_slot_l1.set(base + ip1 as u32);
+                }
+                copy_lits_wild(src, anchor, m_pos, lit_out, &mut lit_pos);
+                sequences.push(SequenceOut {
+                    off_base: (real_offset as u32) + 3,
+                    lit_len: (m_pos - anchor) as u32,
+                    match_len: ml as u32,
+                });
+                (m_pos, ml, ip, false)
+            }
+            _ => {
+                let orig_ip = ip;
+                let mut m_pos = orig_ip;
+                let mut r_pos = hit_cand;
+                let mut ml = 4 + count_match_behind(src, orig_ip + 4, r_pos + 4);
+
+                // Compare pipelined 8-byte long match at `ip1` and take it only if strictly longer.
+                let l1_cand = if IN_PREFIX {
+                    let at1 = hit_idxl1.wrapping_sub(base);
+                    if matches_cmov::<8>(src, at1, &v1.to_le_bytes()) {
+                        Some(at1 as usize)
+                    } else {
+                        None
+                    }
+                } else {
+                    let low1 = ip1.saturating_sub(window_size);
+                    let lc1 = hit_idxl1.wrapping_sub(base) as usize;
+                    if lc1 >= low1 && lc1 < ip1 && read_u64_le(src, lc1) == v1 {
+                        Some(lc1)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(lcand1) = l1_cand {
+                    let l1_ml = 8 + count_match_behind(src, ip1 + 8, lcand1 + 8);
+                    if l1_ml > ml {
+                        m_pos = ip1;
+                        r_pos = lcand1;
+                        ml = l1_ml;
+                    }
+                }
+
+                while m_pos > anchor && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
+                    m_pos -= 1;
+                    r_pos -= 1;
+                    ml += 1;
+                }
+                let real_offset = m_pos - r_pos;
+                offset_3 = offset_2;
+                offset_2 = offset_1;
+                offset_1 = real_offset;
+                if step < 4 {
+                    hit_slot_l1.set(base + ip1 as u32);
+                }
+                copy_lits_wild(src, anchor, m_pos, lit_out, &mut lit_pos);
+                sequences.push(SequenceOut {
+                    off_base: (real_offset as u32) + 3,
+                    lit_len: (m_pos - anchor) as u32,
+                    match_len: ml as u32,
+                });
+                (m_pos, ml, orig_ip, false)
+            }
+        };
+
+        let _ = is_rep;
+        let match_end = m_pos + ml;
+        ip = match_end;
+        anchor = match_end;
+
+        if ip < end {
+            // Complementary post-match insertions (matching C zstd_double_fast.c:300-305).
+            if orig_ip + 2 < end {
+                let p1 = orig_ip + 2;
+                let w1 = read_u64_le(src, p1);
+                let vp1 = base + p1 as u32;
+                ltable[hash8_const::<HL>(w1, long_h_shift) & lmask].set(vp1);
+                stable[hash_const::<MLS, HS>(w1, mml_shift, mml_prime, short_h_shift) & smask]
+                    .set(vp1);
+            }
+            if match_end >= 2 {
+                let p2 = match_end - 2;
+                let w2 = read_u64_le(src, p2);
+                ltable[hash8_const::<HL>(w2, long_h_shift) & lmask].set(base + p2 as u32);
+            }
+            if match_end >= 1 {
+                let p3 = match_end - 1;
+                let w3 = read_u64_le(src, p3);
+                stable[hash_const::<MLS, HS>(w3, mml_shift, mml_prime, short_h_shift) & smask]
+                    .set(base + p3 as u32);
+            }
+
+            // Immediate repcode loop (`rep[1]` when `lit_len == 0`).
+            if offset_2 > 0 {
+                while let Some(vp) = try_load64(src, ip) {
+                    let rp = ip - offset_2;
+                    if (vp as u32) != read_u32_le(src, rp) {
+                        break;
+                    }
+                    let rml = 4 + count_match_behind(src, ip + 4, rp + 4);
+                    let vpos = base + ip as u32;
+                    ltable[hash8_const::<HL>(vp, long_h_shift) & lmask].set(vpos);
+                    stable[hash_const::<MLS, HS>(vp, mml_shift, mml_prime, short_h_shift) & smask]
+                        .set(vpos);
+                    core::mem::swap(&mut offset_1, &mut offset_2);
+                    sequences.push(SequenceOut {
+                        off_base: 1,
+                        lit_len: 0,
+                        match_len: rml as u32,
+                    });
+                    ip += rml;
+                    anchor = ip;
+                }
+            }
+        }
+
+        match try_load64(src, ip) {
+            Some(w) => {
+                v0 = w;
+                slot_l0 = &ltable[hash8_const::<HL>(w, long_h_shift) & lmask];
+            }
+            None => break 'start,
+        }
+    }
+
+    (anchor, lit_pos, [offset_1, offset_2, offset_3])
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[archmage::arcane]
+#[allow(clippy::too_many_arguments)]
+fn compress_dfast_v3<const MLS: u32, const HL: u32, const HS: u32, const IN_PREFIX: bool>(
+    _token: archmage::X64V3Token,
+    src: &[u8],
+    anchor: usize,
+    ip: usize,
+    base: u32,
+    window_size: usize,
+    mml_shift: u32,
+    mml_prime: u64,
+    short_h_shift: u32,
+    long_h_shift: u32,
+    short_table: &mut [u32],
+    long_table: &mut [u32],
+    offset_1: usize,
+    offset_2: usize,
+    offset_3: usize,
+    lit_out: &mut [u8],
+    lit_pos: usize,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, usize, [usize; 3]) {
+    compress_dfast_core::<MLS, HL, HS, IN_PREFIX>(
+        src,
+        anchor,
+        ip,
+        base,
+        window_size,
+        mml_shift,
+        mml_prime,
+        short_h_shift,
+        long_h_shift,
+        short_table,
+        long_table,
+        offset_1,
+        offset_2,
+        offset_3,
+        lit_out,
+        lit_pos,
+        sequences,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn compress_dfast_scalar<const MLS: u32, const HL: u32, const HS: u32, const IN_PREFIX: bool>(
+    src: &[u8],
+    anchor: usize,
+    ip: usize,
+    base: u32,
+    window_size: usize,
+    mml_shift: u32,
+    mml_prime: u64,
+    short_h_shift: u32,
+    long_h_shift: u32,
+    short_table: &mut [u32],
+    long_table: &mut [u32],
+    offset_1: usize,
+    offset_2: usize,
+    offset_3: usize,
+    lit_out: &mut [u8],
+    lit_pos: usize,
+    sequences: &mut Vec<SequenceOut>,
+) -> (usize, usize, [usize; 3]) {
+    compress_dfast_core::<MLS, HL, HS, IN_PREFIX>(
+        src,
+        anchor,
+        ip,
+        base,
+        window_size,
+        mml_shift,
+        mml_prime,
+        short_h_shift,
+        long_h_shift,
+        short_table,
+        long_table,
+        offset_1,
+        offset_2,
+        offset_3,
+        lit_out,
+        lit_pos,
+        sequences,
+    )
+}
+
 /// DFast strategy writing directly into persistent caller buffers with epoch base
 /// `buf_base` (`>= 1`), returning `(lit_len, final_rep)`.
 ///
-/// Mirrors C libzstd's `ZSTD_compressBlock_doubleFast_noDict_generic`:
-/// software-pipelines the 8-byte `long_table` lookup one step ahead (`hl1`/`idxl1`),
-/// checks full 8-byte equality on long matches, compares match lengths on `+1`
-/// long lookahead after short matches, uses branchless `cmov` index selection,
-/// and hoists repcode range validity once per block.
-#[cfg_attr(
-    all(feature = "simd", target_arch = "x86_64"),
-    archmage::autoversion(v3)
-)]
-#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline(never))]
+/// Mirrors C libzstd's `ZSTD_compressBlock_doubleFast_noDict_generic`,
+/// dispatching hot `(min_match, long_log, short_log)` tuples to dedicated
+/// out-of-line const-specialized kernels on native x86_64/aarch64.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compress_dfast_dict_ext_into(
     src: &[u8],
@@ -471,8 +1284,10 @@ pub(crate) fn compress_dfast_dict_ext_into(
 
     assert!(!short_table.is_empty() && !long_table.is_empty());
     let (mml_shift, mml_prime) = fast_hash_params(params.min_match);
-    let short_h_shift = 64 - short_table.len().ilog2();
+    let short_hash_log = short_table.len().ilog2();
     let long_hash_log = long_table.len().ilog2();
+    let short_h_shift = 64 - short_hash_log;
+    let long_h_shift = 64 - long_hash_log;
     let short_mask = short_table.len() - 1;
     let long_mask = long_table.len() - 1;
     let window_size = params.window_size();
@@ -500,7 +1315,7 @@ pub(crate) fn compress_dfast_dict_ext_into(
 
     let mut offset_1 = initial_rep[0] as usize;
     let mut offset_2 = initial_rep[1] as usize;
-    let mut offset_3 = initial_rep[2] as usize;
+    let offset_3 = initial_rep[2] as usize;
 
     // Immediate rep[1] check on block entry (when dict/history exists at `ip == anchor`).
     while ip == anchor && ip < end {
@@ -543,233 +1358,157 @@ pub(crate) fn compress_dfast_dict_ext_into(
         offset_1 = 0;
     }
 
-    'start: while ip < end {
-        let mut step = 1usize;
-        let mut next_step = ip + DFAST_STEP_INCR;
-        let mut ip1 = ip + step;
-        if ip1 >= end {
-            break 'start;
-        }
+    let low_pos = src.len().saturating_sub(window_size);
+    let in_prefix = low_pos <= anchor && offset_1.max(offset_2) <= ip - low_pos;
+    let (win_src, win_anchor, win_ip, win_base) = if in_prefix {
+        (
+            &src[low_pos..],
+            anchor - low_pos,
+            ip - low_pos,
+            buf_base + low_pos as u32,
+        )
+    } else {
+        (src, anchor, ip, buf_base)
+    };
+    let exact_pow2 = long_table.len() == (1usize << long_hash_log)
+        && short_table.len() == (1usize << short_hash_log);
+    let mml = params.min_match;
 
-        let mut v0 = read_u64_le(src, ip);
-        let mut hl0 = hash8_val(v0, long_hash_log) & long_mask;
-        let mut idxl0 = long_table[hl0];
-
-        // Hit kind: 0 = end, 1 = rep, 2 = long, 3 = short.
-        let mut hit_kind: u8 = 0;
-        let mut hit_cand: usize = 0;
-        let mut hit_v1: u64 = 0;
-        let mut hit_hl1: usize = 0;
-        let mut hit_idxl1: u32 = 0;
-
-        loop {
-            let hs0 = fast_hash_val(v0, mml_shift, mml_prime, short_h_shift) & short_mask;
-            let idxs0 = short_table[hs0];
-            let cur_v = buf_base + ip as u32;
-
-            long_table[hl0] = cur_v;
-            short_table[hs0] = cur_v;
-
-            // 1. Check rep[0] at `ip + 1` (bytes `[ip+1..ip+5]` live in `(v0 >> 8) as u32`).
-            let rep_pos = ip + 1 - offset_1;
-            if offset_1 > 0 && read_u32_le(src, rep_pos) == ((v0 >> 8) as u32) {
-                hit_kind = 1;
-                hit_cand = rep_pos;
-                break;
-            }
-
-            // Pipeline next position's 8-byte hash while verifying current long candidate.
-            let v1 = read_u64_le(src, ip1);
-            let hl1 = hash8_val(v1, long_hash_log) & long_mask;
-
-            // 2. Check 8-byte long match with branchless `cmov` index selection.
-            let max_d = ip.min(window_size) as u32;
-            let ldist = cur_v.wrapping_sub(idxl0);
-            let lvalid = ldist.wrapping_sub(1) < max_d;
-            let lcand = if lvalid { ip - ldist as usize } else { 0 };
-            if read_u64_le(src, lcand) == v0 && lvalid {
-                hit_kind = 2;
-                hit_cand = lcand;
-                hit_hl1 = hl1;
-                break;
-            }
-
-            // Pipeline next position's long-table load while verifying short candidate.
-            let idxl1 = long_table[hl1];
-
-            // 3. Check 4-byte short match with branchless `cmov`.
-            let sdist = cur_v.wrapping_sub(idxs0);
-            let svalid = sdist.wrapping_sub(1) < max_d;
-            let scand = if svalid { ip - sdist as usize } else { 0 };
-            if read_u32_le(src, scand) == (v0 as u32) && svalid {
-                hit_kind = 3;
-                hit_cand = scand;
-                hit_v1 = v1;
-                hit_hl1 = hl1;
-                hit_idxl1 = idxl1;
-                break;
-            }
-
-            if ip1 >= next_step {
-                step += 1;
-                next_step += DFAST_STEP_INCR;
-            }
-            ip = ip1;
-            ip1 += step;
-            if ip1 >= end {
-                break;
-            }
-            v0 = v1;
-            hl0 = hl1;
-            idxl0 = idxl1;
-        }
-
-        if hit_kind == 0 {
-            break 'start;
-        }
-
-        let (m_pos, ml, orig_ip, is_rep) = match hit_kind {
-            1 => {
-                let m_pos = ip + 1;
-                let ml = 4 + count_match_u64_inline(&src[m_pos + 4..], &src[hit_cand + 4..]);
-                copy_lits_wild(src, anchor, m_pos, lit_out, &mut lit_pos);
-                sequences.push(SequenceOut {
-                    off_base: 1,
-                    lit_len: (m_pos - anchor) as u32,
-                    match_len: ml as u32,
-                });
-                (m_pos, ml, ip, true)
-            }
-            2 => {
-                let mut m_pos = ip;
-                let mut r_pos = hit_cand;
-                let mut ml = 8 + count_match_u64_inline(&src[m_pos + 8..], &src[r_pos + 8..]);
-                while m_pos > anchor && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
-                    m_pos -= 1;
-                    r_pos -= 1;
-                    ml += 1;
+    let (end_anchor, end_lit_pos, [r1, r2, r3]) = {
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        {
+            use archmage::SimdToken;
+            if let Some(tok) = archmage::X64V3Token::summon() {
+                macro_rules! run_v3 {
+                    ($m:literal, $hl:literal, $hs:literal, $p:literal) => {
+                        compress_dfast_v3::<$m, $hl, $hs, $p>(
+                            tok,
+                            win_src,
+                            win_anchor,
+                            win_ip,
+                            win_base,
+                            window_size,
+                            mml_shift,
+                            mml_prime,
+                            short_h_shift,
+                            long_h_shift,
+                            short_table,
+                            long_table,
+                            offset_1,
+                            offset_2,
+                            offset_3,
+                            lit_out,
+                            lit_pos,
+                            sequences,
+                        )
+                    };
                 }
-                let real_offset = m_pos - r_pos;
-                offset_3 = offset_2;
-                offset_2 = offset_1;
-                offset_1 = real_offset;
-                if step < 4 {
-                    long_table[hit_hl1] = buf_base + ip1 as u32;
-                }
-                copy_lits_wild(src, anchor, m_pos, lit_out, &mut lit_pos);
-                sequences.push(SequenceOut {
-                    off_base: (real_offset as u32) + 3,
-                    lit_len: (m_pos - anchor) as u32,
-                    match_len: ml as u32,
-                });
-                (m_pos, ml, ip, false)
-            }
-            _ => {
-                let orig_ip = ip;
-                let mut m_pos = orig_ip;
-                let mut r_pos = hit_cand;
-                let mut ml = 4 + count_match_u64_inline(&src[orig_ip + 4..], &src[r_pos + 4..]);
-
-                // Compare pipelined 8-byte long match at `ip1` and take it only if strictly longer.
-                let low1 = ip1.saturating_sub(window_size);
-                let lcand1 = hit_idxl1.wrapping_sub(buf_base) as usize;
-                if lcand1 >= low1 && lcand1 < ip1 && read_u64_le(src, lcand1) == hit_v1 {
-                    let l1_ml = 8 + count_match_u64_inline(&src[ip1 + 8..], &src[lcand1 + 8..]);
-                    if l1_ml > ml {
-                        m_pos = ip1;
-                        r_pos = lcand1;
-                        ml = l1_ml;
+                if in_prefix && exact_pow2 {
+                    match (mml, long_hash_log, short_hash_log) {
+                        (5, 17, 16) => run_v3!(5, 17, 16, true),
+                        (5, 18, 18) => run_v3!(5, 18, 18, true),
+                        (4, 15, 14) => run_v3!(4, 15, 14, true),
+                        _ => run_v3!(0, 0, 0, true),
                     }
+                } else {
+                    run_v3!(0, 0, 0, false)
                 }
-
-                while m_pos > anchor && r_pos > 0 && src[m_pos - 1] == src[r_pos - 1] {
-                    m_pos -= 1;
-                    r_pos -= 1;
-                    ml += 1;
-                }
-                let real_offset = m_pos - r_pos;
-                offset_3 = offset_2;
-                offset_2 = offset_1;
-                offset_1 = real_offset;
-                if step < 4 {
-                    long_table[hit_hl1] = buf_base + ip1 as u32;
-                }
-                copy_lits_wild(src, anchor, m_pos, lit_out, &mut lit_pos);
-                sequences.push(SequenceOut {
-                    off_base: (real_offset as u32) + 3,
-                    lit_len: (m_pos - anchor) as u32,
-                    match_len: ml as u32,
-                });
-                (m_pos, ml, orig_ip, false)
-            }
-        };
-
-        let _ = is_rep;
-        let match_end = m_pos + ml;
-        ip = match_end;
-        anchor = match_end;
-
-        if ip < end {
-            // Complementary post-match insertions (matching C zstd_double_fast.c:300-305).
-            if orig_ip + 2 < end {
-                let p1 = orig_ip + 2;
-                let v1 = read_u64_le(src, p1);
-                let vp1 = buf_base + p1 as u32;
-                long_table[hash8_val(v1, long_hash_log) & long_mask] = vp1;
-                short_table[fast_hash_val(v1, mml_shift, mml_prime, short_h_shift) & short_mask] =
-                    vp1;
-            }
-            if match_end >= 2 && match_end - 2 < end {
-                let p2 = match_end - 2;
-                let v2 = read_u64_le(src, p2);
-                long_table[hash8_val(v2, long_hash_log) & long_mask] = buf_base + p2 as u32;
-            }
-            if match_end >= 1 && match_end - 1 < end {
-                let p3 = match_end - 1;
-                let v3 = read_u64_le(src, p3);
-                short_table[fast_hash_val(v3, mml_shift, mml_prime, short_h_shift) & short_mask] =
-                    buf_base + p3 as u32;
-            }
-
-            // Immediate repcode loop (`rep[1]` when `lit_len == 0`).
-            if offset_2 > 0 {
-                while ip < end {
-                    let rp = ip - offset_2;
-                    let vp = read_u64_le(src, ip);
-                    if (vp as u32) != read_u32_le(src, rp) {
-                        break;
-                    }
-                    let rml = 4 + count_match_u64_inline(&src[ip + 4..], &src[rp + 4..]);
-                    let vpos = buf_base + ip as u32;
-                    long_table[hash8_val(vp, long_hash_log) & long_mask] = vpos;
-                    short_table
-                        [fast_hash_val(vp, mml_shift, mml_prime, short_h_shift) & short_mask] =
-                        vpos;
-                    core::mem::swap(&mut offset_1, &mut offset_2);
-                    sequences.push(SequenceOut {
-                        off_base: 1,
-                        lit_len: 0,
-                        match_len: rml as u32,
-                    });
-                    ip += rml;
-                    anchor = ip;
-                }
+            } else {
+                compress_dfast_scalar::<0, 0, 0, false>(
+                    win_src,
+                    win_anchor,
+                    win_ip,
+                    win_base,
+                    window_size,
+                    mml_shift,
+                    mml_prime,
+                    short_h_shift,
+                    long_h_shift,
+                    short_table,
+                    long_table,
+                    offset_1,
+                    offset_2,
+                    offset_3,
+                    lit_out,
+                    lit_pos,
+                    sequences,
+                )
             }
         }
-    }
+        #[cfg(target_arch = "aarch64")]
+        {
+            macro_rules! run_sc {
+                ($m:literal, $hl:literal, $hs:literal, $p:literal) => {
+                    compress_dfast_scalar::<$m, $hl, $hs, $p>(
+                        win_src,
+                        win_anchor,
+                        win_ip,
+                        win_base,
+                        window_size,
+                        mml_shift,
+                        mml_prime,
+                        short_h_shift,
+                        long_h_shift,
+                        short_table,
+                        long_table,
+                        offset_1,
+                        offset_2,
+                        offset_3,
+                        lit_out,
+                        lit_pos,
+                        sequences,
+                    )
+                };
+            }
+            if in_prefix && exact_pow2 {
+                match (mml, long_hash_log, short_hash_log) {
+                    (5, 17, 16) => run_sc!(5, 17, 16, true),
+                    (5, 18, 18) => run_sc!(5, 18, 18, true),
+                    (4, 15, 14) => run_sc!(4, 15, 14, true),
+                    _ => run_sc!(0, 0, 0, true),
+                }
+            } else {
+                run_sc!(0, 0, 0, false)
+            }
+        }
+        #[cfg(not(any(all(feature = "simd", target_arch = "x86_64"), target_arch = "aarch64")))]
+        {
+            let _ = (exact_pow2, mml);
+            compress_dfast_scalar::<0, 0, 0, false>(
+                win_src,
+                win_anchor,
+                win_ip,
+                win_base,
+                window_size,
+                mml_shift,
+                mml_prime,
+                short_h_shift,
+                long_h_shift,
+                short_table,
+                long_table,
+                offset_1,
+                offset_2,
+                offset_3,
+                lit_out,
+                lit_pos,
+                sequences,
+            )
+        }
+    };
 
-    if saved1 != 0 && offset_1 != 0 {
+    lit_pos = end_lit_pos;
+    if saved1 != 0 && r1 != 0 {
         saved2 = saved1;
     }
     let final_rep = [
-        (if offset_1 != 0 { offset_1 } else { saved1 }) as u32,
-        (if offset_2 != 0 { offset_2 } else { saved2 }) as u32,
-        offset_3 as u32,
+        (if r1 != 0 { r1 } else { saved1 }) as u32,
+        (if r2 != 0 { r2 } else { saved2 }) as u32,
+        r3 as u32,
     ];
 
-    let tail = src.len() - anchor;
+    let tail = win_src.len() - end_anchor;
     if tail > 0 {
-        lit_out[lit_pos..lit_pos + tail].copy_from_slice(&src[anchor..]);
+        lit_out[lit_pos..lit_pos + tail].copy_from_slice(&win_src[end_anchor..]);
         lit_pos += tail;
     }
     (lit_pos, final_rep)
@@ -1411,4 +2150,89 @@ pub(crate) fn compress_dfast_attached_dict_into(
         lit_pos += tail;
     }
     (lit_pos, rep.rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoding::compress_params::{Strategy, encoder_params_for_level};
+
+    /// Build structured text/binary data with both short and long matches (>16 B),
+    /// literal runs, and repcode chains.
+    fn make_payload(len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let phrases: [&[u8]; 4] = [
+            b"pub(crate) fn compress_fast_kernel(src: &[u8], htable: &mut [u32]) -> usize {\n",
+            b"    let mask = (1usize << HLOG) - 1; assert!(!htable.is_empty());\n",
+            b"    // repeated long pattern spanning more than thirty-two bytes for count_match_long\n",
+            b"    sequences.push(SequenceOut { off_base, lit_len, match_len });\n",
+        ];
+        let mut i = 0usize;
+        while out.len() < len {
+            let p = phrases[i % phrases.len()];
+            let take = p.len().min(len - out.len());
+            out.extend_from_slice(&p[..take]);
+            if out.len() + 8 <= len && i.is_multiple_of(3) {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            i += 1;
+        }
+        out.truncate(len);
+        out
+    }
+
+    #[test]
+    fn specialized_fast_and_dfast_tuples_roundtrip() {
+        // >256 KiB exercises DEFAULT_TABLE specialized tuples:
+        // Fast (6,13) L-5, (7,14) L1, (6,16) L2; DFast (5,17,16) L3, (5,18,18) L4;
+        // plus RowHash L5/L7/L10/L11.
+        let large = make_payload(280 * 1024);
+        for level in [-5, 1, 2, 3, 4, 5, 7, 10, 11] {
+            let compressed = crate::compress(&large, crate::CompressionLevel::Level(level));
+            let decoded = crate::decompress(&compressed, large.len()).unwrap();
+            assert_eq!(decoded, large, "roundtrip mismatch on 280 KiB at L{level}");
+        }
+
+        // <=16 KiB exercises TABLE_16KB specialized tuples: Fast (5,15) L1, DFast (4,15,14) L3.
+        let small = make_payload(4096);
+        for level in [-5, 1, 2, 3] {
+            let compressed = crate::compress(&small, crate::CompressionLevel::Level(level));
+            let decoded = crate::decompress(&compressed, small.len()).unwrap();
+            assert_eq!(decoded, small, "roundtrip mismatch on 4 KiB at L{level}");
+        }
+    }
+
+    #[test]
+    fn fast_and_dfast_fallback_when_window_smaller_than_block() {
+        // Forces `in_prefix == false` (`low_pos > anchor`) in both Fast and DFast.
+        let data = make_payload(8192);
+        let mut fast_params = encoder_params_for_level(1, Some(4096));
+        fast_params.window_log = 10; // 1 KiB window < 8 KiB input
+        fast_params.strategy = Strategy::Fast;
+        let mut ht = vec![0u32; 1usize << fast_params.hash_log];
+        let blk = compress_fast_ext(&data, &fast_params, &mut ht, &[1, 4, 8]);
+        assert!(!blk.sequences.is_empty());
+        for seq in &blk.sequences {
+            if seq.off_base >= 4 {
+                assert!((seq.off_base - 3) as usize <= fast_params.window_size());
+            }
+        }
+
+        let mut dfast_params = encoder_params_for_level(3, Some(4096));
+        dfast_params.window_log = 10;
+        dfast_params.strategy = Strategy::DFast;
+        let mut st = vec![0u32; 1usize << dfast_params.chain_log];
+        let mut lt = vec![0u32; 1usize << dfast_params.hash_log];
+        let blk2 = compress_dfast_ext(&data, &dfast_params, &mut st, &mut lt, &[1, 4, 8]);
+        assert!(!blk2.sequences.is_empty());
+        for seq in &blk2.sequences {
+            if seq.off_base >= 4 {
+                assert!((seq.off_base - 3) as usize <= dfast_params.window_size());
+            }
+        }
+    }
 }

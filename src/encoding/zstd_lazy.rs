@@ -1336,7 +1336,14 @@ pub(crate) fn compress_row_dict_ext_into(
     literals: &mut Vec<u8>,
     sequences: &mut Vec<SequenceOut>,
 ) -> (usize, [u32; 3]) {
-    #[cfg(feature = "simd")]
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "wasm32"
+        )
+    ))]
     {
         use archmage::SimdToken as _;
         #[cfg(target_arch = "x86_64")]
@@ -2038,7 +2045,14 @@ pub(crate) fn compress_row_attached_dict_into(
     literals: &mut Vec<u8>,
     sequences: &mut Vec<SequenceOut>,
 ) {
-    #[cfg(feature = "simd")]
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "wasm32"
+        )
+    ))]
     {
         use archmage::SimdToken as _;
         #[cfg(target_arch = "x86_64")]
