@@ -22,14 +22,14 @@ Originally forked from Moritz Borcherding's well-maintained [`ruzstd`](https://c
 
 ## Status
 
-- **Production-tested codec core, pre-1.0 evolving API:** Bidirectionally verified against reference C `libzstd` across compression levels `-131_072..=22`, dictionaries, LDM, multi-frame streams, and the RFC 8878 decode corpus, backed by 6 continuous `cargo-fuzz` targets.
+- **Production-tested codec core, pre-1.0 evolving API:** Bidirectionally verified against reference C `libzstd` across compression levels `-131_072..=22`, dictionaries, LDM, multi-frame streams, and the RFC 8878 decode corpus, backed by 7 continuous `cargo-fuzz` targets.
 - **Not yet supported:** Built-in multi-threaded single-frame compression (both `Compressor` and `Decompressor` are `Send + Sync` so callers can parallelize across independent payloads).
 
 ## Quick start
 
 ```toml
 [dependencies]
-zenzstd = "0.2.0"
+zenzstd = "0.2.1"
 ```
 
 For isolated in-memory calls, use the crate-root [`compress`](https://docs.rs/zenzstd/latest/zenzstd/fn.compress.html) and [`decompress`](https://docs.rs/zenzstd/latest/zenzstd/fn.decompress.html) helpers (works in both `std` and `no_std + alloc`):
@@ -137,7 +137,7 @@ For `no_std + alloc`, disable default features (optionally re-enabling `simd`):
 
 ```toml
 [dependencies]
-zenzstd = { version = "0.2.0", default-features = false, features = ["simd"] }
+zenzstd = { version = "0.2.1", default-features = false, features = ["simd"] }
 ```
 
 ## Safety & Supply Chain
@@ -155,11 +155,12 @@ The entire `zenzstd` crate is unconditionally `#![forbid(unsafe_code)]` — zero
 
 ## Fuzzing
 
-Six `cargo-fuzz` targets cover decode, round-trip (levels 0-22), streaming, dictionary, FSE, and Huffman paths:
+Seven `cargo-fuzz` targets cover decode, round-trip (levels `-131_072..=22`), multi-block structured round-trip, streaming (including mid-stream flush), dictionary, FSE, and Huffman paths, cross-checked against reference C `libzstd`:
 
 ```bash
 cargo +nightly fuzz run fuzz_decode
 cargo +nightly fuzz run fuzz_roundtrip
+cargo +nightly fuzz run fuzz_multiblock_roundtrip
 cargo +nightly fuzz run fuzz_streaming_roundtrip
 ```
 
