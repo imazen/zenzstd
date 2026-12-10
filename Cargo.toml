@@ -103,6 +103,10 @@ required-features = ["ruzstd-compat"]
 name = "window_declaration"
 required-features = ["ruzstd-compat"]
 
+[[test]]
+name = "encoder_integrity"
+required-features = ["std"]
+
 [[example]]
 name = "bench_decode"
 required-features = ["ruzstd-compat"]

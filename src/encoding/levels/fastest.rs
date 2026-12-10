@@ -1,7 +1,8 @@
 use crate::{
     common::MAX_BLOCK_SIZE,
     encoding::{
-        Matcher, block_header::BlockHeader, blocks::compress_block, frame_compressor::CompressState,
+        Matcher, block_header::BlockHeader, blocks::compress_block_checked,
+        frame_compressor::CompressState,
     },
 };
 use alloc::vec::Vec;
@@ -25,7 +26,8 @@ pub fn compress_fastest<M: Matcher>(
 ) {
     let block_size = uncompressed_data.len() as u32;
     // First check to see if run length encoding can be used for the entire block
-    if uncompressed_data.iter().all(|x| uncompressed_data[0].eq(x)) {
+    if !uncompressed_data.is_empty() && uncompressed_data.iter().all(|x| uncompressed_data[0].eq(x))
+    {
         let rle_byte = uncompressed_data[0];
         state.matcher.commit_space(uncompressed_data);
         state.matcher.skip_matching();
@@ -38,30 +40,29 @@ pub fn compress_fastest<M: Matcher>(
         header.serialize(output);
         output.push(rle_byte);
     } else {
-        // Compress as a standard compressed block
-        let mut compressed = Vec::new();
+        // Compress directly into `output`, patching the 3-byte block header on
+        // success or truncating to Raw if compression didn't save space (which
+        // also leaves Huffman/FSE repeat tables uncommitted so encoder and
+        // decoder stay in sync across Raw fallbacks).
+        let raw_limit = uncompressed_data.len().min(MAX_BLOCK_SIZE as usize);
         state.matcher.commit_space(uncompressed_data);
-        compress_block(state, &mut compressed);
-        // If the compressed data is larger than the maximum
-        // allowable block size, instead store uncompressed
-        if compressed.len() >= MAX_BLOCK_SIZE as usize {
+        let hdr_pos = output.len();
+        output.extend_from_slice(&[0u8; 3]);
+        let payload_start = output.len();
+        let committed = compress_block_checked(state, output, raw_limit);
+        let comp_len = output.len() - payload_start;
+        if !committed || comp_len >= raw_limit {
+            output.truncate(hdr_pos);
             let header = BlockHeader {
                 last_block,
                 block_type: crate::blocks::block::BlockType::Raw,
                 block_size,
             };
-            // Write the header, then the block
             header.serialize(output);
             output.extend_from_slice(state.matcher.get_last_space());
         } else {
-            let header = BlockHeader {
-                last_block,
-                block_type: crate::blocks::block::BlockType::Compressed,
-                block_size: compressed.len() as u32,
-            };
-            // Write the header, then the block
-            header.serialize(output);
-            output.extend(compressed);
+            let block_header = ((comp_len as u32) << 3) | (2u32 << 1) | u32::from(last_block);
+            output[hdr_pos..hdr_pos + 3].copy_from_slice(&block_header.to_le_bytes()[..3]);
         }
     }
 }

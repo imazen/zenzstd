@@ -246,7 +246,7 @@ impl<W: io::Write> StreamingEncoder<W> {
                         sub_last_block,
                         sub_data,
                         level_num,
-                        None,
+                        &params,
                         &mut output,
                         dict_content,
                         dict_rep,

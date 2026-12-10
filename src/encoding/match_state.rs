@@ -861,6 +861,8 @@ impl MatchState {
             .max(buf_base.saturating_add(full_prefix.len() as u32));
         self.tables_populated = true;
         if let Some(final_rep) = rep_from_core {
+            #[cfg(debug_assertions)]
+            debug_verify_rep(&rep, sequences, &final_rep);
             self.rep_offsets = final_rep;
         } else {
             self.update_rep_offsets(sequences);
@@ -1005,6 +1007,8 @@ impl MatchState {
             self.tables_populated = true;
         }
         if let Some(final_rep) = rep_from_core {
+            #[cfg(debug_assertions)]
+            debug_verify_rep(&rep, sequences, &final_rep);
             self.rep_offsets = final_rep;
         } else {
             self.update_rep_offsets(sequences);
@@ -1433,6 +1437,8 @@ impl MatchState {
             .max(buf_base.saturating_add(input.len() as u32));
         self.tables_populated = true;
         if let Some(final_rep) = rep_from_core {
+            #[cfg(debug_assertions)]
+            debug_verify_rep(initial_rep, sequences, &final_rep);
             self.rep_offsets = final_rep;
         } else {
             self.rep_offsets = *initial_rep;
@@ -1440,6 +1446,19 @@ impl MatchState {
         }
         lit_len
     }
+}
+
+#[cfg(debug_assertions)]
+fn debug_verify_rep(initial_rep: &[u32; 3], sequences: &[SequenceOut], reported: &[u32; 3]) {
+    let mut replay = RepCodes { rep: *initial_rep };
+    for s in sequences {
+        replay.update(s.off_base, s.lit_len);
+    }
+    debug_assert_eq!(
+        *reported, replay.rep,
+        "match finder returned rep_offsets {reported:?} but exact sequence replay gives {:?}",
+        replay.rep
+    );
 }
 
 /// Pre-hashed read-only dictionary match tables cached per `(dict_uid, params)`

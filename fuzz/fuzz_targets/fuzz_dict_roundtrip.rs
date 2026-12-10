@@ -2,83 +2,87 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use zenzstd::decoding::dictionary::Dictionary;
-use zenzstd::decoding::scratch::{FSEScratch, HuffmanScratch};
-use zenzstd::decoding::FrameDecoder;
-use zenzstd::encoding::{compress_to_vec_with_dict, CompressionLevel, EncoderDictionary};
+use zenzstd::dict::{DecoderDictionary, EncoderDictionary};
+use zenzstd::{CompressionLevel, Compressor, Decompressor, Unstoppable};
 
 #[derive(Debug, Arbitrary)]
 struct DictInput {
-    /// Dictionary content (will be used as raw dictionary)
+    /// Dictionary content (used as raw dictionary).
     dict_content: Vec<u8>,
-    /// Dictionary ID (will be clamped to 1.. to avoid zero)
+    /// Dictionary ID (clamped to >= 1 to avoid zero).
     dict_id: u32,
-    /// Compression level 0-22
+    /// Compression level index across negative fast levels, presets, and 1..=22.
     level: u8,
-    /// The data to compress
+    /// Bit 0: checksum, bits 1..=3: optional window_log (`0` = default, else `10..=16`).
+    flags: u8,
+    /// The data to compress.
     data: Vec<u8>,
 }
 
-impl DictInput {
-    fn compression_level(&self) -> CompressionLevel {
-        match self.level % 23 {
-            0 => CompressionLevel::Uncompressed,
-            1 => CompressionLevel::Fastest,
-            3 => CompressionLevel::Default,
-            7 => CompressionLevel::Better,
-            11 => CompressionLevel::Best,
-            n => CompressionLevel::Level(n as i32),
-        }
+fn level_from_byte(b: u8) -> CompressionLevel {
+    match b % 38 {
+        0 => CompressionLevel::Uncompressed,
+        1 => CompressionLevel::Fastest,
+        2 => CompressionLevel::Default,
+        3 => CompressionLevel::Better,
+        4 => CompressionLevel::Best,
+        5 => CompressionLevel::Level(-131_072),
+        6 => CompressionLevel::Level(-1000),
+        7 => CompressionLevel::Level(-100),
+        8 => CompressionLevel::Level(-20),
+        9 => CompressionLevel::Level(-10),
+        10 => CompressionLevel::Level(-7),
+        11 => CompressionLevel::Level(-5),
+        12 => CompressionLevel::Level(-4),
+        13 => CompressionLevel::Level(-3),
+        14 => CompressionLevel::Level(-2),
+        15 => CompressionLevel::Level(-1),
+        n => CompressionLevel::Level((n - 15) as i32), // 1..=22
     }
 }
 
-// Compress with a raw dictionary, then decompress and verify.
-// The dictionary is arbitrary content (not a formatted zstd dict),
-// so we use EncoderDictionary::new_raw for encoding and construct
-// a matching decoder Dictionary manually.
+// Compress with a raw dictionary across all levels (including negative fast
+// levels) and optional custom window_log (exercising both attached-dict and
+// multi-block history paths), then decompress and verify.
 fuzz_target!(|input: DictInput| {
-    // Limit sizes to avoid OOM
     if input.data.len() > 256 * 1024 {
         return;
     }
-    if input.dict_content.len() > 64 * 1024 {
-        return;
-    }
-    // Dictionary content must be non-empty for meaningful test
-    if input.dict_content.is_empty() {
+    if input.dict_content.len() > 64 * 1024 || input.dict_content.is_empty() {
         return;
     }
 
-    // Dictionary ID must be non-zero
     let dict_id = if input.dict_id == 0 { 1 } else { input.dict_id };
-
-    let enc_dict = EncoderDictionary::new_raw(dict_id, input.dict_content.clone());
-    let level = input.compression_level();
-
-    let compressed = compress_to_vec_with_dict(input.data.as_slice(), level, &enc_dict);
-
-    // Construct a raw content decoder dictionary with default entropy tables.
-    // For raw content dicts the encoder doesn't reference the dict's entropy
-    // tables, so default (empty) tables are correct for the decoder too.
-    let dec_dict = Dictionary {
-        id: dict_id,
-        fse: FSEScratch::new(),
-        huf: HuffmanScratch::new(),
-        dict_content: input.dict_content.clone(),
-        offset_hist: [1, 4, 8], // same defaults as EncoderDictionary::new_raw
+    let level = level_from_byte(input.level);
+    let checksum = (input.flags & 1) != 0;
+    let wlog_sel = (input.flags >> 1) & 7;
+    let window_log = if wlog_sel == 0 {
+        None
+    } else {
+        Some(10 + u32::from(wlog_sel - 1))
     };
 
-    let mut decoder = FrameDecoder::new();
-    decoder.add_dict(dec_dict).expect("adding dictionary must succeed");
+    let enc_dict = EncoderDictionary::new_raw(dict_id, input.dict_content.clone());
+    let mut comp = Compressor::new(level)
+        .with_dictionary(enc_dict)
+        .with_checksum(checksum)
+        .with_window_log(window_log);
+    let compressed = comp
+        .compress_to_vec(&input.data, Unstoppable)
+        .expect("compression with dictionary must succeed");
 
-    let mut decompressed = Vec::with_capacity(input.data.len());
-    decoder
-        .decode_all_to_vec(&compressed, &mut decompressed)
-        .expect("decompression with dictionary must succeed");
+    let dec_dict = DecoderDictionary::new_raw(dict_id, input.dict_content.clone());
+    let mut decoder = Decompressor::new().with_dictionary(dec_dict);
+    let decompressed = decoder
+        .decompress_to_vec(&compressed, Unstoppable)
+        .unwrap_or_else(|e| {
+            panic!(
+                "dictionary decode failed at level {level:?} wlog={window_log:?} dict_id={dict_id}: {e:?}"
+            )
+        });
 
     assert_eq!(
         input.data, decompressed,
-        "dictionary roundtrip mismatch at level {:?} with dict_id {}",
-        level, dict_id
+        "dictionary roundtrip mismatch at level {level:?} wlog={window_log:?} dict_id={dict_id}"
     );
 });

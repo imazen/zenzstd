@@ -11,106 +11,45 @@ use crate::{
     huff0::huff0_encoder,
 };
 
-/// A block of [`crate::common::BlockType::Compressed`]
-pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec<u8>) {
-    let mut literals_vec = Vec::new();
-    let mut sequences = Vec::new();
-    state.matcher.start_matching(|seq| {
-        match seq {
-            Sequence::Literals { literals } => literals_vec.extend_from_slice(literals),
-            Sequence::Triple {
-                literals,
-                offset,
-                match_len,
-            } => {
-                literals_vec.extend_from_slice(literals);
-                sequences.push(crate::blocks::sequence_section::Sequence {
-                    ll: literals.len() as u32,
-                    ml: match_len as u32,
-                    of: (offset + 3) as u32, // TODO make use of the offset history
-                });
-            }
+/// Encode a block of [`crate::common::BlockType::Compressed`] from a [`Matcher`],
+/// returning `true` if strictly smaller than `raw_limit` (committing Huffman/FSE
+/// repeat tables ONLY when it will actually be emitted as a Compressed block).
+pub fn compress_block_checked<M: Matcher>(
+    state: &mut CompressState<M>,
+    output: &mut Vec<u8>,
+    raw_limit: usize,
+) -> bool {
+    let mut literals_vec = core::mem::take(&mut state.entropy.lit_buf);
+    let mut sequences = core::mem::take(&mut state.entropy.seq_buf);
+    literals_vec.clear();
+    sequences.clear();
+    state.matcher.start_matching(|seq| match seq {
+        Sequence::Literals { literals } => literals_vec.extend_from_slice(literals),
+        Sequence::Triple {
+            literals,
+            offset,
+            match_len,
+        } => {
+            literals_vec.extend_from_slice(literals);
+            sequences.push(crate::encoding::zstd_match::SequenceOut {
+                off_base: (offset + 3) as u32,
+                lit_len: literals.len() as u32,
+                match_len: match_len as u32,
+            });
         }
     });
 
-    // literals section
-
-    let mut writer = BitWriter::from(output);
-    if literals_vec.len() >= 32 {
-        if let Some(table) = compress_literals(
-            &literals_vec,
-            state.entropy.last_huff_table.as_ref(),
-            &mut writer,
-        ) {
-            state.entropy.last_huff_table.replace(table);
-            state.entropy.huff_dirty = true;
-        }
-    } else {
-        raw_literals(&literals_vec, &mut writer);
-    }
-
-    // sequences section
-
-    if sequences.is_empty() {
-        writer.write_bits(0u8, 8);
-    } else {
-        encode_seqnum(sequences.len(), &mut writer);
-
-        // Choose the tables
-        let ll_mode = choose_table(
-            state.entropy.fse_tables.ll_previous.as_ref(),
-            &state.entropy.fse_tables.ll_default,
-            sequences.iter().map(|seq| encode_literal_length(seq.ll).0),
-            9,
-        );
-        let ml_mode = choose_table(
-            state.entropy.fse_tables.ml_previous.as_ref(),
-            &state.entropy.fse_tables.ml_default,
-            sequences.iter().map(|seq| encode_match_len(seq.ml).0),
-            9,
-        );
-        let of_mode = choose_table(
-            state.entropy.fse_tables.of_previous.as_ref(),
-            &state.entropy.fse_tables.of_default,
-            sequences.iter().map(|seq| encode_offset(seq.of).0),
-            8,
-        );
-
-        writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
-
-        encode_table(&ll_mode, &mut writer);
-        encode_table(&of_mode, &mut writer);
-        encode_table(&ml_mode, &mut writer);
-
-        encode_sequences_raw(
-            sequences.len(),
-            |i| {
-                let s = sequences[i];
-                (s.ll, s.ml, s.of)
-            },
-            &mut writer,
-            ll_mode.as_ref(),
-            ml_mode.as_ref(),
-            of_mode.as_ref(),
-        );
-
-        let ll_new = ll_mode.into_owned_update();
-        let ml_new = ml_mode.into_owned_update();
-        let of_new = of_mode.into_owned_update();
-        if let Some(opt) = ll_new {
-            state.entropy.fse_tables.ll_previous = opt;
-            state.entropy.ll_dirty = true;
-        }
-        if let Some(opt) = ml_new {
-            state.entropy.fse_tables.ml_previous = opt;
-            state.entropy.ml_dirty = true;
-        }
-        if let Some(opt) = of_new {
-            state.entropy.fse_tables.of_previous = opt;
-            state.entropy.of_dirty = true;
-        }
-    }
-    writer.flush();
+    let committed = encode_compressed_block_checked(
+        &literals_vec,
+        &sequences,
+        &mut state.entropy,
+        output,
+        raw_limit,
+        false,
+    );
+    state.entropy.lit_buf = literals_vec;
+    state.entropy.seq_buf = sequences;
+    committed
 }
 
 #[derive(Clone)]
@@ -143,6 +82,7 @@ impl FseTableMode<'_> {
     }
 }
 
+#[cfg(test)]
 fn choose_table<'a>(
     previous: Option<&'a FSETable>,
     default_table: &'a FSETable,
@@ -355,128 +295,6 @@ fn encode_fse_table_modes(
         }
     }
     mode_to_bits(ll_mode) << 6 | mode_to_bits(of_mode) << 4 | mode_to_bits(ml_mode) << 2
-}
-
-#[inline(always)]
-fn encode_sequences_raw(
-    len: usize,
-    get_seq: impl Fn(usize) -> (u32, u32, u32),
-    writer: &mut BitWriter<&mut Vec<u8>>,
-    ll_table: &FSETable,
-    ml_table: &FSETable,
-    of_table: &FSETable,
-) {
-    let ml_log = ml_table.acc_log() as u32;
-    let of_log = of_table.acc_log() as u32;
-    let ll_log = ll_table.acc_log() as u32;
-    let ll_st = ll_table.state_table_512();
-    let ml_st = ml_table.state_table_512();
-    let of_st = of_table.state_table_512();
-    let ml_mask = (ml_table.table_size - 1) as u64;
-    let of_mask = (of_table.table_size - 1) as u64;
-    let ll_mask = (ll_table.table_size - 1) as u64;
-
-    writer.with_aligned_vec(|vec| {
-        let before = vec.len();
-        // Max per sequence: 26 state bits + 63 extra bits = 89 bits (< 12 bytes).
-        let max_bytes = len * 12 + 32;
-        vec.resize(before + max_bytes, 0);
-        let out = &mut vec[before..];
-
-        let mut p: usize = 0;
-
-        #[inline(always)]
-        fn flush_bytes(out: &mut [u8], p: &mut usize, acc: &mut u64, bits: &mut u32) {
-            out[*p..*p + 8].copy_from_slice(&acc.to_le_bytes());
-            let n = (*bits >> 3) as usize;
-            *p += n;
-            *acc >>= n << 3;
-            *bits &= 7;
-        }
-
-        let (ll0, ml0, of0) = get_seq(len - 1);
-        let (ll_code, ll_add_bits, ll_num_bits) = encode_literal_length_fast(ll0);
-        let (of_code, of_add_bits, of_num_bits) = encode_offset(of0);
-        let (ml_code, ml_add_bits, ml_num_bits) = encode_match_len_fast(ml0);
-        let mut ll_state = ll_table.start_state(ll_code);
-        let mut ml_state = ml_table.start_state(ml_code);
-        let mut of_state = of_table.start_state(of_code);
-
-        // Initial extra bits: max LL=16 + ML=16 + OF=31 = 63 bits, fits in u64.
-        let mut acc: u64 = (ll_add_bits as u64) | ((ml_add_bits as u64) << ll_num_bits);
-        let mut bits: u32 = (ll_num_bits + ml_num_bits) as u32;
-        acc |= (of_add_bits as u64) << bits;
-        bits += of_num_bits as u32;
-        flush_bytes(out, &mut p, &mut acc, &mut bits);
-
-        // Encode backwards so the decoder reads the first sequence first.
-        if len > 1 {
-            for idx in (0..=len - 2).rev() {
-                let (s_ll, s_ml, s_of) = get_seq(idx);
-                let (ll_code, ll_add_bits, ll_num_bits) = encode_literal_length_fast(s_ll);
-                let (of_code, of_add_bits, of_num_bits) = encode_offset(s_of);
-                let (ml_code, ml_add_bits, ml_num_bits) = encode_match_len_fast(s_ml);
-
-                let (of_next, of_diff, of_nb) = of_table.encode_state_512(of_code, of_state, of_st);
-                let (ml_next, ml_diff, ml_nb) = ml_table.encode_state_512(ml_code, ml_state, ml_st);
-                let (ll_next, ll_diff, ll_nb) = ll_table.encode_state_512(ll_code, ll_state, ll_st);
-
-                of_state = of_next;
-                ml_state = ml_next;
-                ll_state = ll_next;
-
-                // State update bits: `bits` starts <= 7, adds <= 26 => `bits <= 33`.
-                acc |= (of_diff as u64) << bits;
-                bits += of_nb;
-                acc |= (ml_diff as u64) << bits;
-                bits += ml_nb;
-                acc |= (ll_diff as u64) << bits;
-                bits += ll_nb;
-
-                // Extra bits: flush mid-sequence only if state+extra would reach 64 bits.
-                let total_extra = (ll_num_bits + ml_num_bits + of_num_bits) as u32;
-                if bits + total_extra >= 64 {
-                    flush_bytes(out, &mut p, &mut acc, &mut bits);
-                    acc |= (ll_add_bits as u64) << bits;
-                    bits += ll_num_bits as u32;
-                    acc |= (ml_add_bits as u64) << bits;
-                    bits += ml_num_bits as u32;
-                    if bits + of_num_bits as u32 >= 64 {
-                        flush_bytes(out, &mut p, &mut acc, &mut bits);
-                    }
-                    acc |= (of_add_bits as u64) << bits;
-                    bits += of_num_bits as u32;
-                } else {
-                    acc |= (ll_add_bits as u64) << bits;
-                    bits += ll_num_bits as u32;
-                    acc |= (ml_add_bits as u64) << bits;
-                    bits += ml_num_bits as u32;
-                    acc |= (of_add_bits as u64) << bits;
-                    bits += of_num_bits as u32;
-                }
-
-                flush_bytes(out, &mut p, &mut acc, &mut bits);
-            }
-        }
-
-        // Final state indices (strip `table_size` offset via `& mask`) + sentinel 1-bit.
-        // `bits` starts <= 7 => total <= 41 < 64.
-        acc |= ((ml_state as u64) & ml_mask) << bits;
-        bits += ml_log;
-        acc |= ((of_state as u64) & of_mask) << bits;
-        bits += of_log;
-        acc |= ((ll_state as u64) & ll_mask) << bits;
-        bits += ll_log;
-
-        let fill = 8 - (bits & 7);
-        acc |= 1u64 << bits;
-        bits += fill;
-        let n = (bits >> 3) as usize;
-        out[p..p + 8].copy_from_slice(&acc.to_le_bytes());
-        p += n;
-
-        vec.truncate(before + p);
-    });
 }
 
 #[inline(always)]
@@ -736,6 +554,7 @@ static LL_EXTRA_64: [(u32, u8); 64] = [
 /// Fast literal length encoding via lookup tables.
 /// For LL < 64: direct table lookup (one cache line).
 /// For LL >= 64: compute from high bit (matches C zstd's ZSTD_LLcode).
+#[cfg(test)]
 #[inline(always)]
 fn encode_literal_length_fast(len: u32) -> (u8, u32, usize) {
     let code = if len < 64 {
@@ -844,6 +663,7 @@ static ML_EXTRA_64: [(u32, u8); 64] = [
 /// Fast match length encoding via lookup tables.
 /// For ML 3..130 (index 0..127): direct table lookup.
 /// For ML >= 131: compute from high bit (matches C zstd's ZSTD_MLcode).
+#[cfg(test)]
 #[inline(always)]
 fn encode_match_len_fast(len: u32) -> (u8, u32, usize) {
     debug_assert!(len >= 3, "match length must be >= 3, got {len}");
@@ -882,23 +702,6 @@ fn ml_code_only(len: u32) -> usize {
         const ML_DELTA_CODE: u32 = 36;
         (adjusted.ilog2() + ML_DELTA_CODE) as usize
     }
-}
-
-#[inline(always)]
-fn encode_literal_length(len: u32) -> (u8, u32, usize) {
-    encode_literal_length_fast(len)
-}
-
-#[inline(always)]
-fn encode_match_len(len: u32) -> (u8, u32, usize) {
-    encode_match_len_fast(len)
-}
-
-#[inline(always)]
-fn encode_offset(len: u32) -> (u8, u32, usize) {
-    let log = len.ilog2();
-    let lower = len & ((1 << log) - 1);
-    (log as u8, lower, log as usize)
 }
 
 /// Single-pass histogram of LL, ML, and OF codes across `sequences_out`.
@@ -1276,15 +1079,6 @@ fn try_treeless_short_literals_with_scratch(
     } else {
         false
     }
-}
-
-fn compress_literals(
-    literals: &[u8],
-    last_table: Option<&huff0_encoder::HuffmanTable>,
-    writer: &mut BitWriter<&mut Vec<u8>>,
-) -> Option<huff0_encoder::HuffmanTable> {
-    let mut scratch = Vec::new();
-    compress_literals_with_scratch(literals, last_table, writer, &mut scratch)
 }
 
 #[inline(never)]
