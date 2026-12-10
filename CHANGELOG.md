@@ -11,6 +11,22 @@ breaking changes bump the minor version.
 ### QUEUED BREAKING CHANGES
 - None yet.
 
+## [0.1.2] - 2026-12-10
+
+Critical correctness backport for the `0.1.x` line fixing silent data corruption on Raw-block fallback across all compression levels (`0.1.0` and `0.1.1` have been yanked), alongside four additional encoder edge-case fixes and differential C `libzstd` fuzzing hardening. Zero public API changes (`196/196` semver checks pass vs `0.1.1` for both default and `--all-features`).
+
+### Fixed
+- **Silent data corruption on Raw-block fallback (all levels `-131_072..=22`):** Roll back `MatchState::rep_offsets` whenever a block falls back to `BlockType::Raw` in `compress_level_slice`, `compress_level_slice_ldm`, and `compress_level`. Per RFC 8878, Raw blocks do not modify `Repeated_Offset1/2/3`; previously, a subsequent `Compressed` block could emit repcodes referencing discarded offsets from the Raw block, producing syntactically valid frames with silently corrupted output.
+- **L13+ post-match sequence splitting Raw-block fallback repcode desync:** Track simulated vs emitted repeat offsets across split partitions in `encode_block_after_match`; when an earlier partition falls back to `BlockType::Raw`, resolve each subsequent partition sequence's true byte offset and re-encode it against the decoder's actual repeat offsets.
+- **`CompressionLevel::Fastest` Raw-block fallback entropy-table desync:** Replace unconditional `blocks::compress_block` with `compress_block_checked` so Huffman and FSE repeat tables commit only when a compressed block is strictly smaller than `uncompressed_data.len().min(MAX_BLOCK_SIZE)`, preventing repeat-table corruption and oversized compressed blocks on partial tails.
+- **Shift-right overflow on 1-byte `stream::Encoder::flush()` at `CompressionLevel::Fastest`:** Guard `SuffixStore` against `< MIN_MATCH_LEN` / `< 2` capacities (`1usize.ilog2() == 0` previously overflowed `64 - len_log` in `SuffixStore::key`) and bound `MatchGeneratorDriver` buffer/table pooling.
+- **Custom `Compressor::with_window_log` on multi-block dictionary / non-slice paths:** Pass active `CompressionParams` directly into `compress_level` instead of recomputing default level parameters, and add debug-mode `MatchState` repcode invariant checks.
+
+### Testing & Fuzzing
+- Added `tests/encoder_integrity.rs` (7 multi-block integration tests covering Raw-block fallback transitions across `-131_072..=19`, 1.5 MiB window-rollover borderline entropy, `Fastest` Raw fallback, L13+ sequence splitting, custom `window_log` with raw & trained RFC 8878 dictionaries, LDM oversized repcodes, and 1-byte `stream::Encoder::flush()` — all cross-checked against C `libzstd`) and extended `tests/window_declaration.rs` to negative fast levels.
+- Added `fuzz_multiblock_roundtrip` structured multi-block fuzz target (up to 1.5 MiB, LDM, custom `window_log`, compressor reuse, C `libzstd` differential oracle) to `fuzz/` and `.github/workflows/fuzz.yml`; upgraded `fuzz_roundtrip`, `fuzz_streaming_roundtrip`, and `fuzz_dict_roundtrip` to cover all 38 level buckets (`-131_072..=22`), periodic flushes, and C `libzstd` differential verification.
+- Saved regression seed `fuzz/regression/streaming_fastest_1byte_flush` and wired `run_streaming_roundtrip`, `run_multiblock_roundtrip`, and C `libzstd` oracle checks into `tests/fuzz_regression.rs` (`MIN_SEEDS = 2`).
+
 ## [0.1.1] - 2026-12-04
 
 Performance and ratio release across decoding, dictionary compression/decompression, negative fast levels, and incompressible/image data — with zero public API changes (`196/196` semver checks pass vs `0.1.0`) and unconditionally `#![forbid(unsafe_code)]`.
