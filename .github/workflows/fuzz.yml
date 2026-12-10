@@ -27,6 +27,7 @@ jobs:
           - fuzz_dict_roundtrip
           - fuzz_fse
           - fuzz_huff0
+          - fuzz_multiblock_roundtrip
           - fuzz_roundtrip
           - fuzz_streaming_roundtrip
     steps:

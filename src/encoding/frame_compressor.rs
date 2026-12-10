@@ -490,7 +490,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                             sub_last_block,
                             sub_data,
                             level,
-                            None,
+                            &params,
                             output,
                             dict_for_block,
                             rep_for_block,

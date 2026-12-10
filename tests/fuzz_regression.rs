@@ -15,7 +15,7 @@
 //! `fuzz/regression/` — no other action required.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use arbitrary::{Arbitrary, Unstructured};
@@ -120,6 +120,248 @@ fn run_roundtrip(seed: &[u8]) {
         input.data, decompressed,
         "roundtrip mismatch at level {level:?}"
     );
+
+    let c_decoded = zstd::stream::decode_all(compressed.as_slice())
+        .unwrap_or_else(|e| panic!("C libzstd roundtrip decode failed at level {level:?}: {e}"));
+    assert_eq!(
+        input.data, c_decoded,
+        "C libzstd roundtrip mismatch at level {level:?}"
+    );
+}
+
+// --- Mirror of fuzz_targets/fuzz_multiblock_roundtrip.rs ---------------------
+
+#[derive(Debug, Arbitrary)]
+struct MbInput {
+    level: u8,
+    level2: u8,
+    flags: u8,
+    window_log_sel: u8,
+    segments: Vec<MbSegment>,
+}
+
+#[derive(Debug, Arbitrary)]
+enum MbSegment {
+    Incompressible {
+        seed: u64,
+        len_units: u16,
+        planted: Vec<(u16, u16, u8)>,
+    },
+    Rle {
+        byte: u8,
+        len_units: u16,
+    },
+    Pattern {
+        seed_bytes: Vec<u8>,
+        len_units: u16,
+        mutate_stride: u8,
+    },
+    BackCopy {
+        dist: u32,
+        len: u16,
+    },
+    Literal(Vec<u8>),
+}
+
+fn mb_level_from_byte(b: u8) -> CompressionLevel {
+    match b % 38 {
+        0 => CompressionLevel::Uncompressed,
+        1 => CompressionLevel::Fastest,
+        2 => CompressionLevel::Default,
+        3 => CompressionLevel::Better,
+        4 => CompressionLevel::Best,
+        5 => CompressionLevel::Level(-131_072),
+        6 => CompressionLevel::Level(-1000),
+        7 => CompressionLevel::Level(-100),
+        8 => CompressionLevel::Level(-20),
+        9 => CompressionLevel::Level(-10),
+        10 => CompressionLevel::Level(-7),
+        11 => CompressionLevel::Level(-5),
+        12 => CompressionLevel::Level(-4),
+        13 => CompressionLevel::Level(-3),
+        14 => CompressionLevel::Level(-2),
+        15 => CompressionLevel::Level(-1),
+        n => CompressionLevel::Level((n - 15) as i32),
+    }
+}
+
+fn run_multiblock_roundtrip(seed: &[u8]) {
+    let Ok(input) = MbInput::arbitrary(&mut Unstructured::new(seed)) else {
+        return;
+    };
+    if input.segments.is_empty() {
+        return;
+    }
+    let level = mb_level_from_byte(input.level);
+    let max_len = match level {
+        CompressionLevel::Level(l) if l >= 16 => 320 * 1024,
+        CompressionLevel::Level(l) if l >= 13 => 512 * 1024,
+        _ => 1536 * 1024,
+    };
+    let mut data = Vec::new();
+    for seg in input.segments.iter().take(12) {
+        if data.len() >= max_len {
+            break;
+        }
+        let rem = max_len - data.len();
+        match seg {
+            MbSegment::Incompressible {
+                seed,
+                len_units,
+                planted,
+            } => {
+                let len = ((*len_units as usize) * 3 + 1).min(192 * 1024).min(rem);
+                let start = data.len();
+                let mut s = *seed | 1;
+                for _ in 0..len {
+                    s = s
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    data.push((s >> 56) as u8);
+                }
+                for &(pos_mod, dist_mod, len_mod) in planted.iter().take(8) {
+                    if len < 16 {
+                        break;
+                    }
+                    let mlen = (len_mod as usize % 24) + 4;
+                    let dist = (dist_mod as usize % len.saturating_sub(mlen).max(1)) + 1;
+                    let abs_dst = start + (pos_mod as usize % len.saturating_sub(mlen).max(1));
+                    if abs_dst >= dist && abs_dst + mlen <= data.len() {
+                        let abs_src = abs_dst - dist;
+                        for k in 0..mlen {
+                            let b = data[abs_src + k];
+                            data[abs_dst + k] = b;
+                        }
+                    }
+                }
+            }
+            MbSegment::Rle { byte, len_units } => {
+                let len = ((*len_units as usize) * 3 + 1).min(160 * 1024).min(rem);
+                data.resize(data.len() + len, *byte);
+            }
+            MbSegment::Pattern {
+                seed_bytes,
+                len_units,
+                mutate_stride,
+            } => {
+                if seed_bytes.is_empty() {
+                    continue;
+                }
+                let len = ((*len_units as usize) * 3 + 1).min(192 * 1024).min(rem);
+                let pat = &seed_bytes[..seed_bytes.len().min(64)];
+                let stride = (*mutate_stride as usize).saturating_add(16);
+                for i in 0..len {
+                    let mut b = pat[i % pat.len()];
+                    if i % stride == 0 {
+                        b = b.wrapping_add((i / stride) as u8);
+                    }
+                    data.push(b);
+                }
+            }
+            MbSegment::BackCopy { dist, len } => {
+                if data.is_empty() {
+                    continue;
+                }
+                let d = ((*dist as usize) % data.len()) + 1;
+                let copy_len = ((*len as usize) % 4096 + 4).min(rem);
+                for _ in 0..copy_len {
+                    let b = data[data.len() - d];
+                    data.push(b);
+                }
+            }
+            MbSegment::Literal(bytes) => {
+                let take = bytes.len().min(rem);
+                data.extend_from_slice(&bytes[..take]);
+            }
+        }
+    }
+    let checksum = (input.flags & 1) != 0;
+    let ldm = (input.flags & 2) != 0;
+    let window_log = match input.window_log_sel % 9 {
+        0..=2 => None,
+        3 => Some(10),
+        4 => Some(12),
+        5 => Some(15),
+        6 => Some(17),
+        7 => Some(18),
+        _ => Some(19),
+    };
+    let _ = input.level2;
+    let mut comp = Compressor::new(level)
+        .with_checksum(checksum)
+        .with_ldm(ldm)
+        .with_window_log(window_log);
+    let compressed = comp
+        .compress_to_vec(&data, Unstoppable)
+        .expect("multiblock compress must succeed");
+    let mut dec = Decompressor::new();
+    let decoded = dec
+        .decompress_to_vec(&compressed, Unstoppable)
+        .expect("multiblock zenzstd decode must succeed");
+    assert_eq!(data, decoded, "multiblock zenzstd mismatch at {level:?}");
+    let c_decoded = zstd::stream::decode_all(compressed.as_slice())
+        .expect("multiblock C libzstd decode must succeed");
+    assert_eq!(
+        data, c_decoded,
+        "multiblock C libzstd mismatch at {level:?}"
+    );
+}
+
+// --- Mirror of fuzz_targets/fuzz_streaming_roundtrip.rs ----------------------
+
+#[derive(Debug, Arbitrary)]
+struct StreamingInput {
+    level: u8,
+    flags: u8,
+    chunk_sizes: Vec<u16>,
+    data: Vec<u8>,
+}
+
+fn run_streaming_roundtrip(seed: &[u8]) {
+    let Ok(input) = StreamingInput::arbitrary(&mut Unstructured::new(seed)) else {
+        return;
+    };
+    if input.data.len() > 512 * 1024 || input.chunk_sizes.is_empty() {
+        return;
+    }
+    let level = mb_level_from_byte(input.level);
+    let checksum = (input.flags & 1) != 0;
+    let periodic_flush = (input.flags & 2) != 0;
+    let mut compressed = Vec::new();
+    {
+        let mut encoder =
+            stream::Encoder::new(&mut compressed, level).with_content_checksum(checksum);
+        let mut offset = 0;
+        let mut chunk_idx = 0;
+        while offset < input.data.len() {
+            let chunk_size =
+                (input.chunk_sizes[chunk_idx % input.chunk_sizes.len()] as usize % 8192) + 1;
+            let end = (offset + chunk_size).min(input.data.len());
+            encoder
+                .write_all(&input.data[offset..end])
+                .expect("streaming write must succeed");
+            if periodic_flush && chunk_idx % 7 == 0 {
+                encoder.flush().expect("streaming flush must succeed");
+            }
+            offset = end;
+            chunk_idx += 1;
+        }
+        encoder.finish().expect("finish must succeed");
+    }
+    let mut decoder = Decompressor::new();
+    let decompressed = decoder
+        .decompress_to_vec(&compressed, Unstoppable)
+        .expect("streaming roundtrip decode must succeed");
+    assert_eq!(
+        input.data, decompressed,
+        "streaming roundtrip mismatch (zenzstd) at level {level:?}"
+    );
+    let c_decoded = zstd::stream::decode_all(compressed.as_slice())
+        .unwrap_or_else(|e| panic!("C libzstd streaming decode failed at level {level:?}: {e}"));
+    assert_eq!(
+        input.data, c_decoded,
+        "streaming roundtrip mismatch (C libzstd) at level {level:?}"
+    );
 }
 
 // --- Mirror of fuzz_targets/fuzz_decode.rs (must never panic) ----------------
@@ -177,7 +419,7 @@ fn fuzz_regression_seeds() {
     // A count, not just non-empty: raise MIN_SEEDS when seeds are added so a
     // bulk delete that leaves one behind fails instead of quietly replaying a
     // fraction of the corpus.
-    const MIN_SEEDS: usize = 1;
+    const MIN_SEEDS: usize = 2;
     assert!(
         entries.len() >= MIN_SEEDS,
         "fuzz/regression/ holds {} replayable seeds, expected at least {MIN_SEEDS} — \
@@ -198,6 +440,8 @@ fn fuzz_regression_seeds() {
         // the seed name is in the unwind message.
         run_dict_roundtrip(&seed);
         run_roundtrip(&seed);
+        run_streaming_roundtrip(&seed);
+        run_multiblock_roundtrip(&seed);
         run_decode(&seed);
 
         eprintln!("ok: {name} ({} bytes)", seed.len());

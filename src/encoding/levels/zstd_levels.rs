@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::common::MAX_BLOCK_SIZE;
 use crate::encoding::block_header::BlockHeader;
 use crate::encoding::block_splitter;
-use crate::encoding::compress_params::encoder_params_for_level;
+use crate::encoding::compress_params::CompressionParams;
 use crate::encoding::frame_compressor::EntropyScratch;
 use crate::encoding::ldm::{LdmMatch, LdmState};
 use crate::encoding::match_state::DictMatchCache;
@@ -49,16 +49,20 @@ pub(crate) fn compress_level_attached_dict(
         &mut lit_buf,
         &mut seq_buf,
     );
+    let post_match_rep = *match_state.rep_offsets();
 
-    encode_block_after_match(
+    let emitted_rep = encode_block_after_match(
         state,
         true,
         input,
         level,
         &lit_buf[..lit_len],
         &seq_buf,
+        *initial_rep,
+        post_match_rep,
         output,
     );
+    *match_state.rep_offsets_mut() = emitted_rep;
     state.lit_buf = lit_buf;
     state.seq_buf = seq_buf;
 }
@@ -99,6 +103,7 @@ pub(crate) fn compress_level_slice(
         "match window disagrees with the window the frame header declared (level {level})"
     );
 
+    let initial_rep = *match_state.rep_offsets();
     let mut lit_buf = core::mem::take(&mut state.lit_buf);
     let mut seq_buf = core::mem::take(&mut state.seq_buf);
     let lit_len = match_state.compress_slice_block_into(
@@ -108,16 +113,20 @@ pub(crate) fn compress_level_slice(
         &mut lit_buf,
         &mut seq_buf,
     );
+    let post_match_rep = *match_state.rep_offsets();
 
-    encode_block_after_match(
+    let emitted_rep = encode_block_after_match(
         state,
         last_block,
         uncompressed_data,
         level,
         &lit_buf[..lit_len],
         &seq_buf,
+        initial_rep,
+        post_match_rep,
         output,
     );
+    *match_state.rep_offsets_mut() = emitted_rep;
     state.lit_buf = lit_buf;
     state.seq_buf = seq_buf;
 }
@@ -181,6 +190,7 @@ pub(crate) fn compress_level_slice_ldm(
         "match window disagrees with the active level params (level {level})"
     );
 
+    let initial_rep = *match_state.rep_offsets();
     let mut tmp_lits = core::mem::take(&mut state.lit_buf);
     let mut tmp_seqs = core::mem::take(&mut state.seq_buf);
     let mut merged_lits: Vec<u8> = Vec::with_capacity(uncompressed_data.len().min(32 * 1024));
@@ -246,19 +256,23 @@ pub(crate) fn compress_level_slice_ldm(
         merged_lits.extend_from_slice(&tmp_lits[..tail_lit_len]);
         merged_seqs.extend_from_slice(&tmp_seqs);
     }
+    let post_match_rep = *match_state.rep_offsets();
 
     state.lit_buf = tmp_lits;
     state.seq_buf = tmp_seqs;
 
-    encode_block_after_match(
+    let emitted_rep = encode_block_after_match(
         state,
         last_block,
         uncompressed_data,
         level,
         &merged_lits,
         &merged_seqs,
+        initial_rep,
+        post_match_rep,
         output,
     );
+    *match_state.rep_offsets_mut() = emitted_rep;
 }
 
 /// Compress a single block at the specified zstd compression level (`-131072..=22`).
@@ -275,11 +289,11 @@ pub(crate) fn compress_level(
     last_block: bool,
     uncompressed_data: &[u8],
     level: i32,
-    src_size: Option<u64>,
+    params: &CompressionParams,
     output: &mut Vec<u8>,
     dict_content: Option<&[u8]>,
     dict_rep_offsets: Option<[u32; 3]>,
-    match_state: Option<&mut MatchState>,
+    mut match_state: Option<&mut MatchState>,
 ) {
     let block_size = uncompressed_data.len() as u32;
 
@@ -311,27 +325,15 @@ pub(crate) fn compress_level(
         return;
     }
 
-    // Get compression parameters for this level. `encoder_params_for_level`,
-    // not `params_for_level`: the match finders bound `dist` by
-    // `params.window_size()`, and the frame header has already declared that
-    // exact number (see `frame_compressor::header_window_size`). Widening it
-    // here would let the encoder reach past the window the decoder was told to
-    // keep — issue #9.
-    let params = encoder_params_for_level(level, src_size);
-
     // Run the match finder into reusable state buffers (avoids per-block Vec allocs).
     let mut lit_buf = core::mem::take(&mut state.lit_buf);
     let mut seq_buf = core::mem::take(&mut state.seq_buf);
-    let lit_len = if let Some(ms) = match_state {
-        // The header declared the window this `MatchState` was built with. If
-        // the search params disagree with it — e.g. a caller starts passing a
-        // `src_size` that selects a different table — the declaration is stale
-        // and we would be back to emitting offsets past the declared window.
+    let (lit_len, initial_rep, post_match_rep) = if let Some(ms) = match_state.as_deref_mut() {
+        // The header declared the window this `MatchState` was built with.
         debug_assert_eq!(
             ms.window_size(),
             params.window_size(),
-            "match window disagrees with the window the frame header declared \
-             (level {level}, src_size {src_size:?})"
+            "match window disagrees with the window the frame header declared (level {level})"
         );
         // On the first block, if dict_content is provided, seed the match state
         // window with dict content so cross-block history includes the dictionary.
@@ -343,41 +345,101 @@ pub(crate) fn compress_level(
                 }
             }
         }
-        ms.compress_block_into(uncompressed_data, &params, &mut lit_buf, &mut seq_buf)
+        let initial_rep = *ms.rep_offsets();
+        let lit_len = ms.compress_block_into(uncompressed_data, params, &mut lit_buf, &mut seq_buf);
+        let post_match_rep = *ms.rep_offsets();
+        (lit_len, initial_rep, post_match_rep)
     } else {
         // No cross-block state: legacy per-block behavior
+        let initial_rep = dict_rep_offsets.unwrap_or([1, 4, 8]);
         let block = match dict_content {
             Some(dict) if !dict.is_empty() => {
-                let rep = dict_rep_offsets.as_ref().unwrap_or(&[1, 4, 8]);
                 super::super::zstd_match::compress_block_zstd_with_dict(
                     uncompressed_data,
-                    &params,
+                    params,
                     dict,
-                    rep,
+                    &initial_rep,
                 )
             }
-            _ => compress_block_zstd(uncompressed_data, &params),
+            _ => compress_block_zstd(uncompressed_data, params),
         };
         lit_buf = block.literals;
         seq_buf = block.sequences;
-        lit_buf.len()
+        let mut rep = RepCodes { rep: initial_rep };
+        for s in &seq_buf {
+            rep.update(s.off_base, s.lit_len);
+        }
+        (lit_buf.len(), initial_rep, rep.rep)
     };
 
-    encode_block_after_match(
+    let emitted_rep = encode_block_after_match(
         state,
         last_block,
         uncompressed_data,
         level,
         &lit_buf[..lit_len],
         &seq_buf,
+        initial_rep,
+        post_match_rep,
         output,
     );
+    if let Some(ms) = match_state {
+        *ms.rep_offsets_mut() = emitted_rep;
+    }
     state.lit_buf = lit_buf;
     state.seq_buf = seq_buf;
 }
 
-/// Entropy-encode (and optionally post-split for L13+) a matched block into `output`.
+/// Rewrite a split partition's sequences when an earlier partition fell back to
+/// a Raw block (so the decoder's `actual_rep` diverged from the match finder's
+/// `sim_rep`). Resolves each sequence's true byte offset under `sim_rep` and
+/// re-encodes it against `actual_rep`.
+fn rewrite_partition_sequences(
+    sequences: &[SequenceOut],
+    sim_rep: &RepCodes,
+    actual_rep: &RepCodes,
+) -> (Vec<SequenceOut>, RepCodes) {
+    let mut sim = sim_rep.clone();
+    let mut act = actual_rep.clone();
+    let mut out = Vec::with_capacity(sequences.len());
+    for &seq in sequences {
+        let real_offset = if seq.off_base >= 4 {
+            seq.off_base - 3
+        } else {
+            sim.get_offset((seq.off_base - 1) as usize, seq.lit_len)
+        };
+        debug_assert!(
+            real_offset > 0,
+            "resolved zero match offset during split rewrite"
+        );
+        sim.update(seq.off_base, seq.lit_len);
+
+        let mut new_off_base = real_offset + 3;
+        for rep_idx in 0..3 {
+            if act.get_offset(rep_idx, seq.lit_len) == real_offset {
+                new_off_base = RepCodes::off_base_for_rep(rep_idx);
+                break;
+            }
+        }
+        act.update(new_off_base, seq.lit_len);
+        out.push(SequenceOut {
+            off_base: new_off_base,
+            lit_len: seq.lit_len,
+            match_len: seq.match_len,
+        });
+    }
+    (out, act)
+}
+
+/// Entropy-encode (and optionally post-split for L13+) a matched block into `output`,
+/// returning the exact repeat-offset state that the decoder will hold after this block.
+///
+/// Per RFC 8878, Raw blocks do NOT modify `Repeated_Offset1/2/3`. Returning the
+/// emitted repeat-offset state ensures `MatchState::rep_offsets` is rolled back to
+/// `initial_rep` whenever a block falls back to Raw (and keeps subsequent L13+
+/// split partitions synchronized if an earlier partition falls back to Raw).
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn encode_block_after_match(
     state: &mut EntropyScratch,
     last_block: bool,
@@ -385,8 +447,10 @@ fn encode_block_after_match(
     level: i32,
     lit_buf: &[u8],
     seq_buf: &[crate::encoding::zstd_match::SequenceOut],
+    initial_rep: [u32; 3],
+    post_match_rep: [u32; 3],
     output: &mut Vec<u8>,
-) {
+) -> [u32; 3] {
     let block_size = uncompressed_data.len() as u32;
 
     // If no sequences were found, store as raw — unless a positive level has a
@@ -402,7 +466,7 @@ fn encode_block_after_match(
         };
         header.serialize(output);
         output.extend_from_slice(uncompressed_data);
-        return;
+        return initial_rep;
     }
 
     // Post-match sequence splitting trial-encodes candidate halves with fresh
@@ -411,7 +475,7 @@ fn encode_block_after_match(
     // fingerprint-based pre-splitting before match finding, and skipping the
     // Vec<BlockPartition> wrapper here avoids cloning literals and sequences.
     if level < 13 {
-        encode_single_block(
+        let compressed = encode_single_block(
             state,
             last_block,
             uncompressed_data,
@@ -420,14 +484,18 @@ fn encode_block_after_match(
             level < 0,
             output,
         );
-        return;
+        return if compressed {
+            post_match_rep
+        } else {
+            initial_rep
+        };
     }
 
     let partitions = block_splitter::split_sequences(lit_buf, seq_buf);
 
     if partitions.len() <= 1 {
         // No splitting: encode as a single block (common case for small/uniform data)
-        encode_single_block(
+        let compressed = encode_single_block(
             state,
             last_block,
             uncompressed_data,
@@ -436,12 +504,20 @@ fn encode_block_after_match(
             false,
             output,
         );
+        if compressed {
+            post_match_rep
+        } else {
+            initial_rep
+        }
     } else {
         // Multiple partitions: encode each as a separate zstd block.
-        // Track the source bytes consumed by each partition to compute
-        // per-block source sizes for raw fallback.
+        // Track both the match-finder's assumed rep state (`sim_rep`) and the
+        // decoder's actual rep state (`actual_rep`) so a Raw fallback in one
+        // partition never corrupts repcodes in subsequent partitions or blocks.
         let n_parts = partitions.len();
         let mut src_offset = 0;
+        let mut sim_rep = RepCodes { rep: initial_rep };
+        let mut actual_rep = RepCodes { rep: initial_rep };
 
         for (i, partition) in partitions.iter().enumerate() {
             let is_last_partition = i == n_parts - 1;
@@ -463,7 +539,7 @@ fn encode_block_after_match(
             let part_src = &uncompressed_data[src_offset..src_offset + part_src_bytes];
 
             if partition.sequences.is_empty() {
-                // Partition with no sequences: emit as raw
+                // Partition with no sequences: emit as raw (rep state unchanged).
                 let header = BlockHeader {
                     last_block: sub_last_block,
                     block_type: crate::blocks::block::BlockType::Raw,
@@ -472,25 +548,56 @@ fn encode_block_after_match(
                 header.serialize(output);
                 output.extend_from_slice(part_src);
             } else {
-                encode_single_block(
-                    state,
-                    sub_last_block,
-                    part_src,
-                    &partition.literals,
-                    &partition.sequences,
-                    false,
-                    output,
-                );
+                let mut next_sim_rep = sim_rep.clone();
+                for s in &partition.sequences {
+                    next_sim_rep.update(s.off_base, s.lit_len);
+                }
+
+                if sim_rep.rep == actual_rep.rep {
+                    let compressed = encode_single_block(
+                        state,
+                        sub_last_block,
+                        part_src,
+                        &partition.literals,
+                        &partition.sequences,
+                        false,
+                        output,
+                    );
+                    if compressed {
+                        actual_rep = next_sim_rep.clone();
+                    }
+                } else {
+                    let (rewritten, next_actual_rep) =
+                        rewrite_partition_sequences(&partition.sequences, &sim_rep, &actual_rep);
+                    let compressed = encode_single_block(
+                        state,
+                        sub_last_block,
+                        part_src,
+                        &partition.literals,
+                        &rewritten,
+                        false,
+                        output,
+                    );
+                    if compressed {
+                        actual_rep = next_actual_rep;
+                    }
+                }
+
+                sim_rep = next_sim_rep;
             }
 
             src_offset += part_src_bytes;
         }
+
+        actual_rep.rep
     }
 }
 
 /// Encode a single compressed block from literals and sequences directly into `output`.
 /// Patches the 3-byte block header in place or truncates and falls back to a raw block
 /// if compression doesn't save space (eliminates the full-block copy from scratch).
+///
+/// Returns `true` if a Compressed block was emitted, or `false` if it fell back to Raw.
 #[inline(never)]
 fn encode_single_block(
     state: &mut EntropyScratch,
@@ -500,7 +607,7 @@ fn encode_single_block(
     sequences: &[crate::encoding::zstd_match::SequenceOut],
     fast_huff: bool,
     output: &mut Vec<u8>,
-) {
+) -> bool {
     let raw_limit = uncompressed_data.len().min(MAX_BLOCK_SIZE as usize);
     let hdr_pos = output.len();
     output.extend_from_slice(&[0u8; 3]);
@@ -520,8 +627,10 @@ fn encode_single_block(
         };
         header.serialize(output);
         output.extend_from_slice(uncompressed_data);
+        false
     } else {
         let block_header = ((comp_len as u32) << 3) | (2u32 << 1) | u32::from(last_block);
         output[hdr_pos..hdr_pos + 3].copy_from_slice(&block_header.to_le_bytes()[..3]);
+        true
     }
 }

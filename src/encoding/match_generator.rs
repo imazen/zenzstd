@@ -39,13 +39,17 @@ impl Matcher for MatchGeneratorDriver {
     fn reset(&mut self, _level: CompressionLevel) {
         let vec_pool = &mut self.vec_pool;
         let suffix_pool = &mut self.suffix_pool;
+        let slice_size = self.slice_size;
 
         self.match_generator.reset(|mut data, mut suffixes| {
-            data.resize(data.capacity(), 0);
-            vec_pool.push(data);
-            suffixes.slots.clear();
-            suffixes.slots.resize(suffixes.slots.capacity(), None);
-            suffix_pool.push(suffixes);
+            if data.capacity() >= slice_size && vec_pool.len() < 4 {
+                data.resize(slice_size, 0);
+                vec_pool.push(data);
+            }
+            if suffixes.slots.len() >= slice_size && suffix_pool.len() < 4 {
+                suffixes.clear_for_reuse();
+                suffix_pool.push(suffixes);
+            }
         });
     }
 
@@ -54,11 +58,13 @@ impl Matcher for MatchGeneratorDriver {
     }
 
     fn get_next_space(&mut self) -> Vec<u8> {
-        self.vec_pool.pop().unwrap_or_else(|| {
-            let mut space = alloc::vec![0; self.slice_size];
-            space.resize(space.capacity(), 0);
-            space
-        })
+        self.vec_pool
+            .pop()
+            .map(|mut space| {
+                space.resize(self.slice_size, 0);
+                space
+            })
+            .unwrap_or_else(|| alloc::vec![0; self.slice_size])
     }
 
     fn get_last_space(&mut self) -> &[u8] {
@@ -67,18 +73,29 @@ impl Matcher for MatchGeneratorDriver {
 
     fn commit_space(&mut self, space: Vec<u8>) {
         let vec_pool = &mut self.vec_pool;
-        let suffixes = self
-            .suffix_pool
-            .pop()
-            .unwrap_or_else(|| SuffixStore::with_capacity(space.len()));
+        let slice_size = self.slice_size;
+        let suffixes = if space.len() < MIN_MATCH_LEN {
+            // Blocks shorter than MIN_MATCH_LEN can never insert or match any
+            // 5-byte suffix; avoid allocating a table (and avoid capacity < 2
+            // where `capacity.ilog2() == 0` would overflow `64 - len_log`).
+            SuffixStore::empty()
+        } else {
+            match self.suffix_pool.pop() {
+                Some(s) if s.slots.len() >= space.len() => s,
+                _ => SuffixStore::with_capacity(space.len()),
+            }
+        };
         let suffix_pool = &mut self.suffix_pool;
         self.match_generator
             .add_data(space, suffixes, |mut data, mut suffixes| {
-                data.resize(data.capacity(), 0);
-                vec_pool.push(data);
-                suffixes.slots.clear();
-                suffixes.slots.resize(suffixes.slots.capacity(), None);
-                suffix_pool.push(suffixes);
+                if data.capacity() >= slice_size && vec_pool.len() < 4 {
+                    data.resize(slice_size, 0);
+                    vec_pool.push(data);
+                }
+                if suffixes.slots.len() >= slice_size && suffix_pool.len() < 4 {
+                    suffixes.clear_for_reuse();
+                    suffix_pool.push(suffixes);
+                }
             });
     }
 
@@ -101,33 +118,60 @@ struct SuffixStore {
 }
 
 impl SuffixStore {
+    fn empty() -> Self {
+        Self {
+            slots: Vec::new(),
+            len_log: 0,
+        }
+    }
+
     fn with_capacity(capacity: usize) -> Self {
+        if capacity < 2 {
+            return Self::empty();
+        }
         Self {
             slots: alloc::vec![None; capacity],
             len_log: capacity.ilog2(),
         }
     }
 
+    fn clear_for_reuse(&mut self) {
+        self.slots.fill(None);
+    }
+
     #[inline(always)]
     fn insert(&mut self, suffix: &[u8], idx: usize) {
+        if self.slots.is_empty() {
+            return;
+        }
         let key = self.key(suffix);
         self.slots[key] = Some(NonZeroUsize::new(idx + 1).unwrap());
     }
 
     #[inline(always)]
     fn contains_key(&self, suffix: &[u8]) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
         let key = self.key(suffix);
         self.slots[key].is_some()
     }
 
     #[inline(always)]
     fn get(&self, suffix: &[u8]) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
         let key = self.key(suffix);
         self.slots[key].map(|x| <NonZeroUsize as Into<usize>>::into(x) - 1)
     }
 
     #[inline(always)]
     fn key(&self, suffix: &[u8]) -> usize {
+        debug_assert!(
+            self.len_log >= 1 && self.len_log < 64 && !self.slots.is_empty(),
+            "SuffixStore::key called on empty/uninitialized store"
+        );
         let s0 = suffix[0] as u64;
         let s1 = suffix[1] as u64;
         let s2 = suffix[2] as u64;
@@ -621,4 +665,34 @@ fn matches() {
     assert!(!matcher.next_sequence(|_| {}));
 
     assert_eq!(reconstructed, original_data);
+}
+
+#[test]
+fn suffix_store_handles_tiny_and_empty_capacities() {
+    for cap in [0usize, 1, 2, 4, 5, 16] {
+        let mut store = SuffixStore::with_capacity(cap);
+        assert_eq!(store.get(b"hello"), None);
+        assert!(!store.contains_key(b"hello"));
+        store.insert(b"hello", 0);
+        if cap >= 2 {
+            assert_eq!(store.get(b"hello"), Some(0));
+            assert!(store.contains_key(b"hello"));
+        } else {
+            assert_eq!(store.get(b"hello"), None);
+        }
+    }
+
+    // Exercise MatchGeneratorDriver across 1-byte flushes followed by larger blocks
+    // (regression for shift-right overflow on `1usize.ilog2() == 0`).
+    let mut driver = MatchGeneratorDriver::new(1024, 1);
+    driver.commit_space(alloc::vec![0xFF]);
+    driver.start_matching(|_| {});
+    driver.commit_space(alloc::vec![43, 9, 9, 0, 0, 1, 2, 3, 43, 9, 9, 0, 0]);
+    let mut matched = false;
+    driver.start_matching(|seq| {
+        if matches!(seq, Sequence::Triple { .. }) {
+            matched = true;
+        }
+    });
+    assert!(matched, "expected match in block following 1-byte block");
 }

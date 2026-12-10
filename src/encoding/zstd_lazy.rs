@@ -21,7 +21,7 @@ use super::hash::{PRIME_5, PRIME_6, PRIME_7, count_match, hash_ptr};
 use super::match_state::{
     CompressedBlock, MatchCandidate, MatchFound, RepCodes, SequenceOut, build_block,
     build_block_dict, emit_match_fast, insert_hash_chain_ext, prefill_hash_chain_ext,
-    search_hash_chain_ext,
+    restore_hoisted_rep, search_hash_chain_ext,
 };
 use super::simd::{ScalarTagMatcher, TagMatcher};
 
@@ -747,14 +747,15 @@ fn compress_row_chunks_t<const CHUNKS: usize, M: TagMatcher>(
     }
 
     row_table.next_to_update = next_to_update;
-    if saved1 != 0 && offset_1 != 0 {
-        saved2 = saved1;
-    }
-    let final_rep = [
-        (if offset_1 != 0 { offset_1 } else { saved1 }) as u32,
-        (if offset_2 != 0 { offset_2 } else { saved2 }) as u32,
-        offset_3 as u32,
-    ];
+    let final_rep = restore_hoisted_rep(
+        initial_rep,
+        sequences,
+        offset_1,
+        offset_2,
+        offset_3,
+        saved1,
+        saved2,
+    );
 
     let tail = src.len() - anchor;
     if tail > 0 {
@@ -1139,14 +1140,15 @@ fn compress_row_impl_scalar(
     }
 
     row_table.next_to_update = next_to_update;
-    if saved1 != 0 && offset_1 != 0 {
-        saved2 = saved1;
-    }
-    let final_rep = [
-        (if offset_1 != 0 { offset_1 } else { saved1 }) as u32,
-        (if offset_2 != 0 { offset_2 } else { saved2 }) as u32,
-        offset_3 as u32,
-    ];
+    let final_rep = restore_hoisted_rep(
+        initial_rep,
+        sequences,
+        offset_1,
+        offset_2,
+        offset_3,
+        saved1,
+        saved2,
+    );
 
     let tail = src.len() - anchor;
     if tail > 0 {

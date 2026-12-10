@@ -52,6 +52,7 @@ fn declared_window(frame: &[u8]) -> u64 {
 /// 8 MiB the format spec asks encoders to stay within.
 fn expected_window_log(level: i32) -> u32 {
     let uncapped = match level {
+        ..=0 => 19,
         1 => 19,
         2 => 20,
         3..=8 => 21,
@@ -141,7 +142,7 @@ const HIGHEST_ROUNDTRIPPABLE_LEVEL: i32 = 15;
 fn declared_window_matches_the_c_level_table() {
     let data = b"the quick brown fox jumps over the lazy dog".repeat(64);
 
-    for level in 1..=22i32 {
+    for level in [-1000, -5, -3, -1].into_iter().chain(1..=22i32) {
         let frame = stream_compress(&data, CompressionLevel::Level(level));
         let expected = 1u64 << expected_window_log(level);
         assert_eq!(
@@ -208,7 +209,9 @@ fn dictionary_frames_declare_the_same_window() {
 
 #[test]
 fn far_offsets_survive_the_c_reference_decoder() {
-    let mut levels: Vec<CompressionLevel> = (1..=HIGHEST_ROUNDTRIPPABLE_LEVEL)
+    let mut levels: Vec<CompressionLevel> = [-1000, -100, -5, -3, -1]
+        .into_iter()
+        .chain(1..=HIGHEST_ROUNDTRIPPABLE_LEVEL)
         .map(CompressionLevel::Level)
         .collect();
     levels.extend([

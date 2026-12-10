@@ -11,6 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.12"
 zenzstd = { path = ".." }
 arbitrary = { version = "1.4.2", features = ["derive"] }
+zstd = { version = "0.14.5", features = ["zdict_builder"] }
 
 # Prevent this from interfering with workspaces
 [workspace]
@@ -24,6 +25,11 @@ doc = false
 [[bin]]
 name = "fuzz_roundtrip"
 path = "fuzz_targets/fuzz_roundtrip.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_multiblock_roundtrip"
+path = "fuzz_targets/fuzz_multiblock_roundtrip.rs"
 doc = false
 
 [[bin]]

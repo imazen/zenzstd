@@ -137,6 +137,50 @@ impl Default for RepCodes {
     }
 }
 
+/// Restore the final `[rep1, rep2, rep3]` after a Fast/DFast/RowHash block that
+/// hoisted out-of-range `rep_offset1`/`rep_offset2` to `0` (`saved1`/`saved2`).
+///
+/// In the common case (`saved1 == 0 && saved2 == 0`, or all three final slots
+/// are non-zero after >= 2-3 new matches), returns `[r1, r2, r3]` in O(1).
+/// Only when hoisting occurred *and* a hoisted `0` slot is still live at block
+/// end (0-2 new matches in the entire block) does it replay `RepCodes` over
+/// `sequences`, guaranteeing exact agreement with RFC 8878 even for arbitrary
+/// dictionary `initial_rep` values and immediate-repcode swaps.
+#[inline]
+pub(crate) fn restore_hoisted_rep(
+    initial_rep: &[u32; 3],
+    sequences: &[SequenceOut],
+    r1: usize,
+    r2: usize,
+    r3: usize,
+    saved1: usize,
+    saved2: usize,
+) -> [u32; 3] {
+    if (saved1 == 0 && saved2 == 0) || (r1 != 0 && r2 != 0 && r3 != 0) {
+        return [r1 as u32, r2 as u32, r3 as u32];
+    }
+    let mut rep = RepCodes { rep: *initial_rep };
+    for seq in sequences {
+        rep.update(seq.off_base, seq.lit_len);
+    }
+    rep.rep
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+fn debug_verify_rep(initial_rep: &[u32; 3], sequences: &[SequenceOut], actual: &[u32; 3]) {
+    let mut expected = RepCodes { rep: *initial_rep };
+    for seq in sequences {
+        expected.update(seq.off_base, seq.lit_len);
+    }
+    debug_assert_eq!(
+        *actual,
+        expected.rep,
+        "match finder rep_offsets diverged from sequence replay (initial={initial_rep:?}, n_seqs={})",
+        sequences.len(),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // MatchCandidate
 // ---------------------------------------------------------------------------
@@ -862,6 +906,8 @@ impl MatchState {
             .max(buf_base.saturating_add(full_prefix.len() as u32));
         self.tables_populated = true;
         if let Some(final_rep) = rep_from_core {
+            #[cfg(debug_assertions)]
+            debug_verify_rep(&rep, sequences, &final_rep);
             self.rep_offsets = final_rep;
         } else {
             self.update_rep_offsets(sequences);
@@ -1007,6 +1053,8 @@ impl MatchState {
             self.tables_populated = true;
         }
         if let Some(final_rep) = rep_from_core {
+            #[cfg(debug_assertions)]
+            debug_verify_rep(&rep, sequences, &final_rep);
             self.rep_offsets = final_rep;
         } else {
             self.update_rep_offsets(sequences);
@@ -1435,6 +1483,8 @@ impl MatchState {
             .max(buf_base.saturating_add(input.len() as u32));
         self.tables_populated = true;
         if let Some(final_rep) = rep_from_core {
+            #[cfg(debug_assertions)]
+            debug_verify_rep(initial_rep, sequences, &final_rep);
             self.rep_offsets = final_rep;
         } else {
             self.rep_offsets = *initial_rep;
@@ -1592,6 +1642,127 @@ mod epoch_tests {
             let _ = ms.compress_block_into(&data[..4096], &params, &mut lits, &mut seqs);
             let _ = ms.compress_block_into(&data[4096..], &params, &mut lits, &mut seqs);
             assert!(ms.buf_base < (EPOCH_WRAP_LIMIT as u32));
+        }
+    }
+
+    #[test]
+    fn restore_hoisted_rep_matches_exact_replay_all_cases() {
+        // Exhaustively verify all hoisting combinations:
+        // (saved1, saved2) x (0, 1, 2, 3 normal matches) x immediate-rep swaps,
+        // including edge-case initial_rep with a zero entry.
+        let initial_cases: [[u32; 3]; 5] = [
+            [1, 4, 8],      // standard block 0: rep2 > max_rep=1
+            [500, 1000, 8], // both hoisted
+            [500, 4, 8],    // only rep1 hoisted
+            [1, 500, 8],    // only rep2 hoisted
+            [0, 500, 8],    // pathological dict with zero rep1 + hoisted rep2
+        ];
+        let max_rep = 10usize;
+        let seq_patterns: [&[SequenceOut]; 6] = [
+            &[],
+            &[SequenceOut {
+                off_base: 42 + 3,
+                lit_len: 5,
+                match_len: 4,
+            }],
+            &[
+                SequenceOut {
+                    off_base: 42 + 3,
+                    lit_len: 5,
+                    match_len: 4,
+                },
+                SequenceOut {
+                    off_base: 99 + 3,
+                    lit_len: 3,
+                    match_len: 6,
+                },
+            ],
+            &[
+                SequenceOut {
+                    off_base: 42 + 3,
+                    lit_len: 5,
+                    match_len: 4,
+                },
+                SequenceOut {
+                    off_base: 99 + 3,
+                    lit_len: 3,
+                    match_len: 6,
+                },
+                SequenceOut {
+                    off_base: 17 + 3,
+                    lit_len: 2,
+                    match_len: 5,
+                },
+            ],
+            &[
+                SequenceOut {
+                    off_base: 42 + 3,
+                    lit_len: 5,
+                    match_len: 4,
+                },
+                SequenceOut {
+                    off_base: 1,
+                    lit_len: 0,
+                    match_len: 4,
+                },
+            ],
+            &[
+                SequenceOut {
+                    off_base: 42 + 3,
+                    lit_len: 5,
+                    match_len: 4,
+                },
+                SequenceOut {
+                    off_base: 99 + 3,
+                    lit_len: 3,
+                    match_len: 6,
+                },
+                SequenceOut {
+                    off_base: 1,
+                    lit_len: 0,
+                    match_len: 4,
+                },
+            ],
+        ];
+
+        for init in initial_cases {
+            for seqs in seq_patterns {
+                let mut o1 = init[0] as usize;
+                let mut o2 = init[1] as usize;
+                let mut o3 = init[2] as usize;
+                let mut saved1 = 0usize;
+                let mut saved2 = 0usize;
+                if o2 > max_rep {
+                    saved2 = o2;
+                    o2 = 0;
+                }
+                if o1 > max_rep {
+                    saved1 = o1;
+                    o1 = 0;
+                }
+                // Simulate the core loop updates (skipping swap when o2 == 0)
+                let mut active_seqs = Vec::new();
+                for &s in seqs {
+                    if s.off_base >= 4 {
+                        o3 = o2;
+                        o2 = o1;
+                        o1 = (s.off_base - 3) as usize;
+                        active_seqs.push(s);
+                    } else if s.lit_len == 0 && o2 > 0 {
+                        core::mem::swap(&mut o1, &mut o2);
+                        active_seqs.push(s);
+                    }
+                }
+                let restored = restore_hoisted_rep(&init, &active_seqs, o1, o2, o3, saved1, saved2);
+                let mut expected = RepCodes { rep: init };
+                for s in &active_seqs {
+                    expected.update(s.off_base, s.lit_len);
+                }
+                assert_eq!(
+                    restored, expected.rep,
+                    "restore_hoisted_rep mismatch for init={init:?} active_seqs={active_seqs:?}"
+                );
+            }
         }
     }
 }

@@ -13,7 +13,9 @@ use core::cell::Cell;
 
 use super::compress_params::CompressionParams;
 use super::hash::{PRIME_4, PRIME_5, PRIME_6, PRIME_7, PRIME_8, hash8};
-use super::match_state::{CompressedBlock, RepCodes, SequenceOut, prefill_hash_table_ext};
+use super::match_state::{
+    CompressedBlock, RepCodes, SequenceOut, prefill_hash_table_ext, restore_hoisted_rep,
+};
 
 /// Fast inline 8-byte XOR match length counter (used by attached-dict helpers
 /// and block-entry repcode checks).
@@ -317,6 +319,10 @@ fn compress_fast_core<const MLS: u32, const HLOG: u32, const IN_PREFIX: bool>(
             let hit0 = if IN_PREFIX {
                 let at0 = cand0_v.wrapping_sub(base);
                 if matches32_clamped(src, at0, word0) {
+                    debug_assert!(
+                        (at0 as usize) < ip0,
+                        "IN_PREFIX Fast hit0 at0={at0} >= ip0={ip0}"
+                    );
                     Some(at0 as usize)
                 } else {
                     None
@@ -346,6 +352,11 @@ fn compress_fast_core<const MLS: u32, const HLOG: u32, const IN_PREFIX: bool>(
             let hit1 = if IN_PREFIX {
                 let at1 = cand1_v.wrapping_sub(base);
                 if matches32_clamped(src, at1, word1) {
+                    debug_assert!(
+                        (at1 as usize) < ip0 + 1,
+                        "IN_PREFIX Fast hit1 at1={at1} >= ip0+1={}",
+                        ip0 + 1
+                    );
                     Some(at1 as usize)
                 } else {
                     None
@@ -797,14 +808,7 @@ pub(crate) fn compress_fast_dict_ext_into(
     };
 
     lit_pos = end_lit_pos;
-    if saved1 != 0 && r1 != 0 {
-        saved2 = saved1;
-    }
-    let final_rep = [
-        (if r1 != 0 { r1 } else { saved1 }) as u32,
-        (if r2 != 0 { r2 } else { saved2 }) as u32,
-        r3 as u32,
-    ];
+    let final_rep = restore_hoisted_rep(initial_rep, sequences, r1, r2, r3, saved1, saved2);
 
     let tail = win_src.len() - end_anchor;
     if tail > 0 {
@@ -955,6 +959,10 @@ fn compress_dfast_core<const MLS: u32, const HL: u32, const HS: u32, const IN_PR
             let lhit = if IN_PREFIX {
                 let at = idxl0.wrapping_sub(base);
                 if matches_cmov::<8>(src, at, &v0.to_le_bytes()) {
+                    debug_assert!(
+                        (at as usize) < ip,
+                        "IN_PREFIX DFast lhit at={at} >= ip={ip}"
+                    );
                     Some(at as usize)
                 } else {
                     None
@@ -984,6 +992,10 @@ fn compress_dfast_core<const MLS: u32, const HL: u32, const HS: u32, const IN_PR
             let shit = if IN_PREFIX {
                 let at = idxs0.wrapping_sub(base);
                 if matches_cmov::<4>(src, at, &(v0 as u32).to_le_bytes()) {
+                    debug_assert!(
+                        (at as usize) < ip,
+                        "IN_PREFIX DFast shit at={at} >= ip={ip}"
+                    );
                     Some(at as usize)
                 } else {
                     None
@@ -1068,6 +1080,10 @@ fn compress_dfast_core<const MLS: u32, const HL: u32, const HS: u32, const IN_PR
                 let l1_cand = if IN_PREFIX {
                     let at1 = hit_idxl1.wrapping_sub(base);
                     if matches_cmov::<8>(src, at1, &v1.to_le_bytes()) {
+                        debug_assert!(
+                            (at1 as usize) < ip1,
+                            "IN_PREFIX DFast l1_cand at1={at1} >= ip1={ip1}"
+                        );
                         Some(at1 as usize)
                     } else {
                         None
@@ -1497,14 +1513,7 @@ pub(crate) fn compress_dfast_dict_ext_into(
     };
 
     lit_pos = end_lit_pos;
-    if saved1 != 0 && r1 != 0 {
-        saved2 = saved1;
-    }
-    let final_rep = [
-        (if r1 != 0 { r1 } else { saved1 }) as u32,
-        (if r2 != 0 { r2 } else { saved2 }) as u32,
-        r3 as u32,
-    ];
+    let final_rep = restore_hoisted_rep(initial_rep, sequences, r1, r2, r3, saved1, saved2);
 
     let tail = win_src.len() - end_anchor;
     if tail > 0 {

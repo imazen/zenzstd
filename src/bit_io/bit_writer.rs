@@ -124,19 +124,6 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         self.bit_idx += full_bytes * 8;
     }
 
-    /// Flush byte-aligned pending bits, allow `f` to append bytes directly to
-    /// the underlying `Vec<u8>`, and advance `bit_idx` by the number of bytes
-    /// appended. Panics if not currently byte-aligned.
-    #[inline]
-    pub fn with_aligned_vec(&mut self, f: impl FnOnce(&mut Vec<u8>)) {
-        self.flush();
-        let vec = self.output.as_mut();
-        let before = vec.len();
-        f(vec);
-        let added = vec.len() - before;
-        self.bit_idx += added * 8;
-    }
-
     /// Write the lower `num_bits` from `bits` into the writer. `bits` *MUST* only contain zeroes in the upper bits outside of the `0..num_bits` range.
     pub fn write_bits(&mut self, bits: impl Into<u64>, num_bits: usize) {
         self.write_bits_64(bits.into(), num_bits);
