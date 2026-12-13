@@ -453,6 +453,15 @@ fn encode_block_after_match(
 ) -> [u32; 3] {
     let block_size = uncompressed_data.len() as u32;
 
+    #[cfg(debug_assertions)]
+    debug_verify_block_sequences(
+        uncompressed_data,
+        lit_buf,
+        seq_buf,
+        initial_rep,
+        Some(post_match_rep),
+    );
+
     // If no sequences were found, store as raw — unless a positive level has a
     // trained Huffman table already loaded (e.g., from a formatted dictionary),
     // in which case Treeless literals can still beat a raw block.
@@ -590,6 +599,103 @@ fn encode_block_after_match(
         }
 
         actual_rep.rep
+    }
+}
+
+/// Debug-only invariant checker for block literals, sequences, and repcode transitions.
+///
+/// Catches any encoder-side sequence corruption (invalid `match_len` / `off_base`,
+/// zero resolved offset, repcode drift, literal/match byte mismatch within the block,
+/// or block length mismatch) at the exact offending sequence during debug/test runs.
+#[cfg(debug_assertions)]
+fn debug_verify_block_sequences(
+    uncompressed: &[u8],
+    literals: &[u8],
+    sequences: &[crate::encoding::zstd_match::SequenceOut],
+    initial_rep: [u32; 3],
+    expected_post_rep: Option<[u32; 3]>,
+) {
+    let mut rep = RepCodes { rep: initial_rep };
+    let mut lit_pos = 0usize;
+    let mut out_pos = 0usize;
+
+    for (idx, seq) in sequences.iter().enumerate() {
+        let ll = seq.lit_len as usize;
+        let ml = seq.match_len as usize;
+        debug_assert!(
+            ml >= 3,
+            "seq[{idx}]: match_len {ml} < 3 (off_base={}, ll={ll})",
+            seq.off_base
+        );
+        debug_assert!(
+            seq.off_base >= 1,
+            "seq[{idx}]: off_base == 0 (ll={ll}, ml={ml})"
+        );
+        debug_assert!(
+            lit_pos + ll <= literals.len(),
+            "seq[{idx}]: literals overflow ({lit_pos} + {ll} > {})",
+            literals.len()
+        );
+        debug_assert!(
+            out_pos + ll + ml <= uncompressed.len(),
+            "seq[{idx}]: block overflow ({out_pos} + {ll} + {ml} > {})",
+            uncompressed.len()
+        );
+        debug_assert_eq!(
+            &literals[lit_pos..lit_pos + ll],
+            &uncompressed[out_pos..out_pos + ll],
+            "seq[{idx}]: literal bytes mismatch at out_pos={out_pos}"
+        );
+        lit_pos += ll;
+        let match_dst = out_pos + ll;
+
+        let actual_off = if seq.off_base > 3 {
+            (seq.off_base - 3) as usize
+        } else {
+            let rep_idx = (seq.off_base - 1) as usize;
+            rep.get_offset(rep_idx, seq.lit_len) as usize
+        };
+        debug_assert!(
+            actual_off >= 1,
+            "seq[{idx}]: resolved offset == 0 (off_base={}, ll={ll}, rep={:?})",
+            seq.off_base,
+            rep.rep
+        );
+        if actual_off <= match_dst {
+            // Within current block: verify every match byte (handling overlapping RLE/periodic copies).
+            let src_start = match_dst - actual_off;
+            for i in 0..ml {
+                let expected = uncompressed[src_start + (i % actual_off)];
+                let actual = uncompressed[match_dst + i];
+                debug_assert_eq!(
+                    actual, expected,
+                    "seq[{idx}]: match byte mismatch at +{i} (dst={match_dst}, off={actual_off}, ml={ml})"
+                );
+            }
+        }
+        rep.update(seq.off_base, seq.lit_len);
+        out_pos = match_dst + ml;
+    }
+
+    let trailing = literals.len() - lit_pos;
+    debug_assert_eq!(
+        out_pos + trailing,
+        uncompressed.len(),
+        "reconstructed block len {} != uncompressed len {}",
+        out_pos + trailing,
+        uncompressed.len()
+    );
+    debug_assert_eq!(
+        &literals[lit_pos..],
+        &uncompressed[out_pos..],
+        "trailing literals mismatch at out_pos={out_pos}"
+    );
+    if let Some(exp) = expected_post_rep {
+        debug_assert_eq!(
+            rep.rep, exp,
+            "post_match_rep {:?} != replayed rep {:?}",
+            exp, rep.rep
+        );
     }
 }
 

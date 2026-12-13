@@ -3198,7 +3198,8 @@ pub fn decode_and_execute_sequences(
     let literals_len = literals_buffer.len();
     let window_base = buffer.buffer.drain_pos;
     let window_size = buffer.window_size;
-    let block_limit = buffer.buffer.pos + crate::common::MAX_BLOCK_SIZE as usize;
+    let block_max_size = window_size.min(crate::common::MAX_BLOCK_SIZE as usize);
+    let block_limit = buffer.buffer.pos + block_max_size;
 
     decode_and_execute_sequences_to_slice(
         section,

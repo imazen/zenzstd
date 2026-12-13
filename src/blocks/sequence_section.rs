@@ -117,6 +117,7 @@ impl SequencesHeader {
         match source[0] {
             0 => {
                 self.num_sequences = 0;
+                self.modes = None;
                 bytes_read += 1;
             }
             1..=127 => {
@@ -126,8 +127,12 @@ impl SequencesHeader {
                         got: source.len(),
                     });
                 }
+                let mode_byte = source[1];
+                if (mode_byte & 0x03) != 0 {
+                    return Err(SequencesHeaderParseError::ReservedBitsSet { byte: mode_byte });
+                }
                 self.num_sequences = u32::from(source[0]);
-                self.modes = Some(CompressionModes(source[1]));
+                self.modes = Some(CompressionModes(mode_byte));
                 bytes_read += 2;
             }
             128..=254 => {
@@ -146,8 +151,14 @@ impl SequencesHeader {
                             got: source.len(),
                         });
                     }
-                    self.modes = Some(CompressionModes(source[2]));
+                    let mode_byte = source[2];
+                    if (mode_byte & 0x03) != 0 {
+                        return Err(SequencesHeaderParseError::ReservedBitsSet { byte: mode_byte });
+                    }
+                    self.modes = Some(CompressionModes(mode_byte));
                     bytes_read += 1;
+                } else {
+                    self.modes = None;
                 }
             }
             255 => {
@@ -157,8 +168,12 @@ impl SequencesHeader {
                         got: source.len(),
                     });
                 }
+                let mode_byte = source[3];
+                if (mode_byte & 0x03) != 0 {
+                    return Err(SequencesHeaderParseError::ReservedBitsSet { byte: mode_byte });
+                }
                 self.num_sequences = u32::from(source[1]) + (u32::from(source[2]) << 8) + 0x7F00;
-                self.modes = Some(CompressionModes(source[3]));
+                self.modes = Some(CompressionModes(mode_byte));
                 bytes_read += 4;
             }
         }

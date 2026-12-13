@@ -160,11 +160,21 @@ impl Dictionary {
         let offset3 = raw_tables[8..12].try_into().expect("len checked above");
         let offset3 = u32::from_le_bytes(offset3);
 
+        let raw_content = &raw_tables[12..];
+        for (index, &offset) in [offset1, offset2, offset3].iter().enumerate() {
+            if offset == 0 || (offset as usize) > raw_content.len() {
+                return Err(DictionaryDecodeError::InvalidOffsetHistory {
+                    index,
+                    offset,
+                    content_len: raw_content.len(),
+                });
+            }
+        }
+
         new_dict.offset_hist[0] = offset1;
         new_dict.offset_hist[1] = offset2;
         new_dict.offset_hist[2] = offset3;
 
-        let raw_content = &raw_tables[12..];
         new_dict.dict_content.extend(raw_content);
 
         Ok(new_dict)

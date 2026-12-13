@@ -573,6 +573,7 @@ pub mod encode_corpus;
 pub mod fuzz_regressions;
 #[cfg(feature = "std")]
 pub mod level_roundtrip;
+pub mod ref_audit_unit;
 
 #[cfg(feature = "std")]
 #[test]
@@ -644,7 +645,7 @@ fn window_limit_enforced_on_init_and_reset() {
             dec.decode_blocks(&mut src, BlockDecodingStrategy::All)
                 .unwrap()
         );
-        assert_eq!(dec.collect().unwrap(), &[]);
+        assert!(dec.collect().unwrap().is_empty());
     }
     {
         let mut dec = FrameDecoder::new();
@@ -661,7 +662,7 @@ fn window_limit_enforced_on_init_and_reset() {
                 dec.decode_blocks(&mut src, BlockDecodingStrategy::All)
                     .unwrap()
             );
-            assert_eq!(dec.collect().unwrap(), &[]);
+            assert!(dec.collect().unwrap().is_empty());
 
             let mut src = frame;
             dec.init(&mut src)
@@ -670,7 +671,7 @@ fn window_limit_enforced_on_init_and_reset() {
                 dec.decode_blocks(&mut src, BlockDecodingStrategy::All)
                     .unwrap()
             );
-            assert_eq!(dec.collect().unwrap(), &[]);
+            assert!(dec.collect().unwrap().is_empty());
         }
     }
 

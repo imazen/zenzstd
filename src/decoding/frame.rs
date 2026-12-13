@@ -29,6 +29,11 @@ pub fn read_frame_header(mut r: impl Read) -> Result<(FrameHeader, u8), ReadFram
     r.read_exact(&mut buf[0..1])
         .map_err(err::FrameDescriptorReadError)?;
     let desc = FrameDescriptor(buf[0]);
+    if desc.reserved_flag() {
+        return Err(err::InvalidFrameDescriptor(
+            FrameDescriptorError::ReservedBitSet,
+        ));
+    }
 
     bytes_read += 1;
 
@@ -123,6 +128,12 @@ pub(crate) fn read_frame_header_slice(
     }
 
     let desc = FrameDescriptor(data[4]);
+    if desc.reserved_flag() {
+        *src = &data[5..];
+        return Err(err::InvalidFrameDescriptor(
+            FrameDescriptorError::ReservedBitSet,
+        ));
+    }
     let mut pos = 5usize;
 
     let window_descriptor = if !desc.single_segment_flag() {
@@ -344,7 +355,6 @@ impl FrameDescriptor {
 
     /// This bit is reserved for some future feature, a compliant decoder **must ensure**
     /// that this value is set to zero.
-    #[expect(dead_code)]
     pub fn reserved_flag(&self) -> bool {
         ((self.0 >> 3) & 0x1) == 1
     }

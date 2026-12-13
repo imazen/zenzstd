@@ -28,12 +28,12 @@ fn test_dict_parsing() {
     ];
     raw.extend(&raw_tables[..]);
 
-    //offset history 3,10,0x00ABCDEF
+    // offset history: RFC 8878 §5 requires 1 <= offset <= dict_content.len() (25).
     raw.extend(vec![3, 0, 0, 0]);
     raw.extend(vec![10, 0, 0, 0]);
-    raw.extend(vec![0xEF, 0xCD, 0xAB, 0]);
+    raw.extend(vec![25, 0, 0, 0]);
 
-    //just some random bytes
+    //just some random bytes (len = 25)
     let raw_content = vec![
         1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 1, 1, 123, 3, 234, 23, 234, 34, 23, 234, 34, 34, 234, 234,
     ];
@@ -55,13 +55,31 @@ fn test_dict_parsing() {
         );
     }
 
-    if !dict.offset_hist.eq(&[3, 10, 0x00ABCDEF]) {
+    if !dict.offset_hist.eq(&[3, 10, 25]) {
         panic!(
             "offset history did not get parsed correctly. Is: {:?}, Should be: {:?}",
             dict.offset_hist,
-            [3, 10, 0x00ABCDEF]
+            [3, 10, 25]
         );
     }
+
+    // Out-of-range offset (> dict_content.len()) must be rejected per RFC 8878 §5.
+    let mut bad_offset = raw.clone();
+    let rep3_pos = bad_offset.len() - raw_content.len() - 4;
+    bad_offset[rep3_pos..rep3_pos + 4].copy_from_slice(&0x00AB_CDEFu32.to_le_bytes());
+    assert!(
+        matches!(
+            Dictionary::decode_dict(&bad_offset),
+            Err(
+                crate::decoding::errors::DictionaryDecodeError::InvalidOffsetHistory {
+                    index: 2,
+                    offset: 0x00AB_CDEF,
+                    content_len: 25,
+                }
+            )
+        ),
+        "out-of-range dict repeat offset must be rejected"
+    );
 
     // test magic num checking
     raw[0] = 1;

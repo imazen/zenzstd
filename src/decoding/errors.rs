@@ -11,7 +11,11 @@ use core::fmt;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum FrameDescriptorError {
-    InvalidFrameContentSizeFlag { got: u8 },
+    InvalidFrameContentSizeFlag {
+        got: u8,
+    },
+    /// Reserved bit 3 (`0x08`) of `Frame_Header_Descriptor` was non-zero (RFC 8878 §3.1.1.1.1.4).
+    ReservedBitSet,
 }
 
 impl fmt::Display for FrameDescriptorError {
@@ -21,6 +25,9 @@ impl fmt::Display for FrameDescriptorError {
                 f,
                 "Invalid Frame_Content_Size_Flag; Is: {got}, Should be one of: 0, 1, 2, 3"
             ),
+            Self::ReservedBitSet => {
+                write!(f, "Reserved bit 3 of Frame_Header_Descriptor must be zero")
+            }
         }
     }
 }
@@ -443,6 +450,12 @@ pub enum DictionaryDecodeError {
     MissingOffsetHistory {
         got: usize,
     },
+    /// A repeat offset in a formatted dictionary is `0` or exceeds `dict_content.len()` (RFC 8878 §5).
+    InvalidOffsetHistory {
+        index: usize,
+        offset: u32,
+        content_len: usize,
+    },
     FSETableError(FSETableError),
     HuffmanTableError(HuffmanTableError),
 }
@@ -478,6 +491,16 @@ impl core::fmt::Display for DictionaryDecodeError {
                 write!(
                     f,
                     "Dictionary tables consumed all input; need 12 more bytes for rep-offset history (got {got} remaining)"
+                )
+            }
+            DictionaryDecodeError::InvalidOffsetHistory {
+                index,
+                offset,
+                content_len,
+            } => {
+                write!(
+                    f,
+                    "Dictionary repeat offset[{index}] = {offset} is out of range 1..={content_len}"
                 )
             }
             DictionaryDecodeError::FSETableError(e) => write!(f, "{e:?}"),
@@ -951,7 +974,14 @@ impl core::fmt::Display for LiteralsSectionType {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SequencesHeaderParseError {
-    NotEnoughBytes { need_at_least: u8, got: usize },
+    NotEnoughBytes {
+        need_at_least: u8,
+        got: usize,
+    },
+    /// Reserved bits 1..0 of `Symbol_Compression_Modes` were non-zero (RFC 8878 §3.1.1.3.2.1.1).
+    ReservedBitsSet {
+        byte: u8,
+    },
 }
 
 impl CoreError for SequencesHeaderParseError {}
@@ -963,6 +993,12 @@ impl core::fmt::Display for SequencesHeaderParseError {
                 write!(
                     f,
                     "source must have at least {need_at_least} bytes to parse header; got {got} bytes",
+                )
+            }
+            SequencesHeaderParseError::ReservedBitsSet { byte } => {
+                write!(
+                    f,
+                    "reserved bits 1..0 of Symbol_Compression_Modes must be zero (got 0x{byte:02X})",
                 )
             }
         }

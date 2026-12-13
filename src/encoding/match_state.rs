@@ -238,7 +238,7 @@ impl MatchCandidate {
 // ---------------------------------------------------------------------------
 
 /// Try to find a repcode match at position `pos` in `src`.
-/// Returns the best repcode match (longest), or None.
+/// Returns the best repcode match (longest) with offset `<= window_size`, or None.
 #[inline]
 pub fn try_repcodes(
     src: &[u8],
@@ -246,6 +246,7 @@ pub fn try_repcodes(
     rep: &RepCodes,
     min_match: u32,
     lit_len: u32,
+    window_size: usize,
 ) -> Option<MatchCandidate> {
     let remaining = src.len() - pos;
     if remaining < min_match as usize {
@@ -262,7 +263,7 @@ pub fn try_repcodes(
 
     for rep_idx in 0..3 {
         let offset = rep.get_offset(rep_idx, lit_len);
-        if offset == 0 || (offset as usize) > pos {
+        if offset == 0 || (offset as usize) > pos || (offset as usize) > window_size {
             continue;
         }
         let ref_pos = pos - offset as usize;
@@ -441,7 +442,7 @@ pub fn search_hash_chain_ext(
     }
 
     // First check repcodes
-    let mut best = try_repcodes(src, pos, rep, min_match as u32, lit_len);
+    let mut best = try_repcodes(src, pos, rep, min_match as u32, lit_len, window_size);
 
     // Catch up: insert positions from next_to_update to pos
     let mut idx = *next_to_update;
