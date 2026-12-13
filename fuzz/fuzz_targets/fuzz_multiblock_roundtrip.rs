@@ -38,6 +38,20 @@ enum Segment {
     },
     /// Explicit cross-block back-reference copy at a fuzzer-chosen distance.
     BackCopy { dist: u32, len: u16 },
+    /// Short-token high-sequence-density segment (can exceed 32,512 / 32,768
+    /// sequences in a single 128 KiB block at min_match == 3 or 4).
+    HighSeqDensity {
+        token_len_3: bool,
+        seed: u16,
+        len_units: u16,
+    },
+    /// Zero-litlen repcode chain alternating 3 distinct 8-byte patterns.
+    ZeroLitRepChain {
+        a: [u8; 8],
+        b: [u8; 8],
+        c: [u8; 8],
+        len_units: u16,
+    },
     /// Raw fuzzer bytes.
     Literal(Vec<u8>),
 }
@@ -148,6 +162,57 @@ fn expand_segments(segments: &[Segment], max_len: usize) -> Vec<u8> {
                     out.push(b);
                 }
             }
+            Segment::HighSeqDensity {
+                token_len_3,
+                seed,
+                len_units,
+            } => {
+                let len = ((*len_units as usize) * 3 + 1024).min(192 * 1024).min(rem);
+                let tok_len = if *token_len_3 { 3usize } else { 4usize };
+                let n_tokens = 192usize;
+                let base_start = out.len();
+                out.reserve(len);
+                let s0 = *seed as usize;
+                for t in 0..n_tokens {
+                    if out.len() - base_start + tok_len > len {
+                        break;
+                    }
+                    let v = t.wrapping_add(s0);
+                    out.push(v as u8);
+                    out.push((v.wrapping_mul(7).wrapping_add(13)) as u8);
+                    out.push((v ^ 0x5A) as u8);
+                    if tok_len == 4 {
+                        out.push((v.wrapping_mul(31).wrapping_add(3)) as u8);
+                    }
+                }
+                let mut idx = (s0 % n_tokens).max(1);
+                while out.len() - base_start < len {
+                    idx = (idx.wrapping_mul(53).wrapping_add(17)) % n_tokens;
+                    let src = base_start + idx * tok_len;
+                    let take = tok_len.min(len - (out.len() - base_start));
+                    if src + take <= out.len() {
+                        for k in 0..take {
+                            let b = out[src + k];
+                            out.push(b);
+                        }
+                    } else {
+                        out.push(idx as u8);
+                    }
+                }
+            }
+            Segment::ZeroLitRepChain { a, b, c, len_units } => {
+                let len = ((*len_units as usize) * 3 + 64).min(192 * 1024).min(rem);
+                let start = out.len();
+                out.reserve(len);
+                let pats: [&[u8; 8]; 5] = [a, b, c, b, a];
+                let mut step = 0usize;
+                while out.len() - start < len {
+                    let pat = pats[step % pats.len()];
+                    let take = pat.len().min(len - (out.len() - start));
+                    out.extend_from_slice(&pat[..take]);
+                    step += 1;
+                }
+            }
             Segment::Literal(bytes) => {
                 let take = bytes.len().min(rem);
                 out.extend_from_slice(&bytes[..take]);
@@ -201,9 +266,18 @@ fuzz_target!(|input: MultiblockInput| {
     let mut dec = Decompressor::new();
 
     if streaming {
+        let mid_flush = (input.flags & 16) != 0;
         let mut compressed = Vec::new();
         let mut enc = stream::Encoder::new(&mut compressed, level).with_content_checksum(checksum);
-        enc.write_all(&data).expect("streaming write must succeed");
+        if mid_flush && !data.is_empty() {
+            let chunk = ((input.level2 as usize) * 257).clamp(1, 16_384);
+            for part in data.chunks(chunk) {
+                enc.write_all(part).expect("streaming write must succeed");
+                enc.flush().expect("streaming flush must succeed");
+            }
+        } else {
+            enc.write_all(&data).expect("streaming write must succeed");
+        }
         enc.finish().expect("streaming finish must succeed");
         verify_both(
             &data,
