@@ -225,6 +225,12 @@ impl OptState {
     }
 
     fn lit_length_price(&self, lit_length: u32) -> i32 {
+        // Mirror C zstd's `ZSTD_litLengthPrice`: `ZSTD_BLOCKSIZE_MAX` (128 KiB)
+        // cannot be represented as an LL code (`MAX_LL = 35`), so price it 1 bit
+        // above `131_071` rather than indexing past `LL_BITS`.
+        if lit_length >= 131_072 {
+            return BITCOST_MULTIPLIER + self.lit_length_price(131_071);
+        }
         let ll_c = ll_code(lit_length);
         (LL_BITS[ll_c as usize] as i32) * BITCOST_MULTIPLIER + self.lit_length_sum_base_price
             - weight(self.lit_length_freq[ll_c as usize], self.opt_level)
@@ -1068,6 +1074,17 @@ mod tests {
                     assert_eq!(c_decoded, *data, "C zstd mismatch on {name} L{level}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn lit_length_price_at_block_max_does_not_panic() {
+        for opt_level in [0, 2] {
+            let mut state = super::OptState::new(opt_level);
+            state.init_from_source(b"sample bytes for frequency table");
+            let p_max_m1 = state.lit_length_price(131_071);
+            let p_max = state.lit_length_price(131_072);
+            assert_eq!(p_max, p_max_m1 + super::BITCOST_MULTIPLIER);
         }
     }
 }

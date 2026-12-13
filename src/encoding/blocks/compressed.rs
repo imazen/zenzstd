@@ -469,22 +469,27 @@ fn encode_sequences_out_precomputed(
 }
 
 fn encode_seqnum(seqnum: usize, writer: &mut BitWriter<impl AsMut<Vec<u8>>>) {
-    const UPPER_LIMIT: usize = 0xFFFF + 0x7F00;
+    // RFC 8878 §3.1.1.3.2.1 ("Number_of_Sequences"):
+    // - 1..=127: 1 byte (`byte0`)
+    // - 128..=32511 (0x7EFF): 2 bytes (`((n >> 8) | 0x80)`, `n & 0xFF`)
+    // - 32512..=98047 (0x7F00..=0xFFFF + 0x7F00): 3 bytes (`0xFF`, little-endian u16 `n - 0x7F00`)
+    const LONG_NB_SEQ: usize = 0x7F00;
+    const UPPER_LIMIT: usize = 0xFFFF + LONG_NB_SEQ;
     match seqnum {
         1..=127 => writer.write_bits(seqnum as u32, 8),
-        128..=0x7FFF => {
+        128..=0x7EFF => {
             let upper = ((seqnum >> 8) | 0x80) as u8;
             let lower = seqnum as u8;
             writer.write_bits(upper, 8);
             writer.write_bits(lower, 8);
         }
-        0x8000..=UPPER_LIMIT => {
-            let encode = seqnum - 0x7F00;
-            let upper = (encode >> 8) as u8;
+        LONG_NB_SEQ..=UPPER_LIMIT => {
+            let encode = seqnum - LONG_NB_SEQ;
             let lower = encode as u8;
+            let upper = (encode >> 8) as u8;
             writer.write_bits(255u8, 8);
-            writer.write_bits(upper, 8);
             writer.write_bits(lower, 8);
+            writer.write_bits(upper, 8);
         }
         _ => unreachable!(),
     }
@@ -1602,6 +1607,154 @@ mod tests {
                     .unwrap_or_else(|e| panic!("Our decoder failed at L{level} {size}B: {e:?}"));
                 assert_eq!(data, decoded, "mismatch at L{level} {size}B");
             }
+        }
+    }
+
+    /// Exhaustively verify `encode_seqnum` across the entire RFC 8878
+    /// `Number_of_Sequences` range (`1..=98_047`, i.e., `1..=0xFFFF + 0x7F00`).
+    ///
+    /// Guards both halves of the RFC 8878 §3.1.1.3.2.1 regression:
+    /// 1. `0x7F00..=0x7FFF` (32,512..=32,767) must use the 3-byte `0xFF` form
+    ///    (not the 2-byte form whose leading byte collided with `0xFF`).
+    /// 2. `0x7F00..=0x17EFF` must write `seqnum - 0x7F00` in little-endian order
+    ///    (`lower` then `upper`), not big-endian.
+    #[test]
+    fn encode_seqnum_exhaustive_rfc8878_roundtrip() {
+        use crate::blocks::sequence_section::SequencesHeader;
+
+        // Exact wire vectors at every boundary.
+        let exact_vectors: &[(usize, &[u8])] = &[
+            (1, &[0x01]),
+            (127, &[0x7F]),
+            (128, &[0x80, 0x80]),
+            (255, &[0x80, 0xFF]),
+            (256, &[0x81, 0x00]),
+            (0x7EFF, &[0xFE, 0xFF]),       // 32,511: max 2-byte form
+            (0x7F00, &[0xFF, 0x00, 0x00]), // 32,512: min 3-byte form
+            (0x7F01, &[0xFF, 0x01, 0x00]), // 32,513: LE check
+            (0x7FFF, &[0xFF, 0xFF, 0x00]), // 32,767: top of old 2-byte overlap
+            (0x8000, &[0xFF, 0x00, 0x01]), // 32,768: LE check (old code wrote FF 01 00)
+            (0x8001, &[0xFF, 0x01, 0x01]), // 32,769
+            (33_705, &[0xFF, 0xA9, 0x04]), // representative > 32,768 count (0x04A9 + 0x7F00)
+            (43_690, &[0xFF, 0xAA, 0x2B]), // max seqs in 128 KiB block with ML=3
+            (0xFFFF + 0x7F00, &[0xFF, 0xFF, 0xFF]),
+        ];
+        for &(n, expected) in exact_vectors {
+            let mut buf = Vec::new();
+            let mut w = BitWriter::from(&mut buf);
+            encode_seqnum(n, &mut w);
+            w.flush();
+            assert_eq!(buf.as_slice(), expected, "wire encoding mismatch for n={n}");
+        }
+
+        // Exhaustive round-trip against SequencesHeader::parse_from_header for all 1..=98_047.
+        let mut buf = Vec::with_capacity(4);
+        for n in 1..=(0xFFFF + 0x7F00) {
+            buf.clear();
+            {
+                let mut w = BitWriter::from(&mut buf);
+                encode_seqnum(n, &mut w);
+                w.flush();
+            }
+            let expected_len = if n < 128 {
+                1
+            } else if n < 0x7F00 {
+                2
+            } else {
+                3
+            };
+            assert_eq!(buf.len(), expected_len, "byte length mismatch for n={n}");
+            // Append dummy CompressionModes byte required by SequencesHeader::parse_from_header.
+            buf.push(0);
+            let mut hdr = SequencesHeader::new();
+            let consumed = hdr
+                .parse_from_header(&buf)
+                .unwrap_or_else(|e| panic!("parse_from_header failed for n={n}: {e:?}"));
+            assert_eq!(consumed as usize, expected_len + 1, "consumed bytes n={n}");
+            assert_eq!(hdr.num_sequences as usize, n, "decoded count n={n}");
+        }
+    }
+
+    /// Direct block-encoder interop test against both `zenzstd` and C `libzstd`
+    /// at exact high-sequence-count boundaries (`32_511`, `32_512`, `32_513`,
+    /// `32_767`, `32_768`, `32_769`, `33_705`, and `43_690` = max for 128 KiB).
+    #[test]
+    fn encode_compressed_block_high_sequence_counts_c_zstd_interop() {
+        use crate::encoding::block_header::BlockHeader;
+        use crate::encoding::frame_header::FrameHeader;
+        use crate::encoding::zstd_match::SequenceOut;
+
+        for &n_seqs in &[
+            32_511usize,
+            32_512,
+            32_513,
+            32_767,
+            32_768,
+            32_769,
+            33_705,
+            43_690,
+        ] {
+            // 1 initial literal ('A') followed by `n_seqs` matches of length 3 at offset 1
+            // (all-'A' payload of length `1 + 3 * n_seqs <= 131_071 < 128 KiB`).
+            let total_len = 1 + 3 * n_seqs;
+            assert!(total_len <= 131_072);
+            let expected = alloc::vec![b'A'; total_len];
+
+            let mut seqs = Vec::with_capacity(n_seqs);
+            seqs.push(SequenceOut {
+                off_base: 4, // real offset 1
+                lit_len: 1,
+                match_len: 3,
+            });
+            for _ in 1..n_seqs {
+                seqs.push(SequenceOut {
+                    off_base: 4, // real offset 1 (valid even with lit_len == 0)
+                    lit_len: 0,
+                    match_len: 3,
+                });
+            }
+
+            let mut frame = Vec::new();
+            let fh = FrameHeader {
+                frame_content_size: Some(total_len as u64),
+                single_segment: true,
+                content_checksum: false,
+                dictionary_id: None,
+                window_size: None,
+            };
+            fh.serialize(&mut frame);
+
+            let mut block_payload = Vec::new();
+            let mut entropy = EntropyScratch::new();
+            let ok = encode_compressed_block_checked(
+                b"A",
+                &seqs,
+                &mut entropy,
+                &mut block_payload,
+                total_len,
+                false,
+            );
+            assert!(ok, "expected compressed block for n_seqs={n_seqs}");
+
+            let bh = BlockHeader {
+                last_block: true,
+                block_type: crate::blocks::block::BlockType::Compressed,
+                block_size: block_payload.len() as u32,
+            };
+            bh.serialize(&mut frame);
+            frame.extend_from_slice(&block_payload);
+
+            // Verify with zenzstd's own decoder.
+            let mut dec = crate::decoding::FrameDecoder::new();
+            let mut decoded = Vec::with_capacity(total_len + 64);
+            dec.decode_all_to_vec(&frame, &mut decoded)
+                .unwrap_or_else(|e| panic!("zenzstd decode failed at n_seqs={n_seqs}: {e:?}"));
+            assert_eq!(decoded, expected, "zenzstd mismatch at n_seqs={n_seqs}");
+
+            // Verify with C libzstd reference decoder.
+            let c_decoded = zstd::stream::decode_all(frame.as_slice())
+                .unwrap_or_else(|e| panic!("C libzstd decode failed at n_seqs={n_seqs}: {e}"));
+            assert_eq!(c_decoded, expected, "C libzstd mismatch at n_seqs={n_seqs}");
         }
     }
 }
