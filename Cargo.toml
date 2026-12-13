@@ -110,6 +110,18 @@ required-features = ["std"]
 name = "encoder_integrity"
 required-features = ["std"]
 
+[[test]]
+name = "ref_audit_repros"
+required-features = ["std"]
+
+[[test]]
+name = "wire_format_boundaries"
+required-features = ["std"]
+
+[[test]]
+name = "adversarial_regimes"
+required-features = ["std"]
+
 [[example]]
 name = "byte_identity"
 required-features = ["std"]
