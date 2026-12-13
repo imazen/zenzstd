@@ -2129,14 +2129,19 @@ pub(crate) fn compress_row_attached_dict_into(
 // ---------------------------------------------------------------------------
 
 /// Marks a binary-tree node as "inserted into the hash chain but not yet
-/// sorted into the tree". Stored in a position's *larger* child slot. Matches
-/// C zstd's `ZSTD_DUBT_UNSORTED_MARK == 1` in `zstd_compress_internal.h`.
+/// sorted into the tree". Stored in a position's *larger* child slot.
+///
+/// C `libzstd` uses `ZSTD_DUBT_UNSORTED_MARK == 1` together with a 2-based
+/// `ZSTD_WINDOW_START_INDEX = 2` so real positions never equal `1`. Because
+/// `zenzstd`'s `BinaryTree` indexes positions from `0`, we use `u32::MAX`
+/// (unreachable by any real buffer position `< 1 << 29` and never produced by
+/// `saturating_sub` in [`BinaryTree::reduce`]) so live indices never collide
+/// with the sentinel.
 ///
 /// Dict-prefix positions are seeded as unsorted chains by
 /// [`prefill_binary_tree`] (cheap, O(n)); the search lazily sorts them into the
-/// tree on first use via [`BinaryTree::sort_unsorted_chain`], exactly as
-/// `ZSTD_DUBT_findBestMatch` does. A real index that happens to equal `1`
-/// is handled the same way C handles the collision: harmlessly re-sorted.
+/// tree on first use via [`BinaryTree::sort_unsorted_chain`], matching
+/// `ZSTD_DUBT_findBestMatch`.
 const DUBT_UNSORTED_MARK: u32 = u32::MAX;
 
 // ---------------------------------------------------------------------------
