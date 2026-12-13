@@ -11,6 +11,21 @@ breaking changes bump the minor version.
 ### QUEUED BREAKING CHANGES
 - None yet.
 
+## [0.2.2] - 2026-12-13
+
+Critical correctness patch fixing RFC 8878 `Number_of_Sequences` frame corruption on compressed blocks with `>= 32,512` sequences (`0.2.1` has been yanked), plus a defensive `lit_length_price` block-maximum guard and expanded multi-block round-trip regression coverage. Zero public API changes (`202/202` semver checks pass vs `0.2.1`).
+
+### Fixed
+- **RFC 8878 §3.1.1.3.2.1 `Number_of_Sequences` frame corruption for `>= 32,512` sequences (`a230be0`, #25):**
+  - Narrowed the 2-byte sequence-count match arm in `encoding::blocks::compressed::encode_seqnum` from `128..=0x7FFF` to `128..=0x7EFF` (`32,511`). Previously, counts in `0x7F00..=0x7FFF` (`32,512..=32,767`) emitted leading byte `0xFF` with only one trailing byte, colliding with RFC 8878's 3-byte sentinel and misaligning the sequence header by 1 byte.
+  - Fixed the 3-byte encoding for counts `>= 0x8000` (`32,768..=98,047`) to emit `(seqnum - 0x7F00)` in little-endian byte order (`[0xFF, lower, upper]`) rather than big-endian (`[0xFF, upper, lower]`), matching RFC 8878, C `libzstd`, and `SequencesHeader::parse_from_header`.
+  - Affects any 128 KiB compressed block emitting `>= 32,512` sequences (primarily `BtUltra` / `BtUltra2` with `min_match == 3`: L18–L22 on `> 256 KiB` inputs and L14–L22 on `<= 256 KiB` inputs; also reachable with `min_match == 4` at L13–L22). Blocks with `< 32,512` sequences are bit-identical to `0.2.1`.
+- **Defensive `lit_length_price` upper-bound guard (`a230be0`, #25):** Guarded `lit_length >= 131_072` (`ZSTD_BLOCKSIZE_MAX`) in `OptState::lit_length_price` to match C `libzstd`'s `ZSTD_litLengthPrice`, preventing an out-of-bounds index into `LL_BITS[..36]` when evaluating a full-block literal run.
+
+### Testing
+- Added five deterministic, zero-binary regression tests covering exhaustive `1..=98,047` `encode_seqnum` RFC 8878 round-trip, direct compressed-block C `libzstd` interop across `32,511..=43,690` sequences, the `lit_length_price` `131_072` guard, end-to-end `0x7F00..=0x7FFF` and `>= 0x8000` blocks across L1–L22 (streaming + raw/formatted dictionaries), and an all-size-table property sweep (`<= 16 KiB` through multi-block `> 256 KiB`) verified against both `zenzstd` and C `libzstd` (`a230be0`, #25).
+- Added five deterministic 1 MiB regression inputs (Raw-fallback, near repeats at two distances, two noisy 16-bit image planes) across levels `-7..=22` and named presets (checksums on/off), plus strict manifest-replay verification in `examples/byte_identity.rs` (`a1afdf4`, #24).
+
 ## [0.2.1] - 2026-12-10
 
 Critical correctness patch fixing silent data corruption on Raw-block fallback across all compression levels (`0.2.0` has been yanked), alongside five additional encoder edge-case fixes and differential C `libzstd` fuzzing hardening. Zero public API changes (`196/196` semver checks pass vs `0.2.0`).

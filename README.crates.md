@@ -29,7 +29,7 @@ Originally forked from Moritz Borcherding's well-maintained [`ruzstd`](https://c
 
 ```toml
 [dependencies]
-zenzstd = "0.2.1"
+zenzstd = "0.2.2"
 ```
 
 For isolated in-memory calls, use the crate-root [`compress`](https://docs.rs/zenzstd/latest/zenzstd/fn.compress.html) and [`decompress`](https://docs.rs/zenzstd/latest/zenzstd/fn.decompress.html) helpers (works in both `std` and `no_std + alloc`):
@@ -137,7 +137,7 @@ For `no_std + alloc`, disable default features (optionally re-enabling `simd`):
 
 ```toml
 [dependencies]
-zenzstd = { version = "0.2.1", default-features = false, features = ["simd"] }
+zenzstd = { version = "0.2.2", default-features = false, features = ["simd"] }
 ```
 
 ## Safety & Supply Chain
@@ -146,7 +146,7 @@ The entire `zenzstd` crate is unconditionally `#![forbid(unsafe_code)]` — zero
 
 ### Production Supply Chain
 
-100% Imazen direct `[dependencies]` (3 direct, 8 transitive total; dev/test/bench dependencies excluded):
+100% Imazen direct `[dependencies]` (3 direct, 9 total; dev/test/bench dependencies excluded):
 
 - **Always (`no_std + alloc`):** [`enough`](https://crates.io/crates/enough) (`0.4`, zero-dep cooperative cancellation trait; `#![forbid(unsafe_code)]`).
 - **Optional (`simd`, default on):** [`archmage`](https://crates.io/crates/archmage) and [`magetypes`](https://crates.io/crates/magetypes) (Imazen token-gated runtime SIMD dispatch; never exposed in `zenzstd`'s public API).
