@@ -2137,7 +2137,7 @@ pub(crate) fn compress_row_attached_dict_into(
 /// tree on first use via [`BinaryTree::sort_unsorted_chain`], exactly as
 /// `ZSTD_DUBT_findBestMatch` does. A real index that happens to equal `1`
 /// is handled the same way C handles the collision: harmlessly re-sorted.
-const DUBT_UNSORTED_MARK: u32 = 1;
+const DUBT_UNSORTED_MARK: u32 = u32::MAX;
 
 // ---------------------------------------------------------------------------
 // Lazy skipping constant (from C zstd)
@@ -2587,6 +2587,8 @@ impl BinaryTree {
         let (smaller_idx, larger_idx) = self.children_idx(curr as u32);
         let mut smaller_slot = smaller_idx;
         let mut larger_slot = larger_idx;
+        let mut terminate_smaller = true;
+        let mut terminate_larger = true;
         // The unsorted node's sorted successor is reached through tree[smaller].
         let mut candidate = self.tree[smaller_idx] as usize;
 
@@ -2620,7 +2622,7 @@ impl BinaryTree {
                 self.tree[smaller_slot] = candidate as u32;
                 common_len_smaller = match_len;
                 if candidate <= bt_low {
-                    smaller_slot = larger_idx; // dummy: overwritten below
+                    terminate_smaller = false;
                     break;
                 }
                 smaller_slot = child_larger_idx;
@@ -2630,7 +2632,7 @@ impl BinaryTree {
                 self.tree[larger_slot] = candidate as u32;
                 common_len_larger = match_len;
                 if candidate <= bt_low {
-                    larger_slot = smaller_idx; // dummy: overwritten below
+                    terminate_larger = false;
                     break;
                 }
                 larger_slot = child_smaller_idx;
@@ -2639,8 +2641,12 @@ impl BinaryTree {
             depth -= 1;
         }
 
-        self.tree[smaller_slot] = 0;
-        self.tree[larger_slot] = 0;
+        if terminate_smaller {
+            self.tree[smaller_slot] = 0;
+        }
+        if terminate_larger {
+            self.tree[larger_slot] = 0;
+        }
     }
 
     /// Walk the unsorted candidate chain reachable from `head` and sort every
@@ -3017,7 +3023,8 @@ fn search_binary_tree(
     bt.update_tree(src, pos, min_match);
 
     // Check repcodes first (they're free to encode)
-    let mut best = super::match_state::try_repcodes(src, pos, rep, min_match as u32, lit_len);
+    let mut best =
+        super::match_state::try_repcodes(src, pos, rep, min_match as u32, lit_len, window_size);
 
     // Search the binary tree
     if let Some(bt_match) = bt.insert_and_find(src, pos, min_match, search_depth, window_low) {
@@ -3350,8 +3357,8 @@ pub fn prefill_binary_tree(
             bt.hash_table[h] = pos as u32;
             // Store previous entry as unsorted chain
             bt.tree[smaller_idx] = match_index;
-            // Mark as unsorted (use 1 as sentinel since 0 would be a valid "no child")
-            bt.tree[larger_idx] = 1; // ZSTD_DUBT_UNSORTED_MARK equivalent
+            // Mark as unsorted using sentinel that never collides with real positions.
+            bt.tree[larger_idx] = DUBT_UNSORTED_MARK;
         }
     }
     // Set next_to_update to dict_len so the search knows dict positions

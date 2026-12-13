@@ -147,7 +147,11 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         self.bits_in_partial = 0;
 
         let mut num_bits = num_bits - bits_free_in_partial;
-        let mut bits = bits >> bits_free_in_partial;
+        let mut bits = if bits_free_in_partial < 64 {
+            bits >> bits_free_in_partial
+        } else {
+            0
+        };
 
         // While we are at it push full bytes into the output buffer instead of polluting the partial buffer
         while num_bits / 8 > 0 {
@@ -174,7 +178,7 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         }
 
         if bits > 0 {
-            debug_assert!(bits.ilog2() <= num_bits as u32);
+            debug_assert!(bits.ilog2() < num_bits as u32);
         }
 
         // fill partial byte first

@@ -140,6 +140,12 @@ impl BlockDecoder {
         let mut section = LiteralsSection::new();
         let bytes_in_literals_header =
             section.parse_from_header(&workspace.block_content_buffer)?;
+        let block_max_size = workspace.buffer.window_size.min(MAX_BLOCK_SIZE as usize);
+        if (section.regenerated_size as usize) > block_max_size {
+            return Err(DecompressBlockError::ExecuteSequencesError(
+                crate::decoding::errors::ExecuteSequencesError::BlockContentTooLarge,
+            ));
+        }
         let mut cursor = bytes_in_literals_header as usize;
         vprintln!(
             "Found {} literalssection with regenerated size: {}, and compressed size: {:?}",
@@ -223,6 +229,11 @@ impl BlockDecoder {
                     DecodeSequenceError::ExtraBits {
                         bits_remaining: seq_data_len as isize * 8,
                     },
+                ));
+            }
+            if workspace.literals_buffer.len() > block_max_size {
+                return Err(DecompressBlockError::ExecuteSequencesError(
+                    crate::decoding::errors::ExecuteSequencesError::BlockContentTooLarge,
                 ));
             }
             workspace.buffer.push(&workspace.literals_buffer);

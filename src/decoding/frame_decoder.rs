@@ -5,9 +5,10 @@
 //! and utilities that can be used to decode a frame.
 
 use super::frame;
+use crate::common::MAX_BLOCK_SIZE;
 use crate::decoding;
 use crate::decoding::dictionary::Dictionary;
-use crate::decoding::errors::FrameDecoderError;
+use crate::decoding::errors::{BlockHeaderReadError, BlockSizeError, FrameDecoderError};
 use crate::decoding::scratch::DecoderScratch;
 use crate::io::{Error, Read, Write};
 use alloc::vec::Vec;
@@ -329,6 +330,9 @@ impl FrameDecoder {
             let dict = find_dict(&self.dicts, dict_id).ok_or(err::DictNotProvided { dict_id })?;
             state.decoder_scratch.init_from_dict(dict);
             state.using_dict = Some(dict_id);
+        } else if let Some(dict) = find_dict(&self.dicts, 0) {
+            state.decoder_scratch.init_from_dict(dict);
+            state.using_dict = Some(0);
         }
         Ok(())
     }
@@ -461,6 +465,21 @@ impl FrameDecoder {
             let (block_header, block_header_size) = block_dec
                 .read_block_header(&mut source)
                 .map_err(err::FailedToReadBlockHeader)?;
+            let block_max_size = state
+                .decoder_scratch
+                .buffer
+                .window_size
+                .min(MAX_BLOCK_SIZE as usize) as u32;
+            let raw_block_size = block_header
+                .decompressed_size
+                .max(block_header.content_size);
+            if raw_block_size > block_max_size {
+                return Err(err::FailedToReadBlockHeader(
+                    BlockHeaderReadError::BlockSizeError(BlockSizeError::BlockSizeTooLarge {
+                        size: raw_block_size,
+                    }),
+                ));
+            }
             state.bytes_read_counter += u64::from(block_header_size);
 
             vprintln!();
@@ -623,6 +642,24 @@ impl FrameDecoder {
                     let (block_header, block_header_size) = block_dec
                         .read_block_header(&mut mt_source)
                         .map_err(err::FailedToReadBlockHeader)?;
+                    let block_max_size = state
+                        .decoder_scratch
+                        .buffer
+                        .window_size
+                        .min(MAX_BLOCK_SIZE as usize)
+                        as u32;
+                    let raw_block_size = block_header
+                        .decompressed_size
+                        .max(block_header.content_size);
+                    if raw_block_size > block_max_size {
+                        return Err(err::FailedToReadBlockHeader(
+                            BlockHeaderReadError::BlockSizeError(
+                                BlockSizeError::BlockSizeTooLarge {
+                                    size: raw_block_size,
+                                },
+                            ),
+                        ));
+                    }
 
                     // check the needed size for the block before updating counters.
                     // If not enough bytes are in the source, the header will have to be read again, so act like we never read it in the first place
@@ -728,7 +765,7 @@ impl FrameDecoder {
                         .ok_or(FrameDecoderError::DictNotProvided { dict_id })?,
                 )
             } else {
-                None
+                find_dict(dicts, 0)
             };
 
             let res = Self::decode_parsed_frame_direct(
@@ -821,6 +858,7 @@ impl FrameDecoder {
 
         let mut first_seq_block = true;
         let dict_fse: Option<&crate::decoding::scratch::FSEScratch> = dict_opt.map(|d| &d.fse);
+        let block_max_size = window_size_usize.min(MAX_BLOCK_SIZE as usize);
 
         loop {
             check_stop(stop)?;
@@ -849,7 +887,9 @@ impl FrameDecoder {
                 }
             };
             let block_size = u32::from(h0 >> 3) | (u32::from(h1) << 5) | (u32::from(h2) << 13);
-            if block_size > MAX_BLOCK_SIZE {
+            if (block_size as usize) > block_max_size
+                || (matches!(block_type, BlockType::RLE) && block_max_size == 0)
+            {
                 return Err(err::FailedToReadBlockHeader(
                     BlockHeaderReadError::BlockSizeError(BlockSizeError::BlockSizeTooLarge {
                         size: block_size,
@@ -942,7 +982,15 @@ impl FrameDecoder {
                     let lit_start = cursor;
                     let lit_src = &block_src[lit_start..lit_start + upper_limit_for_literals];
                     let regen_size = section.regenerated_size as usize;
-                    let split_at = frame_pos + MAX_BLOCK_SIZE as usize + 32;
+                    if regen_size > block_max_size {
+                        return Err(err::FailedToReadBlockBody(
+                            DecompressBlockError::ExecuteSequencesError(
+                                ExecuteSequencesError::BlockContentTooLarge,
+                            )
+                            .into(),
+                        ));
+                    }
+                    let split_at = frame_pos + block_max_size + 32;
                     let can_split_lits = !matches!(section.ls_type, LiteralsSectionType::Raw)
                         && frame_content_size
                             .is_some_and(|fcs| (split_at + regen_size + 32) as u64 <= fcs)
@@ -992,7 +1040,7 @@ impl FrameDecoder {
                     let seq_src = &block_src[cursor..];
 
                     if seq_section.num_sequences != 0 {
-                        let block_limit = frame_pos + MAX_BLOCK_SIZE as usize;
+                        let block_limit = frame_pos + block_max_size;
                         // Lazily restore only the dictionary FSE tables that the
                         // first sequence block actually consumes via `Repeat`.
                         let lazy_dict_fse = if first_seq_block {
@@ -1033,7 +1081,7 @@ impl FrameDecoder {
                                 .into(),
                             ));
                         }
-                        if regen_size > MAX_BLOCK_SIZE as usize {
+                        if regen_size > block_max_size {
                             return Err(err::FailedToReadBlockBody(
                                 DecompressBlockError::ExecuteSequencesError(
                                     ExecuteSequencesError::BlockContentTooLarge,
@@ -1197,7 +1245,7 @@ impl FrameDecoder {
                         .ok_or(DecompressError::DictNotProvided { dict_id })?,
                 )
             } else {
-                None
+                find_dict(&self.dicts, 0)
             };
 
             let declared_fcs = frame_header.declared_content_size();
@@ -1248,7 +1296,7 @@ impl FrameDecoder {
                         });
                     }
                     if let Some(fcs) = declared_fcs
-                        && (fcs as usize) < slice_rem
+                        && (fcs as usize) <= slice_rem
                     {
                         return Err(DecompressError::ContentSizeMismatch {
                             declared: fcs,
@@ -1353,7 +1401,7 @@ impl FrameDecoder {
                         .ok_or(DecompressError::DictNotProvided { dict_id })?,
                 )
             } else {
-                None
+                find_dict(&self.dicts, 0)
             };
 
             let emitted_so_far = out.len() - start_out_len;
@@ -1447,6 +1495,9 @@ impl FrameDecoder {
                         .ok_or(DecompressError::DictNotProvided { dict_id: id })?;
                     state.decoder_scratch.init_from_dict(dict);
                     state.using_dict = Some(id);
+                } else if let Some(dict) = find_dict(&self.dicts, 0) {
+                    state.decoder_scratch.init_from_dict(dict);
+                    state.using_dict = Some(0);
                 }
 
                 while !self.is_finished() {

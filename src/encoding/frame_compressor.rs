@@ -351,7 +351,10 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         let drain = self.compressed_data.as_mut().unwrap();
         let output: &mut Vec<u8> = &mut Vec::with_capacity(1024 * 130);
 
-        let dict_id = self.dictionary.as_ref().map(|d| d.id as u64);
+        let dict_id = self
+            .dictionary
+            .as_ref()
+            .and_then(|d| (d.id != 0).then_some(u64::from(d.id)));
         // When a dictionary is set, route `Fastest` through Level 1 so the
         // dictionary history and trained entropy tables are actually used.
         let effective_level = if self.dictionary.is_some()

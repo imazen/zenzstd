@@ -87,7 +87,9 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         scratch: &mut Vec<u8>,
         fse_scratch: &mut FSETable,
     ) -> bool {
-        assert!(data.len() >= 4);
+        if data.len() < 10 {
+            return false;
+        }
 
         // Split data in 4 equally sized parts (the last one might be a bit smaller than the rest)
         let split_size = data.len().div_ceil(4);

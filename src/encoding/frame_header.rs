@@ -39,10 +39,13 @@ impl FrameHeader {
     }
 
     /// Compute `(dict_id_flag, dict_id_byte_len)` per RFC 8878 §3.1.1.1.1.6.
+    ///
+    /// A dictionary ID of `0` means "no dictionary ID" (flag 0, 0 bytes),
+    /// matching C `libzstd` `ZSTD_writeFrameHeader`.
     #[inline]
     fn dict_id_encoding(&self) -> (u8, usize) {
         match self.dictionary_id {
-            None => (0, 0),
+            None | Some(0) => (0, 0),
             Some(id) if id <= 0xFF => (1, 1),
             Some(id) if id <= 0xFFFF => (2, 2),
             Some(_) => (3, 4),
@@ -63,13 +66,18 @@ impl FrameHeader {
         // `Window_Descriptor` (omitted when `single_segment` is set):
         if !self.single_segment {
             if let Some(window_size) = self.window_size {
-                let log = window_size.max(1024).next_power_of_two().ilog2();
+                let log = window_size
+                    .clamp(1024, 1u64 << 41)
+                    .next_power_of_two()
+                    .ilog2();
                 let exponent = (log - 10) as u8;
                 output.push(exponent << 3);
             }
         }
 
-        if let Some(id) = self.dictionary_id {
+        if let Some(id) = self.dictionary_id
+            && id != 0
+        {
             let (_, dict_bytes) = self.dict_id_encoding();
             output.extend_from_slice(&id.to_le_bytes()[..dict_bytes]);
         }

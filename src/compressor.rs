@@ -323,7 +323,10 @@ impl Compressor {
         self.state.reset_for_dict(self.dictionary.as_ref());
 
         let src_len_u64 = input.len() as u64;
-        let dict_id = self.dictionary.as_ref().map(|d| d.id as u64);
+        let dict_id = self
+            .dictionary
+            .as_ref()
+            .and_then(|d| (d.id != 0).then_some(u64::from(d.id)));
 
         if matches!(self.level, CompressionLevel::Uncompressed) || input.is_empty() {
             let single_segment = self.dictionary.is_none();
