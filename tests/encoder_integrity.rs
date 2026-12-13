@@ -13,6 +13,9 @@ use std::io::Write;
 use zenzstd::dict::{DecoderDictionary, EncoderDictionary, train_from_samples};
 use zenzstd::{CompressionLevel, Compressor, Decompressor, Unstoppable, stream};
 
+#[path = "support/encoder_inputs.rs"]
+mod encoder_inputs;
+
 struct Lcg(u64);
 impl Lcg {
     fn new(seed: u64) -> Self {
@@ -89,6 +92,34 @@ fn verify_both(label: &str, expected: &[u8], compressed: &[u8]) {
             c_out.len(),
             expected.len()
         );
+    }
+}
+
+#[test]
+fn large_images_and_near_repeats_roundtrip_all_levels() {
+    let numeric = (1..=22).chain(-7..=-1).map(CompressionLevel::Level);
+    let levels: Vec<_> = numeric
+        .chain([
+            CompressionLevel::Level(-131_072),
+            CompressionLevel::Uncompressed,
+            CompressionLevel::Fastest,
+            CompressionLevel::Default,
+            CompressionLevel::Better,
+            CompressionLevel::Best,
+        ])
+        .collect();
+
+    for (name, data) in encoder_inputs::large_inputs() {
+        for &level in &levels {
+            for checksum in [false, true] {
+                let label = format!("{name} {level:?} checksum={checksum}");
+                let compressed = Compressor::new(level)
+                    .with_checksum(checksum)
+                    .compress_to_vec(&data, Unstoppable)
+                    .unwrap();
+                verify_both(&label, &data, &compressed);
+            }
+        }
     }
 }
 
