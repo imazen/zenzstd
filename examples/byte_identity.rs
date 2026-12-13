@@ -11,9 +11,8 @@
 //! Usage:
 //!
 //! ```text
-//! git stash                                   # or check out the base commit
+//! # Run from separate base and candidate checkouts.
 //! cargo run --release --example byte_identity -- /tmp/before
-//! git stash pop
 //! cargo run --release --example byte_identity -- /tmp/after
 //! shasum -a 256 /tmp/{before,after}/all.bin   # must match
 //! diff /tmp/{before,after}/cases.tsv          # localizes any case that moved
@@ -32,32 +31,31 @@
 //! compression level; the streaming encoder at several write chunkings; and the
 //! raw-dictionary encoder.
 //!
-//! Every output is also round-tripped through this crate's decoder and through
-//! the C zstd reference decoder, and both counts are printed. One known bug
-//! makes some of those fail on a healthy tree, so read the counts, don't just
-//! read the exit code: self round-trip at levels 16-22 fails because the
-//! BtOpt/BtUltra match finder is known-broken (see "L19+ decoding corruption"
-//! in CLAUDE.md). That is 458 of the 12,842 cases, and the C zstd decoder
-//! rejects the same 458 — it is corrupt output, not a disagreement.
+//! Every dictionary-free frame must round-trip through both decoders. The
+//! raw-dictionary lane records compressed bytes for identity checks.
 //!
-//! The count worth watching is the third one: cases the C decoder rejects that
-//! this crate's decoder accepts. Those are streams we are not entitled to
-//! produce and would never notice in-repo, because our decoder is lenient
-//! enough to hide them. It stood at 112 until the frame header stopped
-//! under-declaring the window size (issue #9); it must stay at 0.
+//! Append a witness manifest path after the output directory to replay a
+//! retained corpus. Each line contains a numeric level, a tab, and a source
+//! path relative to the manifest. Every listed source is required and is
+//! encoded with the checksum both enabled and disabled.
 //!
-//! The run exits non-zero only when *this crate's own* encoder and decoder
-//! disagree at a level with no known bug, which is a self-consistency failure
-//! with no innocent explanation. Gating on the two documented bugs would just
-//! pin them in place.
+//! To validate each decoded match against the declared window with libzstd's
+//! sequence assertions enabled, run the same command a second time with
+//! `CFLAGS="-DDEBUGLEVEL=1 -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -DFUZZING_ASSERT_VALID_SEQUENCE"`.
+//! Use the normal build as well because libzstd's fuzzing mode bypasses checksum
+//! verification.
 //!
 //! When you add a chunked loop to the encoder, add a content kind or size here
 //! that reaches its remainder path — and check the harness actually covers it by
 //! breaking the loop on purpose and confirming the case count moves.
 
 use std::io::Write;
+use std::path::Path;
 use zenzstd::dict::EncoderDictionary;
 use zenzstd::{CompressionLevel, Compressor, Decompressor, Unstoppable, stream};
+
+#[path = "../tests/support/encoder_inputs.rs"]
+mod encoder_inputs;
 
 /// FNV-1a. Not cryptographic — it only has to localize which case moved. The
 /// authoritative check is sha256 over `all.bin`, taken outside this program.
@@ -171,11 +169,6 @@ fn make(kind: &str, n: usize) -> Vec<u8> {
     }
 }
 
-/// Levels 16-22 are known-broken (BtOpt/BtUltra, see CLAUDE.md), so a
-/// self-round-trip failure there is expected. Below this, encoder and decoder
-/// disagreeing is a hard error.
-const KNOWN_GOOD_MAX_LEVEL: i32 = 15;
-
 struct Harness {
     tsv: String,
     blob: Vec<u8>,
@@ -183,12 +176,10 @@ struct Harness {
     cases: usize,
     rt_fail: usize,
     c_fail: usize,
-    c_only_fail: usize,
-    hard_failures: Vec<String>,
 }
 
 impl Harness {
-    fn record(&mut self, label: String, level: i32, original: &[u8], out: &[u8]) {
+    fn record(&mut self, label: String, original: &[u8], out: &[u8]) {
         self.cases += 1;
         self.tsv
             .push_str(&format!("{label}\t{}\t{:016x}\n", out.len(), fnv1a64(out)));
@@ -202,15 +193,9 @@ impl Harness {
             Ok(_) => Some("output differs from input".to_string()),
             Err(e) => Some(format!("{e:?}")),
         };
-        let we_decoded_it = ours.is_none();
         if let Some(what) = ours {
             self.rt_fail += 1;
             eprintln!("ROUNDTRIP zenzstd: {label}: {what}");
-            // Our own encoder and decoder disagreeing is a self-consistency
-            // failure, and outside 16-22 there is no known cause for it.
-            if level <= KNOWN_GOOD_MAX_LEVEL {
-                self.hard_failures.push(format!("zenzstd: {label}: {what}"));
-            }
         }
 
         let theirs = match zstd::stream::decode_all(out) {
@@ -220,12 +205,6 @@ impl Harness {
         };
         if let Some(what) = theirs {
             self.c_fail += 1;
-            // A case only *we* decode is the interesting one: it means we
-            // emitted something the reference decoder reads differently, which
-            // our own decoder is lenient enough to hide.
-            if we_decoded_it {
-                self.c_only_fail += 1;
-            }
             eprintln!("ROUNDTRIP C zstd: {label}: {what}");
         }
     }
@@ -244,7 +223,7 @@ impl Harness {
 
 fn main() {
     let out_dir = std::env::args().nth(1).unwrap_or_else(|| {
-        eprintln!("usage: byte_identity <out-dir>");
+        eprintln!("usage: byte_identity <out-dir> [witness-manifest.tsv]");
         std::process::exit(2);
     });
     std::fs::create_dir_all(&out_dir).unwrap();
@@ -280,8 +259,6 @@ fn main() {
         cases: 0,
         rt_fail: 0,
         c_fail: 0,
-        c_only_fail: 0,
-        hard_failures: Vec::new(),
     };
 
     for kind in kinds {
@@ -289,12 +266,7 @@ fn main() {
             let data = make(kind, n);
             for (lname, lvl) in &levels {
                 let out = zenzstd::compress(&data, *lvl);
-                h.record(
-                    format!("oneshot/{kind}/{n}/{lname}"),
-                    lvl.to_level(),
-                    &data,
-                    &out,
-                );
+                h.record(format!("oneshot/{kind}/{n}/{lname}"), &data, &out);
             }
         }
     }
@@ -326,12 +298,7 @@ fn main() {
                     } else {
                         wchunk.to_string()
                     };
-                    h.record(
-                        format!("stream/{kind}/{n}/w{wl}/{lname}"),
-                        lvl.to_level(),
-                        &data,
-                        &sink,
-                    );
+                    h.record(format!("stream/{kind}/{n}/w{wl}/{lname}"), &data, &sink);
                 }
             }
         }
@@ -357,6 +324,37 @@ fn main() {
         }
     }
 
+    for (kind, data) in encoder_inputs::large_inputs() {
+        for level in (-7..=-1).chain(1..=22) {
+            record_large(&mut h, kind, level, &data);
+        }
+        for level in [1, 3, 15, 19] {
+            let mut out = Vec::new();
+            let mut encoder = stream::Encoder::new(&mut out, CompressionLevel::Level(level));
+            encoder.write_all(&data).unwrap();
+            encoder.finish().unwrap();
+            h.record(format!("large/{kind}/L{level}/stream"), &data, &out);
+        }
+    }
+
+    if let Some(manifest) = std::env::args_os().nth(2) {
+        let manifest = Path::new(&manifest);
+        let entries = std::fs::read_to_string(manifest)
+            .unwrap_or_else(|error| panic!("read {}: {error}", manifest.display()));
+        assert!(!entries.is_empty(), "empty witness manifest");
+        for (index, line) in entries.lines().enumerate() {
+            let (level, name) = line
+                .split_once('\t')
+                .unwrap_or_else(|| panic!("invalid witness manifest line {}", index + 1));
+            let level = level.parse::<i32>().expect("invalid witness level");
+            assert!((-131_072..=22).contains(&level), "invalid witness level");
+            let path = manifest.parent().unwrap().join(name);
+            let data = std::fs::read(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+            record_large(&mut h, name, level, &data);
+        }
+    }
+
     std::fs::write(format!("{out_dir}/cases.tsv"), &h.tsv).unwrap();
     std::fs::write(format!("{out_dir}/all.bin"), &h.blob).unwrap();
 
@@ -367,26 +365,25 @@ fn main() {
         fnv1a64(&h.blob)
     );
     println!(
-        "roundtrip failures: zenzstd={} (expected: levels 16-22 only, BtOpt/BtUltra bug, CLAUDE.md)",
-        h.rt_fail
-    );
-    println!(
-        "roundtrip failures: C-zstd={} of which {} are cases zenzstd itself decodes fine \
-         (expected: 0 — a nonzero count means we emit streams only our own lenient \
-         decoder accepts, which is how issue #9 hid)",
-        h.c_fail, h.c_only_fail
+        "roundtrip failures: zenzstd={} C-zstd={}",
+        h.rt_fail, h.c_fail
     );
     println!("wrote {out_dir}/cases.tsv and {out_dir}/all.bin");
 
-    if !h.hard_failures.is_empty() {
-        eprintln!(
-            "\n{} case(s) where this crate's own decoder disagrees with its own encoder at \
-             level <= {KNOWN_GOOD_MAX_LEVEL}, which has no known cause:",
-            h.hard_failures.len()
-        );
-        for f in &h.hard_failures {
-            eprintln!("  {f}");
-        }
+    if h.rt_fail != 0 || h.c_fail != 0 {
         std::process::exit(1);
+    }
+}
+
+fn record_large(h: &mut Harness, kind: &str, level: i32, data: &[u8]) {
+    for checksum in [false, true] {
+        let mut compressor =
+            Compressor::new(CompressionLevel::Level(level)).with_checksum(checksum);
+        let frame = compressor.compress_to_vec(data, Unstoppable).unwrap();
+        h.record(
+            format!("large/{kind}/L{level}/checksum={checksum}"),
+            data,
+            &frame,
+        );
     }
 }
