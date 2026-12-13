@@ -35,7 +35,7 @@ Originally forked from Moritz Borcherding's well-maintained [`ruzstd`](https://c
 
 ```toml
 [dependencies]
-zenzstd = "0.2.2"
+zenzstd = "0.2.3"
 ```
 
 For isolated in-memory calls, use the crate-root [`compress`](https://docs.rs/zenzstd/latest/zenzstd/fn.compress.html) and [`decompress`](https://docs.rs/zenzstd/latest/zenzstd/fn.decompress.html) helpers (works in both `std` and `no_std + alloc`):
@@ -143,7 +143,7 @@ For `no_std + alloc`, disable default features (optionally re-enabling `simd`):
 
 ```toml
 [dependencies]
-zenzstd = { version = "0.2.2", default-features = false, features = ["simd"] }
+zenzstd = { version = "0.2.3", default-features = false, features = ["simd"] }
 ```
 
 ## Safety & Supply Chain

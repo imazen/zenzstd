@@ -11,6 +11,27 @@ breaking changes bump the minor version.
 ### QUEUED BREAKING CHANGES
 - None yet.
 
+## [0.2.3] - 2026-12-13
+
+Comprehensive line-by-line RFC 8878 and reference C `libzstd` audit resolving 10 confirmed encoder and decoder conformance bugs (`0.2.2` has been yanked), adding 5 defensive hardenings plus a debug-mode block sequence/repcode invariant verifier, and adding exhaustive zero-binary wire-format boundary, adversarial-regime, and differential fuzzing suites (#26). Zero public API changes (`196/196` semver checks pass vs `0.2.2`, zero `docs/public-api/` diff).
+
+### Fixed
+- **BinaryTree / DUBT sentinel collision and subtree clobber (`8e8b394`, `1b65e22`, #26):** Replaced `DUBT_UNSORTED_MARK = 1` with `u32::MAX` so 0-based live buffer position `1` never collides with the unsorted sentinel (or survives `BinaryTree::reduce`), and replaced `insert_dubt1` dummy-slot aliasing (`smaller_slot = larger_idx` / `larger_slot = smaller_idx`) with explicit termination guards so live BST subtrees are no longer zeroed on `candidate <= bt_low`. Improves total compressed output by `-11,086` bytes across the 55 affected `BinaryTree` cases in `examples/byte_identity` (13,097/13,152 cases bit-identical to `0.2.2`).
+- **Out-of-window repcode emission in `try_repcodes` (`8e8b394`, #26):** Enforced `offset <= window_size` in `match_state::try_repcodes` (used by hash-chain and binary-tree match finders) so formatted dictionaries with large `offset_hist` entries paired with narrow `window_log` never emit out-of-window matches.
+- **Zero `dict_id` frame header encoding & silent decode corruption (`8e8b394`, #26):** Omitted `Dictionary_ID` (`Dictionary_ID_Flag = 0`, 0 bytes) when `dict_id == 0` per RFC 8878 §3.1.1.1.1.6 and C `libzstd` `ZSTD_writeFrameHeader`, and fell back to a loaded `dict_id == 0` dictionary in `FrameDecoder` when a frame omits `Dictionary_ID` instead of silently decoding without the dictionary.
+- **RFC 8878 reserved-bit validation (`8e8b394`, #26):** Rejected non-zero reserved bit 3 (`0x08`) of `Frame_Header_Descriptor` in both reader and slice header parsers (RFC 8878 §3.1.1.1.1.4) and non-zero reserved bits 1..0 of `Symbol_Compression_Modes` (RFC 8878 §3.1.1.3.2.1.1).
+- **`Block_Maximum_Size = min(Window_Size, 128 KiB)` enforcement (`8e8b394`, #26):** Enforced `min(Window_Size, 128 KiB)` across block headers, literals `regenerated_size`, 0-sequence compressed blocks (closing a streaming >128 KiB RLE-literal gap), and sequence execution limits in both direct and streaming decode paths (RFC 8878 §3.1.1.2).
+- **Formatted-dictionary repeat-offset validation (`8e8b394`, #26):** Rejected formatted dictionaries with repeat offsets `0` or `> dict_content.len()` per RFC 8878 §5 and C `libzstd` `ZSTD_loadDEntropy`.
+- **Stale `SequencesHeader::modes` on 0-sequence headers (`8e8b394`, #26):** Cleared `self.modes = None` when parsing `[0x00]` and `[0x80, 0x00]` headers.
+- **Streaming `DecodeBuffer::repeat_from_dict` output counter (`8e8b394`, #26):** Advanced `total_output_counter` on pure-dictionary matches so window-bound dictionary checks stay accurate.
+- **Defensive hardenings (`8e8b394`, #26):** Guarded `BitWriter::write_bits_64_cold` against `bits >> 64` shift overflow and tightened its `bits.ilog2() < num_bits` debug assert; rejected `< 10`-byte inputs cleanly in `HuffmanEncoder::try_encode4x_with_scratch`; clamped `FrameHeader` window exponent to `<= 31`; reported `ContentSizeMismatch` instead of `InsufficientSpace` when a frame overflows declared `Frame_Content_Size` on an exact-sized slice; and added a `#[cfg(debug_assertions)]` block sequence/repcode invariant verifier in `encoding::levels::zstd_levels`.
+
+### Testing & Fuzzing
+- Added zero-binary deterministic reproducers for all 10 bugs plus internal wire-header/table boundary tests (`src/tests/ref_audit_unit.rs`, `tests/ref_audit_repros.rs`, `8e8b394`, #26).
+- Added `tests/wire_format_boundaries.rs` (bidirectional C `libzstd` verification of FCS widths, `window_log` 10..=27 + mantissas 0..=7, `dict_id` 0..=`u32::MAX`, all 16 skippable frame magics + empty frames, block headers, 1..5-byte literals headers & modes, sequence counts `0..=43,689` + `Repeat` persistence, and extreme FSE/Huff0 distributions) (`5852f3b`, #26).
+- Added `tests/adversarial_regimes.rs` covering all 9 strategies (`-131_072..=22` + `Fastest`) × all 4 size tables across high sequence density (`>= 32,512` / `>= 32,768` at `min_match == 3` & `4`), `Compressed ↔ Raw ↔ RLE` repcode transitions, exact block/size-table boundaries, 128 KiB literal/max-match extremes, zero-litlen repcode chains, narrow `window_log` wraparound & `BinaryTree::reduce`, LDM, 1-byte streaming flushes with dicts, and multi-frame reuse, cross-checked against both `zenzstd` and C `libzstd` (`5852f3b`, #26).
+- Upgraded `fuzz_multiblock_roundtrip`, `fuzz_roundtrip`, `fuzz_streaming_roundtrip`, and `fuzz_dict_roundtrip` with structured adversarial payload generators, formatted dictionaries (including `dict_id == 0`), mid-stream flushes, 2-frame reuse, and C `libzstd` differential oracle checks (`34f3048`, #26).
+
 ## [0.2.2] - 2026-12-13
 
 Critical correctness patch fixing RFC 8878 `Number_of_Sequences` frame corruption on compressed blocks with `>= 32,512` sequences (`0.2.1` has been yanked), plus a defensive `lit_length_price` block-maximum guard and expanded multi-block round-trip regression coverage. Zero public API changes (`202/202` semver checks pass vs `0.2.1`).
