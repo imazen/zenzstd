@@ -11,6 +11,15 @@ breaking changes bump the minor version.
 ### QUEUED BREAKING CHANGES
 - None yet.
 
+## [0.2.4] - 2026-12-14
+
+### Added
+
+- **Safe WebAssembly `simd128` small-offset sequence decode acceleration (`#![forbid(unsafe_code)]`, `#[attune]`):**
+  - Added `fused_decode_execute_direct_in_window_wasm128` and `copy_match_small_offset_wild_wasm128` using `u8x16_swizzle` + `SMALL_OFF_SHUFFLE`/`SMALL_OFF_STEP` with `v128_load`/`v128_store` for overlapping matches (`offset 1..=15`).
+  - Lifts V8 WASM128 decode throughput by **+3% to +11%** across raw, filtered, checksummed, dictionary, and UI frames (`+71 B` standalone `.wasm`, zero regressions; scalar 4-lane `u64` XXH64 retained to avoid emulated `i64x2.mul`).
+  - Added exhaustive `test_streaming_matches_oneshot_all_lengths` coverage in `xxhash64`.
+
 ## [0.2.3] - 2026-12-13
 
 Comprehensive line-by-line RFC 8878 and reference C `libzstd` audit resolving 10 confirmed encoder and decoder conformance bugs (`0.2.2` has been yanked), adding 5 defensive hardenings plus a debug-mode block sequence/repcode invariant verifier, and adding exhaustive zero-binary wire-format boundary, adversarial-regime, and differential fuzzing suites (#26). Zero public API changes (`196/196` semver checks pass vs `0.2.2`, zero `docs/public-api/` diff).
