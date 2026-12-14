@@ -92,50 +92,14 @@ fn read8(src: &[u8; 32], off: usize) -> [u8; 8] {
     out
 }
 
-#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-#[archmage::attune(wrap, import_intrinsics)]
-fn process_chunks_wasm128(
-    _token: archmage::Wasm128Token,
-    v1: &mut u64,
-    v2: &mut u64,
-    v3: &mut u64,
-    v4: &mut u64,
-    chunks: &[[u8; 32]],
-) {
-    let p1 = u64x2_splat(PRIME64_1);
-    let p2 = u64x2_splat(PRIME64_2);
-    let mut a12 = u64x2(*v1, *v2);
-    let mut a34 = u64x2(*v3, *v4);
-    for c in chunks {
-        let lo: &[u8; 16] = c[0..16].try_into().unwrap();
-        let hi: &[u8; 16] = c[16..32].try_into().unwrap();
-        let in12 = v128_load(lo);
-        let in34 = v128_load(hi);
-        a12 = i64x2_add(a12, i64x2_mul(in12, p2));
-        a34 = i64x2_add(a34, i64x2_mul(in34, p2));
-        a12 = v128_or(i64x2_shl(a12, 31), u64x2_shr(a12, 33));
-        a34 = v128_or(i64x2_shl(a34, 31), u64x2_shr(a34, 33));
-        a12 = i64x2_mul(a12, p1);
-        a34 = i64x2_mul(a34, p1);
-    }
-    *v1 = u64x2_extract_lane::<0>(a12);
-    *v2 = u64x2_extract_lane::<1>(a12);
-    *v3 = u64x2_extract_lane::<0>(a34);
-    *v4 = u64x2_extract_lane::<1>(a34);
-}
-
+/// Process 32-byte stripes across the four independent XXH64 accumulators.
+///
+/// Kept as a scalar 4-lane `u64` loop on all targets (including `wasm32 +simd128`):
+/// WASM128 `i64x2.mul` has no native instruction on x86 AVX2 or ARM64 NEON and is
+/// lowered to emulated 32-bit multiplies, which regressed checksummed V8 WASM128
+/// frame decodes by 6-8% compared to 4 independent scalar `i64.mul` chains.
 #[inline(always)]
 fn process_chunks(v1: &mut u64, v2: &mut u64, v3: &mut u64, v4: &mut u64, chunks: &[[u8; 32]]) {
-    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use archmage::SimdToken as _;
-        if !chunks.is_empty() {
-            if let Some(tok) = archmage::Wasm128Token::summon() {
-                process_chunks_wasm128(tok, v1, v2, v3, v4, chunks);
-                return;
-            }
-        }
-    }
     for c in chunks {
         *v1 = round(*v1, u64::from_le_bytes(read8(c, 0)));
         *v2 = round(*v2, u64::from_le_bytes(read8(c, 8)));
