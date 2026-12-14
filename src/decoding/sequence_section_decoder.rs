@@ -926,6 +926,34 @@ fn resolve_offset_reg(
     resolve_offset_rep(offset_value, lit_len, off1, off2, off3)
 }
 
+#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+#[archmage::attune(wrap, import_intrinsics)]
+#[inline(never)]
+fn copy_match_small_offset_wild_wasm128(
+    _token: archmage::Wasm128Token,
+    out: &mut [u8],
+    src: usize,
+    pos: usize,
+    actual_off: usize,
+    ml: usize,
+) {
+    let end = pos + ml;
+    let safe_end16 = out.len() - 16;
+    let src16: &[u8; 16] = out[src..src + 16].try_into().unwrap();
+    let v = v128_load(src16);
+    let m = v128_load(&SMALL_OFF_SHUFFLE[actual_off & 15]);
+    let pat = u8x16_swizzle(v, m);
+    v128_store::<[u8; 16]>((&mut out[pos..pos + 16]).try_into().unwrap(), pat);
+    if ml > 16 {
+        let step = SMALL_OFF_STEP[actual_off & 15] as usize;
+        let mut d = pos + step;
+        while d < end && d <= safe_end16 {
+            v128_store::<[u8; 16]>((&mut out[d..d + 16]).try_into().unwrap(), pat);
+            d += step;
+        }
+    }
+}
+
 /// Fast safe wild-copy for small overlapping offsets `1..=15` when `pos + ml <= out.len() - 32`.
 #[cold]
 #[inline(never)]
@@ -936,6 +964,16 @@ fn copy_match_small_offset_wild(
     actual_off: usize,
     ml: usize,
 ) {
+    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use archmage::SimdToken as _;
+        if let Some(tok) = archmage::Wasm128Token::summon() {
+            if out.len() >= 16 && src <= out.len() - 16 && pos <= out.len() - 16 {
+                copy_match_small_offset_wild_wasm128(tok, out, src, pos, actual_off, ml);
+                return;
+            }
+        }
+    }
     let end = pos + ml;
     if actual_off >= 8 {
         if ml <= 8 {
@@ -1720,6 +1758,40 @@ fn fused_decode_execute_direct_in_window_v3(
     )
 }
 
+#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+#[archmage::attune(wrap, import_intrinsics)]
+#[allow(clippy::too_many_arguments)]
+fn fused_decode_execute_direct_in_window_wasm128(
+    _token: archmage::Wasm128Token,
+    tabs: &PackedSeqTables,
+    st: &mut FusedExecState<'_>,
+    max_seqs: usize,
+    literals_buf: &[u8],
+    literals_len: usize,
+    out: &mut [u8],
+    exit_out: &mut FusedExit,
+) -> usize {
+    fused_direct_in_window_body!(
+        bzhi: |w, n| low_bits(w, n),
+        small_off: |out_s, src_s, dst_s, off_s, ml_s, end_s| {
+            let src16: &[u8; 16] = out_s[src_s..src_s + 16].try_into().unwrap();
+            let v = v128_load(src16);
+            let m = v128_load(&SMALL_OFF_SHUFFLE[off_s & 15]);
+            let pat = u8x16_swizzle(v, m);
+            v128_store::<[u8; 16]>((&mut out_s[dst_s..dst_s + 16]).try_into().unwrap(), pat);
+            if ml_s > 16 {
+                let step = SMALL_OFF_STEP[off_s & 15] as usize;
+                let mut d = dst_s + step;
+                while d < end_s {
+                    v128_store::<[u8; 16]>((&mut out_s[d..d + 16]).try_into().unwrap(), pat);
+                    d += step;
+                }
+            }
+        },
+        args: (tabs, st, max_seqs, literals_buf, literals_len, out, exit_out)
+    )
+}
+
 #[inline(never)]
 fn fused_decode_execute_direct_in_window_scalar(
     tabs: &PackedSeqTables,
@@ -1756,6 +1828,22 @@ fn fused_decode_execute_direct_in_window(
         use archmage::SimdToken as _;
         if let Some(tok) = archmage::X64V3Token::summon() {
             return fused_decode_execute_direct_in_window_v3(
+                tok,
+                tabs,
+                st,
+                max_seqs,
+                literals_buf,
+                literals_len,
+                out,
+                exit_out,
+            );
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use archmage::SimdToken as _;
+        if let Some(tok) = archmage::Wasm128Token::summon() {
+            return fused_decode_execute_direct_in_window_wasm128(
                 tok,
                 tabs,
                 st,

@@ -26,13 +26,7 @@ pub fn xxhash64(data: &[u8], seed: u64) -> u64 {
         // [u8; 32] is compile-time provable in-bounds. The `.1` tail holds the
         // same 0-31 trailing bytes `chunks_exact(32).remainder()` did.
         let (chunks, remainder) = data.as_chunks::<32>();
-        for c in chunks {
-            // Sub-slicing a fixed array: LLVM proves [0..8] etc. are in-bounds at compile time
-            v1 = round(v1, u64::from_le_bytes(read8(c, 0)));
-            v2 = round(v2, u64::from_le_bytes(read8(c, 8)));
-            v3 = round(v3, u64::from_le_bytes(read8(c, 16)));
-            v4 = round(v4, u64::from_le_bytes(read8(c, 24)));
-        }
+        process_chunks(&mut v1, &mut v2, &mut v3, &mut v4, chunks);
 
         h64 = v1
             .rotate_left(1)
@@ -96,6 +90,58 @@ fn read8(src: &[u8; 32], off: usize) -> [u8; 8] {
     let mut out = [0u8; 8];
     out.copy_from_slice(&src[off..off + 8]);
     out
+}
+
+#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+#[archmage::attune(wrap, import_intrinsics)]
+fn process_chunks_wasm128(
+    _token: archmage::Wasm128Token,
+    v1: &mut u64,
+    v2: &mut u64,
+    v3: &mut u64,
+    v4: &mut u64,
+    chunks: &[[u8; 32]],
+) {
+    let p1 = u64x2_splat(PRIME64_1);
+    let p2 = u64x2_splat(PRIME64_2);
+    let mut a12 = u64x2(*v1, *v2);
+    let mut a34 = u64x2(*v3, *v4);
+    for c in chunks {
+        let lo: &[u8; 16] = c[0..16].try_into().unwrap();
+        let hi: &[u8; 16] = c[16..32].try_into().unwrap();
+        let in12 = v128_load(lo);
+        let in34 = v128_load(hi);
+        a12 = i64x2_add(a12, i64x2_mul(in12, p2));
+        a34 = i64x2_add(a34, i64x2_mul(in34, p2));
+        a12 = v128_or(i64x2_shl(a12, 31), u64x2_shr(a12, 33));
+        a34 = v128_or(i64x2_shl(a34, 31), u64x2_shr(a34, 33));
+        a12 = i64x2_mul(a12, p1);
+        a34 = i64x2_mul(a34, p1);
+    }
+    *v1 = u64x2_extract_lane::<0>(a12);
+    *v2 = u64x2_extract_lane::<1>(a12);
+    *v3 = u64x2_extract_lane::<0>(a34);
+    *v4 = u64x2_extract_lane::<1>(a34);
+}
+
+#[inline(always)]
+fn process_chunks(v1: &mut u64, v2: &mut u64, v3: &mut u64, v4: &mut u64, chunks: &[[u8; 32]]) {
+    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use archmage::SimdToken as _;
+        if !chunks.is_empty() {
+            if let Some(tok) = archmage::Wasm128Token::summon() {
+                process_chunks_wasm128(tok, v1, v2, v3, v4, chunks);
+                return;
+            }
+        }
+    }
+    for c in chunks {
+        *v1 = round(*v1, u64::from_le_bytes(read8(c, 0)));
+        *v2 = round(*v2, u64::from_le_bytes(read8(c, 8)));
+        *v3 = round(*v3, u64::from_le_bytes(read8(c, 16)));
+        *v4 = round(*v4, u64::from_le_bytes(read8(c, 24)));
+    }
 }
 
 #[inline(always)]
@@ -189,12 +235,13 @@ impl XxHash64 {
         // `leftover` is the same 0-31 trailing bytes `.remainder()` gave.
         let tail = &data[offset..];
         let (chunks, leftover) = tail.as_chunks::<32>();
-        for c in chunks {
-            self.v1 = round(self.v1, u64::from_le_bytes(read8(c, 0)));
-            self.v2 = round(self.v2, u64::from_le_bytes(read8(c, 8)));
-            self.v3 = round(self.v3, u64::from_le_bytes(read8(c, 16)));
-            self.v4 = round(self.v4, u64::from_le_bytes(read8(c, 24)));
-        }
+        process_chunks(
+            &mut self.v1,
+            &mut self.v2,
+            &mut self.v3,
+            &mut self.v4,
+            chunks,
+        );
 
         // Buffer remaining bytes (0-31)
         if !leftover.is_empty() {
@@ -247,6 +294,23 @@ mod tests {
     #[test]
     fn test_one_byte() {
         assert_eq!(xxhash64(&[0x00], 0), 0xE934A84ADB052768);
+    }
+
+    #[test]
+    fn test_streaming_matches_oneshot_all_lengths() {
+        let data: Vec<u8> = (0..4096usize)
+            .map(|i| (i.wrapping_mul(131).wrapping_add(17) ^ (i >> 3)) as u8)
+            .collect();
+        for &len in &[0usize, 1, 7, 15, 16, 31, 32, 33, 63, 64, 95, 128, 513, 4096] {
+            let expected = xxhash64(&data[..len], 0x9E37_79B1_85EB_CA87);
+            for &step in &[1usize, 7, 13, 31, 32, 33, 64, 100] {
+                let mut h = XxHash64::with_seed(0x9E37_79B1_85EB_CA87);
+                for chunk in data[..len].chunks(step) {
+                    h.write(chunk);
+                }
+                assert_eq!(h.finish(), expected, "len={len} step={step}");
+            }
+        }
     }
 
     #[test]
