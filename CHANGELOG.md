@@ -11,6 +11,16 @@ breaking changes bump the minor version.
 ### QUEUED BREAKING CHANGES
 - None yet.
 
+## [0.2.5] - 2026-12-21
+
+### Fixed
+
+- **Debug-mode panic on corrupt Huffman literals:** a corrupted frame could fill the literal output while 64 or more bits of the Huffman stream were still unread. The tail decoders then computed `64 - bits_rem` and panicked with `attempt to subtract with overflow` under `overflow-checks` (debug builds, `cargo test`, `cargo llvm-cov`). Both the 1-stream tail (`drain_stream_tail_inline`) and the 4-stream tail (`load_final_under64`) now return `BitstreamReadMismatch` instead. Release builds were not affected: they wrapped and then returned the same error. Valid streams decode exactly as before.
+
+### Tests
+
+- Added unit regressions for 64, 65, 72, 127 and 128 unread bits on both tail paths, plus `tests/literal_mutation_sweep.rs`, which feeds byte-flipped and truncated frames with 1-stream and 4-stream Huffman literals at levels 1, 3, 9 and 19 to the decoder and requires zero panics.
+
 ## [0.2.4] - 2026-12-14
 
 ### Added

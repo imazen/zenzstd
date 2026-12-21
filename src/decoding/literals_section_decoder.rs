@@ -270,7 +270,9 @@ fn drain_stream_to_under64(
 
 #[inline(always)]
 fn load_final_under64(stream: &[u8], bits_rem: isize) -> u64 {
-    if bits_rem <= 0 {
+    // `bits_rem >= 64` only when the stream's output segment filled first
+    // (corrupt input); `finish_final_reg` then reports the mismatch.
+    if bits_rem <= 0 || bits_rem >= 64 {
         return 0;
     }
     let shift = 64 - bits_rem as usize;
@@ -462,7 +464,9 @@ fn drain_stream_tail_inline(
     // Final <= 63 bits: when `stream.len() >= 8`, left-shifting `stream[..8]`
     // by `64 - bits_rem` naturally discards bytes above `bits_rem` and pads
     // trailing zeros in a single register load (zero `memcpy` calls!).
-    if bits_rem > 0 {
+    // `bits_rem >= 64` here means `out` filled with bits still unread
+    // (corrupt input): skip straight to the `BitstreamReadMismatch` error.
+    if bits_rem > 0 && bits_rem < 64 {
         let shift = 64 - bits_rem as usize;
         let mut b = if stream.len() >= 8 {
             u64::from_le_bytes(stream[..8].try_into().unwrap()) << shift
@@ -1589,5 +1593,72 @@ mod x2_tests {
             super::decode_huffman_4streams(truncated, jumps, &mut table, &mut out, seg).is_err(),
             "truncated stream must fail"
         );
+    }
+}
+
+/// Regression: corrupted Huffman literals can fill `out` while `>= 64` bits
+/// remain unread. The tail decoders must report `BitstreamReadMismatch`
+/// instead of computing `64 - bits_rem` (debug-mode subtraction overflow).
+#[cfg(test)]
+mod tail_underflow_tests {
+    use super::DecompressLiteralsError;
+
+    /// Every entry decodes byte `b'A'` with an 8-bit code.
+    fn table() -> [u16; 2048] {
+        [((b'A' as u16) << 8) | 8; 2048]
+    }
+
+    fn assert_read_mismatch(r: Result<(), DecompressLiteralsError>, bits: isize) {
+        match r {
+            Err(DecompressLiteralsError::BitstreamReadMismatch {
+                read_til,
+                expected: 0,
+            }) => {
+                assert_eq!(read_til, bits);
+            }
+            other => panic!("expected BitstreamReadMismatch({bits}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn single_stream_tail_output_full_with_64_or_more_bits_left() {
+        let t = table();
+        let stream = [0xA5u8; 16];
+        for bits in [64isize, 65, 72, 127, 128] {
+            let mut out = [0u8; 0];
+            assert_read_mismatch(
+                super::drain_stream_tail_inline(&stream, &t, bits, &mut out, 0),
+                bits,
+            );
+            let mut out = [0u8; 3];
+            assert_read_mismatch(
+                super::drain_stream_tail_inline(&stream, &t, bits, &mut out, 3),
+                bits,
+            );
+            assert_read_mismatch(
+                super::finish_stream_tail(&stream, &t, bits, &mut out, 3),
+                bits,
+            );
+        }
+    }
+
+    #[test]
+    fn four_stream_tail_output_full_with_64_or_more_bits_left() {
+        let t = table();
+        // 4 streams; register with bit 0 set => zero trailing zeros, so each
+        // stream starts with `len * 8` bits and nothing fits in empty outputs.
+        for len in [9usize, 16, 8] {
+            let source = alloc::vec![0x5Au8; len * 4];
+            let jumps = [len, 2 * len, 3 * len];
+            let mut out = [0u8; 0];
+            let r = super::drain_4streams_from_regs_scalar(
+                &source, jumps, &t, [len; 4], [1u64; 4], &mut out, 0, [0; 4],
+            );
+            assert_read_mismatch(r, (len * 8) as isize);
+            assert_eq!(
+                super::load_final_under64(&source[..len], (len * 8) as isize),
+                0
+            );
+        }
     }
 }
