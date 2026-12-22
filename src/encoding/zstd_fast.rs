@@ -493,7 +493,7 @@ fn compress_fast_core<const MLS: u32, const HLOG: u32, const IN_PREFIX: bool>(
     (anchor, lit_pos, [rep_offset1, rep_offset2, rep_offset3])
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[archmage::arcane]
 #[allow(clippy::too_many_arguments)]
 fn compress_fast_v3<const MLS: u32, const HLOG: u32, const IN_PREFIX: bool>(
@@ -688,7 +688,7 @@ pub(crate) fn compress_fast_dict_ext_into(
     let mml = params.min_match;
 
     let (end_anchor, end_lit_pos, [r1, r2, r3]) = {
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         {
             use archmage::SimdToken;
             if let Some(tok) = archmage::X64V3Token::summon() {
@@ -783,7 +783,10 @@ pub(crate) fn compress_fast_dict_ext_into(
                 run_sc!(0, 0, false)
             }
         }
-        #[cfg(not(any(all(feature = "simd", target_arch = "x86_64"), target_arch = "aarch64")))]
+        #[cfg(not(any(
+            all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "aarch64"
+        )))]
         {
             let _ = (exact_pow2, mml);
             compress_fast_scalar::<0, 0, false>(
@@ -1191,7 +1194,7 @@ fn compress_dfast_core<const MLS: u32, const HL: u32, const HS: u32, const IN_PR
     (anchor, lit_pos, [offset_1, offset_2, offset_3])
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[archmage::arcane]
 #[allow(clippy::too_many_arguments)]
 fn compress_dfast_v3<const MLS: u32, const HL: u32, const HS: u32, const IN_PREFIX: bool>(
@@ -1391,7 +1394,7 @@ pub(crate) fn compress_dfast_dict_ext_into(
     let mml = params.min_match;
 
     let (end_anchor, end_lit_pos, [r1, r2, r3]) = {
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         {
             use archmage::SimdToken;
             if let Some(tok) = archmage::X64V3Token::summon() {
@@ -1487,7 +1490,10 @@ pub(crate) fn compress_dfast_dict_ext_into(
                 run_sc!(0, 0, 0, false)
             }
         }
-        #[cfg(not(any(all(feature = "simd", target_arch = "x86_64"), target_arch = "aarch64")))]
+        #[cfg(not(any(
+            all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "aarch64"
+        )))]
         {
             let _ = (exact_pow2, mml);
             compress_dfast_scalar::<0, 0, 0, false>(

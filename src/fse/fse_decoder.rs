@@ -185,7 +185,7 @@ impl FSETable {
     /// packed `u64` sequence table (`dst[..1 << acc_log]`) in a single pass,
     /// avoiding building the intermediate `Vec<Entry>` table when decoding
     /// non-RLE sequence blocks.
-    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_packed_decoder(
@@ -209,7 +209,7 @@ impl FSETable {
         )
     }
 
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_packed_decoder_v3(
@@ -576,7 +576,7 @@ fn read_probabilities_into(
     read_probabilities_into_body(source, max_log, max_syms, probs)
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[archmage::arcane]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]

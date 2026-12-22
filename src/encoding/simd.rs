@@ -177,7 +177,7 @@ fn count_match_u64(a: &[u8], b: &[u8]) -> usize {
 /// on the inverted mask gives the offset of the first differing byte.
 ///
 /// Falls back to the u64 loop for the remaining 0-31 byte tail.
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[archmage::arcane]
 fn count_match_v3(token: archmage::X64V3Token, a: &[u8], b: &[u8]) -> usize {
     use magetypes::simd::generic::u8x32;
@@ -293,7 +293,7 @@ pub(crate) trait TagMatcher: Copy {
     /// Defaults to two 16-byte compares; AVX2 overrides with a single `u8x32` op.
     #[cfg_attr(
         not(any(
-            target_arch = "x86_64",
+            all(target_arch = "x86_64", target_feature = "sse2"),
             target_arch = "aarch64",
             target_arch = "wasm32"
         )),
@@ -324,7 +324,7 @@ impl TagMatcher for ScalarTagMatcher {
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 impl TagMatcher for archmage::X64V3Token {
     #[inline(always)]
     fn match16(self, tags: &[u8; 16], tag: u8) -> u16 {

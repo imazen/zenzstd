@@ -263,7 +263,7 @@ impl RowHashTable {
 #[cfg(all(
     feature = "simd",
     any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         target_arch = "aarch64",
         target_arch = "wasm32"
     )
@@ -301,7 +301,7 @@ fn row_insert_const<const CHUNKS: usize>(
 #[cfg(all(
     feature = "simd",
     any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         target_arch = "aarch64",
         target_arch = "wasm32"
     )
@@ -475,7 +475,7 @@ fn search_row_const<const CHUNKS: usize, M: TagMatcher>(
 #[cfg(all(
     feature = "simd",
     any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         target_arch = "aarch64",
         target_arch = "wasm32"
     )
@@ -1162,7 +1162,7 @@ fn compress_row_impl_scalar(
 #[cfg(all(
     feature = "simd",
     any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         target_arch = "aarch64",
         target_arch = "wasm32"
     )
@@ -1221,7 +1221,7 @@ fn compress_row_impl_t<M: TagMatcher>(
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[archmage::arcane]
 #[allow(clippy::too_many_arguments)]
 fn compress_row_impl_v3(
@@ -1341,7 +1341,7 @@ pub(crate) fn compress_row_dict_ext_into(
     #[cfg(all(
         feature = "simd",
         any(
-            target_arch = "x86_64",
+            all(target_arch = "x86_64", target_feature = "sse2"),
             target_arch = "aarch64",
             target_arch = "wasm32"
         )
@@ -1939,7 +1939,7 @@ fn compress_row_attached_t<M: TagMatcher>(
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[archmage::arcane]
 #[allow(clippy::too_many_arguments)]
 fn compress_row_attached_v3(
@@ -2050,7 +2050,7 @@ pub(crate) fn compress_row_attached_dict_into(
     #[cfg(all(
         feature = "simd",
         any(
-            target_arch = "x86_64",
+            all(target_arch = "x86_64", target_feature = "sse2"),
             target_arch = "aarch64",
             target_arch = "wasm32"
         )

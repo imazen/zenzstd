@@ -52,7 +52,7 @@ jobs:
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown,x86_64-unknown-none
       - uses: Swatinem/rust-cache@v2
       - name: Test no_std (scalar)
         run: cargo test --no-default-features --lib
@@ -64,6 +64,10 @@ jobs:
         run: cargo test --test fuzz_regression
       - name: Check benches compile
         run: cargo test --no-run --benches --all-features
+      - name: Check bare-metal x86-64 (scalar and SIMD)
+        run: |
+          cargo check --lib --target x86_64-unknown-none --no-default-features
+          cargo check --lib --target x86_64-unknown-none --no-default-features --features simd
       - name: Check wasm32-unknown-unknown (scalar & simd128)
         run: |
           cargo check --target wasm32-unknown-unknown --no-default-features

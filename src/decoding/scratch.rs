@@ -373,10 +373,12 @@ impl FSEScratch {
         source: &[u8],
         max_log: u8,
         sym_base: &[u64; 64],
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))] tok: Option<archmage::X64V3Token>,
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))] tok: Option<
+            archmage::X64V3Token,
+        >,
     ) -> Result<usize, crate::decoding::errors::FSETableError> {
         let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         let bytes = match tok {
             Some(t) => self.literal_lengths.build_packed_decoder_v3(
                 t,
@@ -398,7 +400,7 @@ impl FSEScratch {
                 &mut dst.tmp_sym_next,
             )?,
         };
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
         let bytes = self.literal_lengths.build_packed_decoder(
             source,
             max_log,
@@ -421,10 +423,12 @@ impl FSEScratch {
         max_log: u8,
         sym_base: &[u64; 64],
         code_table: &[(u32, u8)],
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))] tok: Option<archmage::X64V3Token>,
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))] tok: Option<
+            archmage::X64V3Token,
+        >,
     ) -> Result<usize, crate::decoding::errors::FSETableError> {
         let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         let bytes = match tok {
             Some(t) => self.match_lengths.build_packed_decoder_v3(
                 t,
@@ -446,7 +450,7 @@ impl FSEScratch {
                 &mut dst.tmp_sym_next,
             )?,
         };
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
         let bytes = self.match_lengths.build_packed_decoder(
             source,
             max_log,
@@ -470,10 +474,12 @@ impl FSEScratch {
         source: &[u8],
         max_log: u8,
         sym_base: &[u64; 64],
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))] tok: Option<archmage::X64V3Token>,
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))] tok: Option<
+            archmage::X64V3Token,
+        >,
     ) -> Result<usize, crate::decoding::errors::FSETableError> {
         let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         let bytes = match tok {
             Some(t) => self.offsets.build_packed_decoder_v3(
                 t,
@@ -495,7 +501,7 @@ impl FSEScratch {
                 &mut dst.tmp_sym_next,
             )?,
         };
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
         let bytes = self.offsets.build_packed_decoder(
             source,
             max_log,
