@@ -373,33 +373,11 @@ impl FSEScratch {
         source: &[u8],
         max_log: u8,
         sym_base: &[u64; 64],
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))] tok: Option<archmage::X64V3Token>,
+        decoder: crate::fse::PackedDecoder,
     ) -> Result<usize, crate::decoding::errors::FSETableError> {
         let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        let bytes = match tok {
-            Some(t) => self.literal_lengths.build_packed_decoder_v3(
-                t,
-                source,
-                max_log,
-                &mut dst.ll,
-                sym_base,
-                &mut dst.tmp_sym_buf,
-                &mut dst.tmp_flat_buf,
-                &mut dst.tmp_sym_next,
-            )?,
-            None => self.literal_lengths.build_packed_decoder_scalar(
-                source,
-                max_log,
-                &mut dst.ll,
-                sym_base,
-                &mut dst.tmp_sym_buf,
-                &mut dst.tmp_flat_buf,
-                &mut dst.tmp_sym_next,
-            )?,
-        };
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
         let bytes = self.literal_lengths.build_packed_decoder(
+            decoder,
             source,
             max_log,
             &mut dst.ll,
@@ -421,33 +399,11 @@ impl FSEScratch {
         max_log: u8,
         sym_base: &[u64; 64],
         code_table: &[(u32, u8)],
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))] tok: Option<archmage::X64V3Token>,
+        decoder: crate::fse::PackedDecoder,
     ) -> Result<usize, crate::decoding::errors::FSETableError> {
         let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        let bytes = match tok {
-            Some(t) => self.match_lengths.build_packed_decoder_v3(
-                t,
-                source,
-                max_log,
-                &mut dst.ml,
-                sym_base,
-                &mut dst.tmp_sym_buf,
-                &mut dst.tmp_flat_buf,
-                &mut dst.tmp_sym_next,
-            )?,
-            None => self.match_lengths.build_packed_decoder_scalar(
-                source,
-                max_log,
-                &mut dst.ml,
-                sym_base,
-                &mut dst.tmp_sym_buf,
-                &mut dst.tmp_flat_buf,
-                &mut dst.tmp_sym_next,
-            )?,
-        };
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
         let bytes = self.match_lengths.build_packed_decoder(
+            decoder,
             source,
             max_log,
             &mut dst.ml,
@@ -470,33 +426,11 @@ impl FSEScratch {
         source: &[u8],
         max_log: u8,
         sym_base: &[u64; 64],
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))] tok: Option<archmage::X64V3Token>,
+        decoder: crate::fse::PackedDecoder,
     ) -> Result<usize, crate::decoding::errors::FSETableError> {
         let dst = self.packed.get_or_insert_with(PackedSeqTables::new_boxed);
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        let bytes = match tok {
-            Some(t) => self.offsets.build_packed_decoder_v3(
-                t,
-                source,
-                max_log,
-                &mut dst.of,
-                sym_base,
-                &mut dst.tmp_sym_buf,
-                &mut dst.tmp_flat_buf,
-                &mut dst.tmp_sym_next,
-            )?,
-            None => self.offsets.build_packed_decoder_scalar(
-                source,
-                max_log,
-                &mut dst.of,
-                sym_base,
-                &mut dst.tmp_sym_buf,
-                &mut dst.tmp_flat_buf,
-                &mut dst.tmp_sym_next,
-            )?,
-        };
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
         let bytes = self.offsets.build_packed_decoder(
+            decoder,
             source,
             max_log,
             &mut dst.of,

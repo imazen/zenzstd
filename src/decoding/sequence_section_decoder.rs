@@ -483,23 +483,14 @@ fn maybe_update_fse_tables(
 
     let mut bytes_read = 0;
 
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    let v3_tok = {
-        use archmage::SimdToken as _;
-        archmage::X64V3Token::summon()
-    };
+    let decoder = crate::fse::PackedDecoder::detect();
 
     match modes.ll_mode() {
         ModeType::FSECompressed => {
             scratch.ll_dirty = true;
             scratch.ll_is_predefined = false;
-            let bytes = scratch.build_fse_packed_ll(
-                source,
-                LL_MAX_LOG,
-                &LL_PACKED_BASE,
-                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                v3_tok,
-            )?;
+            let bytes =
+                scratch.build_fse_packed_ll(source, LL_MAX_LOG, &LL_PACKED_BASE, decoder)?;
             bytes_read += bytes;
 
             vprintln!("Updating ll table");
@@ -552,13 +543,8 @@ fn maybe_update_fse_tables(
         ModeType::FSECompressed => {
             scratch.of_dirty = true;
             scratch.of_is_predefined = false;
-            let bytes = scratch.build_fse_packed_of(
-                of_source,
-                OF_MAX_LOG,
-                &OF_PACKED_BASE,
-                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                v3_tok,
-            )?;
+            let bytes =
+                scratch.build_fse_packed_of(of_source, OF_MAX_LOG, &OF_PACKED_BASE, decoder)?;
             vprintln!("Updating of table");
             vprintln!("Used bytes: {}", bytes);
             bytes_read += bytes;
@@ -611,8 +597,7 @@ fn maybe_update_fse_tables(
                 ML_MAX_LOG,
                 &ML_PACKED_BASE,
                 &ML_CODE_TABLE,
-                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-                v3_tok,
+                decoder,
             )?;
             bytes_read += bytes;
             vprintln!("Updating ml table");
@@ -1723,8 +1708,8 @@ macro_rules! fused_direct_in_window_body {
     }};
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
-#[archmage::arcane]
+#[cfg(feature = "simd")]
+#[archmage::attune(wrap)]
 fn fused_decode_execute_direct_in_window_v3(
     token: archmage::X64V3Token,
     tabs: &PackedSeqTables,
@@ -1823,7 +1808,7 @@ fn fused_decode_execute_direct_in_window(
     out: &mut [u8],
     exit_out: &mut FusedExit,
 ) -> usize {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
         use archmage::SimdToken as _;
         if let Some(tok) = archmage::X64V3Token::summon() {

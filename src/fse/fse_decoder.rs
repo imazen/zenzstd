@@ -2,6 +2,28 @@ use crate::bit_io::BitReaderReversed;
 use crate::decoding::errors::{FSEDecoderError, FSETableError};
 use alloc::vec::Vec;
 
+/// Probe once per sequence section and reuse the proof for all three tables.
+#[derive(Clone, Copy)]
+pub(crate) enum PackedDecoder {
+    Scalar,
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    V3(archmage::X64V3Token),
+}
+
+impl PackedDecoder {
+    #[inline]
+    pub(crate) fn detect() -> Self {
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            use archmage::SimdToken as _;
+            if let Some(token) = archmage::X64V3Token::summon() {
+                return Self::V3(token);
+            }
+        }
+        Self::Scalar
+    }
+}
+
 pub struct FSEDecoder<'table> {
     /// An FSE state value represents an index in the FSE table.
     pub state: Entry,
@@ -185,11 +207,11 @@ impl FSETable {
     /// packed `u64` sequence table (`dst[..1 << acc_log]`) in a single pass,
     /// avoiding building the intermediate `Vec<Entry>` table when decoding
     /// non-RLE sequence blocks.
-    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_packed_decoder(
         &mut self,
+        decoder: PackedDecoder,
         source: &[u8],
         max_log: u8,
         dst: &mut [u64],
@@ -198,42 +220,29 @@ impl FSETable {
         flat_buf: &mut [u8; 520],
         symbol_next: &mut [u16; 64],
     ) -> Result<usize, FSETableError> {
-        self.build_packed_decoder_scalar(
-            source,
-            max_log,
-            dst,
-            sym_base,
-            sym_buf,
-            flat_buf,
-            symbol_next,
-        )
-    }
-
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_packed_decoder_v3(
-        &mut self,
-        token: archmage::X64V3Token,
-        source: &[u8],
-        max_log: u8,
-        dst: &mut [u64],
-        sym_base: &[u64; 64],
-        sym_buf: &mut [u8; 512],
-        flat_buf: &mut [u8; 520],
-        symbol_next: &mut [u16; 64],
-    ) -> Result<usize, FSETableError> {
-        build_packed_decoder_table_v3(
-            token,
-            self,
-            source,
-            max_log,
-            dst,
-            sym_base,
-            sym_buf,
-            flat_buf,
-            symbol_next,
-        )
+        match decoder {
+            PackedDecoder::Scalar => self.build_packed_decoder_scalar(
+                source,
+                max_log,
+                dst,
+                sym_base,
+                sym_buf,
+                flat_buf,
+                symbol_next,
+            ),
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            PackedDecoder::V3(token) => build_packed_decoder_table_v3(
+                token,
+                self,
+                source,
+                max_log,
+                dst,
+                sym_base,
+                sym_buf,
+                flat_buf,
+                symbol_next,
+            ),
+        }
     }
 
     #[inline(never)]
@@ -576,9 +585,8 @@ fn read_probabilities_into(
     read_probabilities_into_body(source, max_log, max_syms, probs)
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
-#[archmage::arcane]
-#[inline(never)]
+#[cfg(feature = "simd")]
+#[archmage::attune(wrap, inline(never))]
 #[allow(clippy::too_many_arguments)]
 fn build_packed_decoder_table_v3(
     _token: archmage::X64V3Token,
