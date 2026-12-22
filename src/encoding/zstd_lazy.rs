@@ -769,7 +769,8 @@ fn compress_row_chunks_t<const CHUNKS: usize, M: TagMatcher>(
 /// hot paths; avoids 3x codegen duplication for the cold pre-2013 scalar tier).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn compress_row_impl_scalar(
+fn compress_row_impl_scalar_t(
+    #[cfg(feature = "simd")] _token: archmage::ScalarToken,
     src: &[u8],
     dict_len: usize,
     buf_base: u32,
@@ -1221,69 +1222,11 @@ fn compress_row_impl_t<M: TagMatcher>(
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-#[archmage::arcane]
+#[cfg(feature = "simd")]
+#[archmage::attune(_v3_t, _neon_t, _wasm128_t(inline(never)))]
 #[allow(clippy::too_many_arguments)]
-fn compress_row_impl_v3(
-    token: archmage::X64V3Token,
-    src: &[u8],
-    dict_len: usize,
-    buf_base: u32,
-    params: &CompressionParams,
-    row_table: &mut RowHashTable,
-    initial_rep: &[u32; 3],
-    lazy_level: u8,
-    literals: &mut Vec<u8>,
-    sequences: &mut Vec<SequenceOut>,
-) -> (usize, [u32; 3]) {
-    compress_row_impl_t(
-        token,
-        src,
-        dict_len,
-        buf_base,
-        params,
-        row_table,
-        initial_rep,
-        lazy_level,
-        literals,
-        sequences,
-    )
-}
-
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
-#[archmage::arcane]
-#[allow(clippy::too_many_arguments)]
-fn compress_row_impl_neon(
-    token: archmage::NeonToken,
-    src: &[u8],
-    dict_len: usize,
-    buf_base: u32,
-    params: &CompressionParams,
-    row_table: &mut RowHashTable,
-    initial_rep: &[u32; 3],
-    lazy_level: u8,
-    literals: &mut Vec<u8>,
-    sequences: &mut Vec<SequenceOut>,
-) -> (usize, [u32; 3]) {
-    compress_row_impl_t(
-        token,
-        src,
-        dict_len,
-        buf_base,
-        params,
-        row_table,
-        initial_rep,
-        lazy_level,
-        literals,
-        sequences,
-    )
-}
-
-#[cfg(all(feature = "simd", target_arch = "wasm32"))]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn compress_row_impl_wasm128(
-    token: archmage::Wasm128Token,
+fn compress_row_impl(
+    token: Token,
     src: &[u8],
     dict_len: usize,
     buf_base: u32,
@@ -1338,73 +1281,34 @@ pub(crate) fn compress_row_dict_ext_into(
     literals: &mut Vec<u8>,
     sequences: &mut Vec<SequenceOut>,
 ) -> (usize, [u32; 3]) {
-    #[cfg(all(
-        feature = "simd",
-        any(
-            all(target_arch = "x86_64", target_feature = "sse2"),
-            target_arch = "aarch64",
-            target_arch = "wasm32"
-        )
-    ))]
+    #[cfg(feature = "simd")]
     {
-        use archmage::SimdToken as _;
-        #[cfg(target_arch = "x86_64")]
-        if let Some(tok) = archmage::X64V3Token::summon() {
-            return compress_row_impl_v3(
-                tok,
-                src,
-                dict_len,
-                buf_base,
-                params,
-                row_table,
-                initial_rep,
-                lazy_level,
-                literals,
-                sequences,
-            );
-        }
-        #[cfg(target_arch = "aarch64")]
-        if let Some(tok) = archmage::NeonToken::summon() {
-            return compress_row_impl_neon(
-                tok,
-                src,
-                dict_len,
-                buf_base,
-                params,
-                row_table,
-                initial_rep,
-                lazy_level,
-                literals,
-                sequences,
-            );
-        }
-        #[cfg(target_arch = "wasm32")]
-        if let Some(tok) = archmage::Wasm128Token::summon() {
-            return compress_row_impl_wasm128(
-                tok,
-                src,
-                dict_len,
-                buf_base,
-                params,
-                row_table,
-                initial_rep,
-                lazy_level,
-                literals,
-                sequences,
-            );
-        }
+        archmage::attuned!(compress_row_impl(
+            src,
+            dict_len,
+            buf_base,
+            params,
+            row_table,
+            initial_rep,
+            lazy_level,
+            literals,
+            sequences
+        ))
     }
-    compress_row_impl_scalar(
-        src,
-        dict_len,
-        buf_base,
-        params,
-        row_table,
-        initial_rep,
-        lazy_level,
-        literals,
-        sequences,
-    )
+    #[cfg(not(feature = "simd"))]
+    {
+        compress_row_impl_scalar_t(
+            src,
+            dict_len,
+            buf_base,
+            params,
+            row_table,
+            initial_rep,
+            lazy_level,
+            literals,
+            sequences,
+        )
+    }
 }
 
 /// Check repcode offset `off` at `input[pos..]` against `input` or `dict`.
@@ -1939,73 +1843,11 @@ fn compress_row_attached_t<M: TagMatcher>(
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-#[archmage::arcane]
+#[cfg(feature = "simd")]
+#[archmage::attune(_v3_t, _neon_t, _wasm128_t(inline(never)), _scalar_t)]
 #[allow(clippy::too_many_arguments)]
-fn compress_row_attached_v3(
-    token: archmage::X64V3Token,
-    input: &[u8],
-    dict: &[u8],
-    dict_row: &RowHashTable,
-    buf_base: u32,
-    params: &CompressionParams,
-    row_table: &mut RowHashTable,
-    initial_rep: &[u32; 3],
-    lazy_level: u8,
-    literals: &mut Vec<u8>,
-    sequences: &mut Vec<SequenceOut>,
-) {
-    compress_row_attached_t(
-        token,
-        input,
-        dict,
-        dict_row,
-        buf_base,
-        params,
-        row_table,
-        initial_rep,
-        lazy_level,
-        literals,
-        sequences,
-    );
-}
-
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
-#[archmage::arcane]
-#[allow(clippy::too_many_arguments)]
-fn compress_row_attached_neon(
-    token: archmage::NeonToken,
-    input: &[u8],
-    dict: &[u8],
-    dict_row: &RowHashTable,
-    buf_base: u32,
-    params: &CompressionParams,
-    row_table: &mut RowHashTable,
-    initial_rep: &[u32; 3],
-    lazy_level: u8,
-    literals: &mut Vec<u8>,
-    sequences: &mut Vec<SequenceOut>,
-) {
-    compress_row_attached_t(
-        token,
-        input,
-        dict,
-        dict_row,
-        buf_base,
-        params,
-        row_table,
-        initial_rep,
-        lazy_level,
-        literals,
-        sequences,
-    );
-}
-
-#[cfg(all(feature = "simd", target_arch = "wasm32"))]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn compress_row_attached_wasm128(
-    token: archmage::Wasm128Token,
+fn compress_row_attached(
+    token: Token,
     input: &[u8],
     dict: &[u8],
     dict_row: &RowHashTable,
@@ -2047,81 +1889,37 @@ pub(crate) fn compress_row_attached_dict_into(
     literals: &mut Vec<u8>,
     sequences: &mut Vec<SequenceOut>,
 ) {
-    #[cfg(all(
-        feature = "simd",
-        any(
-            all(target_arch = "x86_64", target_feature = "sse2"),
-            target_arch = "aarch64",
-            target_arch = "wasm32"
-        )
-    ))]
+    #[cfg(feature = "simd")]
     {
-        use archmage::SimdToken as _;
-        #[cfg(target_arch = "x86_64")]
-        if let Some(tok) = archmage::X64V3Token::summon() {
-            compress_row_attached_v3(
-                tok,
-                input,
-                dict,
-                dict_row,
-                buf_base,
-                params,
-                row_table,
-                initial_rep,
-                lazy_level,
-                literals,
-                sequences,
-            );
-            return;
-        }
-        #[cfg(target_arch = "aarch64")]
-        if let Some(tok) = archmage::NeonToken::summon() {
-            compress_row_attached_neon(
-                tok,
-                input,
-                dict,
-                dict_row,
-                buf_base,
-                params,
-                row_table,
-                initial_rep,
-                lazy_level,
-                literals,
-                sequences,
-            );
-            return;
-        }
-        #[cfg(target_arch = "wasm32")]
-        if let Some(tok) = archmage::Wasm128Token::summon() {
-            compress_row_attached_wasm128(
-                tok,
-                input,
-                dict,
-                dict_row,
-                buf_base,
-                params,
-                row_table,
-                initial_rep,
-                lazy_level,
-                literals,
-                sequences,
-            );
-            return;
-        }
+        archmage::attuned!(compress_row_attached(
+            input,
+            dict,
+            dict_row,
+            buf_base,
+            params,
+            row_table,
+            initial_rep,
+            lazy_level,
+            literals,
+            sequences
+        ))
     }
-    compress_row_attached_t(
-        ScalarTagMatcher,
-        input,
-        dict,
-        dict_row,
-        buf_base,
-        params,
-        row_table,
-        initial_rep,
-        lazy_level,
-        literals,
-        sequences,
-    );
+    #[cfg(not(feature = "simd"))]
+    {
+        compress_row_attached_t(
+            ScalarTagMatcher,
+            input,
+            dict,
+            dict_row,
+            buf_base,
+            params,
+            row_table,
+            initial_rep,
+            lazy_level,
+            literals,
+            sequences,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------

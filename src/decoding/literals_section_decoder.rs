@@ -400,9 +400,8 @@ fn drain_4streams_from_regs_body(
     Ok(())
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-#[archmage::arcane]
-#[inline(never)]
+#[cfg(feature = "simd")]
+#[archmage::attune(wrap, inline(never))]
 #[allow(clippy::too_many_arguments)]
 fn drain_4streams_from_regs_v3(
     _token: archmage::X64V3Token,
@@ -712,9 +711,8 @@ fn decode_huffman_4streams_loop_body(
     )
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-#[archmage::arcane]
-#[inline(never)]
+#[cfg(feature = "simd")]
+#[archmage::attune(wrap, inline(never))]
 fn decode_huffman_4streams_loop_v3(
     _token: archmage::X64V3Token,
     table: &[u16; 2048],
@@ -949,9 +947,8 @@ fn drain_lagging_x2_body(
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-#[archmage::arcane]
-#[inline(never)]
+#[cfg(feature = "simd")]
+#[archmage::attune(wrap, inline(never))]
 #[allow(clippy::too_many_arguments)]
 fn drain_lagging_x2_v3(
     _token: archmage::X64V3Token,
@@ -1147,9 +1144,8 @@ fn decode_huffman_4streams_x2_loop_body(
     )
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-#[archmage::arcane]
-#[inline(never)]
+#[cfg(feature = "simd")]
+#[archmage::attune(wrap, inline(never))]
 fn decode_huffman_4streams_x2_loop_v3(
     token: archmage::X64V3Token,
     table_x2: &[u32; 4096],

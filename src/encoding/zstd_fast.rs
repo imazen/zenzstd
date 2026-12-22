@@ -493,8 +493,8 @@ fn compress_fast_core<const MLS: u32, const HLOG: u32, const IN_PREFIX: bool>(
     (anchor, lit_pos, [rep_offset1, rep_offset2, rep_offset3])
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-#[archmage::arcane]
+#[cfg(feature = "simd")]
+#[archmage::attune(wrap)]
 #[allow(clippy::too_many_arguments)]
 fn compress_fast_v3<const MLS: u32, const HLOG: u32, const IN_PREFIX: bool>(
     _token: archmage::X64V3Token,
@@ -1194,8 +1194,8 @@ fn compress_dfast_core<const MLS: u32, const HL: u32, const HS: u32, const IN_PR
     (anchor, lit_pos, [offset_1, offset_2, offset_3])
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-#[archmage::arcane]
+#[cfg(feature = "simd")]
+#[archmage::attune(wrap)]
 #[allow(clippy::too_many_arguments)]
 fn compress_dfast_v3<const MLS: u32, const HL: u32, const HS: u32, const IN_PREFIX: bool>(
     _token: archmage::X64V3Token,
