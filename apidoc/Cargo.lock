@@ -283,7 +283,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "zenutils-apidoc"
 version = "0.1.2"
-source = "git+https://github.com/imazen/zenutils#bdcce1d704b310c679546e7e15c198281893e0d7"
+source = "git+https://github.com/imazen/zenutils#7e5abf0c1a2c72632982b2a579c1a800d482a22e"
 dependencies = [
  "public-api",
  "rustup-toolchain",
